@@ -1,0 +1,90 @@
+# sudoers drop-in template — installed by the bootstrap
+# script at /etc/sudoers.d/evo-hardware-audio with mode
+# 0440, owned root:root.
+#
+# Grants the steward service user (substituted at install
+# time for the `@EVO_SERVICE_USER@` placeholder) NOPASSWD
+# access to a path-scoped pair of commands the
+# `org.evoframework.hardware.audio-config` plugin invokes:
+#
+# 1. `EVO_HARDWARE_AUDIO_READ` `Cmnd_Alias` — read access
+#    to the host's boot-config file. Path varies by board
+#    class:
+#      - Raspberry Pi:   `/boot/firmware/config.txt`
+#                        (Bookworm/Trixie default) or
+#                        `/boot/config.txt` (older images)
+#      - Rockchip family
+#        (e.g. Tinker):  `/boot/hw_intf.conf`
+#    The plugin prefers a direct `tokio::fs::read_to_string`
+#    first; this grant only kicks in when the boot-config is
+#    not world-readable (some hardened images).
+#
+# 2. `EVO_HARDWARE_AUDIO_WRITE` `Cmnd_Alias` — `tee`
+#    against the per-board boot-config locations (Pi:
+#    `/boot/firmware/config.txt` + `/boot/config.txt`;
+#    Rockchip: `/boot/hw_intf.conf`) and against the
+#    Pi-specific i2c-dev modules-load.d drop-in
+#    (`/etc/modules-load.d/evo-i2c-dev.conf`). The plugin
+#    writes the banner-fenced managed `dtoverlay=` block via
+#    `sudo -n tee` on every operator gesture against the
+#    hardware.audio shelf.
+#
+# 3. `EVO_HARDWARE_AUDIO_MODDER` `Cmnd_Alias` — `tee` + `rm`
+#    against `/boot/firmware/overlays/*`. Used by the DIY
+#    DTBO modder workflow (hardware.audio.modder shelf)
+#    to install operator-uploaded DTBO blobs against the
+#    operator-signed allowlist. The path glob is narrow
+#    (one directory only); only files within
+#    `/boot/firmware/overlays/` are reachable through this
+#    alias. Operator-signed allowlist enforcement happens
+#    inside the plugin BEFORE the sudo invocation — the
+#    grant is the last layer; the per-DAC
+#    `advanced_settings_enabled` flag + the distribution-
+#    tier modder config flag + the SHA-256-against-
+#    signed-allowlist gate all run first.
+#
+# Both aliases are PATH-SCOPED. There is no broad sudo
+# grant: the operator's audit log keeps full records on any
+# command outside these aliases.
+#
+# Apply via the bootstrap script:
+#   scripts/bootstrap.sh
+#
+# Or manually (substitute the placeholder):
+#   sed 's/@EVO_SERVICE_USER@/<your-service-user>/' \
+#       dist/sudoers.d/evo-hardware-audio.in \
+#       | sudo install -m 0440 -o root -g root /dev/stdin \
+#         /etc/sudoers.d/evo-hardware-audio
+#
+# `visudo -c -f /etc/sudoers.d/evo-hardware-audio` verifies
+# syntactically valid sudoers.
+
+Cmnd_Alias EVO_HARDWARE_AUDIO_READ = \
+    /usr/bin/cat /boot/firmware/config.txt, \
+    /usr/bin/cat /boot/config.txt, \
+    /usr/bin/cat /boot/hw_intf.conf
+
+Cmnd_Alias EVO_HARDWARE_AUDIO_WRITE = \
+    /usr/bin/tee /boot/firmware/config.txt, \
+    /usr/bin/tee /boot/config.txt, \
+    /usr/bin/tee /boot/hw_intf.conf, \
+    /usr/bin/tee /etc/modules-load.d/evo-i2c-dev.conf
+
+Cmnd_Alias EVO_HARDWARE_AUDIO_MODDER = \
+    /usr/bin/tee /boot/firmware/overlays/*, \
+    /usr/bin/rm -f /boot/firmware/overlays/*
+
+# Silence PAM session + syslog entries on every grant. Each
+# PPAG probe at admit + each runtime invocation hits the
+# sudoers boundary; without these directives each call
+# produces 3 journal lines (sudo invocation + pam_session
+# open + pam_session close), which is pure litter for an
+# automated framework grant that's already operator-vetted
+# via the NOPASSWD declaration.
+Defaults!EVO_HARDWARE_AUDIO_READ !pam_session, !syslog
+Defaults!EVO_HARDWARE_AUDIO_WRITE !pam_session, !syslog
+Defaults!EVO_HARDWARE_AUDIO_MODDER !pam_session, !syslog
+
+@EVO_SERVICE_USER@ ALL=(root) NOPASSWD: EVO_HARDWARE_AUDIO_READ
+@EVO_SERVICE_USER@ ALL=(root) NOPASSWD: EVO_HARDWARE_AUDIO_WRITE
+@EVO_SERVICE_USER@ ALL=(root) NOPASSWD: EVO_HARDWARE_AUDIO_MODDER

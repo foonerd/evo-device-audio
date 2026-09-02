@@ -1,0 +1,39 @@
+[package]
+name = "org-evoframework-playback-options"
+# Keep in sync with manifest.toml [plugin].version and PluginIdentity in describe().
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Operator-facing audiophile-grade playback settings plugin. Persists resampling / mixer-type / DOP / output-device / volume-normalization preferences; drives the delivery.alsa plugin to apply them. Stocks the audio.options shelf at shape 1."
+
+[lib]
+path = "src/lib.rs"
+
+# Out-of-process wire binary — the production-shaped OOP entrypoint
+# the framework's release plane cross-builds, signs, packs, and
+# publishes as a plugin bundle. The companion in-process
+# admission path uses the lib crate directly.
+[[bin]]
+name = "playback-options-wire"
+path = "src/bin/playback-options-wire.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+evo-device-audio-shared = { path = "../../crates/evo-device-audio-shared" }
+evo-plugin-sdk = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "time"] }
+toml = "0.8"
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

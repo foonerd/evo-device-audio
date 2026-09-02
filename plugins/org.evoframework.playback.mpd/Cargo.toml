@@ -1,0 +1,77 @@
+[package]
+name = "org-evoframework-playback-mpd"
+# Kept in sync with manifest.toml [plugin].version and PluginIdentity in describe().
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "MPD playback warden for the evo audio domain. Stocks the audio.playback shelf."
+
+[lib]
+path = "src/lib.rs"
+
+# Out-of-process wire binary — the production-shaped OOP
+# entrypoint the framework's release plane cross-builds,
+# signs, packs, and publishes as a plugin bundle. The plugin
+# is a combined warden + respondent so the wire binary uses
+# `run_oop_warden_with_respondent` (which dispatches both
+# verb classes through a single connection).
+[[bin]]
+name = "playback-mpd-wire"
+path = "src/bin/playback-mpd-wire.rs"
+
+[dependencies]
+evo-device-audio-shared = { path = "../../crates/evo-device-audio-shared" }
+evo-mpd-shared = { path = "../../crates/evo-mpd-shared" }
+evo-dlna = { path = "../../crates/evo-dlna" }
+evo-plugin-sdk = { workspace = true }
+semver = { workspace = true }
+# Plugin-local tokio features: workspace baseline plus `fs`
+# (atomic-write of the MPD audio_output fragment under
+# /etc/evo/mpd.conf) and `process` (invocation of
+# `sudo -n systemctl restart mpd` from the route-change
+# fragment-writer worker). Both are MPD-specific surfaces that
+# do not belong on the workspace baseline.
+tokio = { workspace = true, features = ["fs", "process"] }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+# async_trait is used by the SelectionResolver seam so a
+# future non-MPD source (UPnP/DLNA ContentDirectory) can
+# implement the trait without duck-typing.
+async-trait = "0.1"
+# Source-verb request/response payload encoding. play_now and the
+# rest of the source-verb surface ship typed payloads as UTF-8 JSON
+# (per the audio.playback shape contract).
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Stable work_id / recording_id hashing for the Works browse
+# verbs (library.list_works / library.get_work_recordings).
+# Truncated SHA-256 of a normalised input so the identifiers
+# are deterministic across plugin restarts and device reboots
+# while staying short enough to embed in operator-UI URLs.
+sha2 = { workspace = true }
+hex = { workspace = true }
+# Plugin-local: used to parse `LoadContext::config` in `src/config.rs`.
+# Matches the version the SDK carries transitively; direct declaration is
+# required to name `toml::Table` as a type in this crate. Not a workspace
+# dep because not every future plugin will want a configuration file.
+toml = "0.8"
+# Wire-binary stderr logging. Matches the artwork-local-wire +
+# network-wire + metadata-local-wire sibling plugins.
+
+[dev-dependencies]
+# Extra tokio features only needed by tests (duplex streams, test-util utilities).
+tokio = { workspace = true, features = ["test-util"] }
+# Test-mock impls of `SubjectAnnouncer::update_state` need `serde_json::Value`.
+# Production code does not handle JSON state directly; only the capturing /
+# null mocks under `#[cfg(test)]` reference the type.
+serde_json = { workspace = true }
+# Unique tempdir per F3 fragment-writer test so the atomic-
+# write tests do not collide on a shared path. Hermetic; no
+# fixture lingers across runs.
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

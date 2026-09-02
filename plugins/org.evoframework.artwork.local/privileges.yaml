@@ -1,0 +1,39 @@
+schema_version: "1.0"
+plugin: org.evoframework.artwork.local
+owner: evo-device-audio
+isolation: oop
+has_os_dependencies: false
+
+# Out-of-process plugin shipped as a signed bundle under
+# `/opt/evo/plugins/org.evoframework.artwork.local/`. The
+# steward spawns the wire binary as a subprocess and wires
+# the SDK contract over a Unix domain socket. Privileges
+# declared here describe what the plugin's process needs
+# from the host; the framework's PPAG runner stamps the
+# resolution on `LoadContext::capabilities` at admission.
+# Per-distribution host_provisioning lives in
+# evo-device-audio/PRIVILEGES.yaml.
+
+capability_intent:
+  - id: media_library_read
+    need: read declared media library roots so the plugin can locate embedded cover art and accompanying artwork files (folder.jpg, cover.png, etc.).
+    access_path: filesystem/library
+    failure_mode: respond with no-artwork; structured event; no panic.
+  - id: artwork_cache_write
+    need: write extracted/resized artwork to the per-plugin cache directory under /var/lib/evo for fast subsequent serves.
+    access_path: filesystem/state
+    failure_mode: degrade to per-request extraction (slower but functional); structured event; no panic.
+
+required_binaries: []
+
+required_kernel_modules: []
+
+required_system_services: []
+
+verification:
+  commands:
+    - "test -d /var/lib/evo"
+  expected:
+    - state directory exists and is writable as the steward identity
+
+host_provisioning: {}

@@ -1,0 +1,105 @@
+# sudoers drop-in template — installed by the bootstrap
+# script at /etc/sudoers.d/evo-network-nm with mode 0440,
+# owned root:root.
+#
+# Grants the steward service user (substituted at install
+# time for the `@EVO_SERVICE_USER@` placeholder) NOPASSWD
+# access to the binaries the network plugin invokes
+# (nmcli, iw, rfkill). Scopes:
+#
+# 1. `EVO_NM_POLL` `Cmnd_Alias` — the read-side enumeration
+#    commands the supervisor invokes when an rtnetlink event,
+#    a NetworkManager D-Bus signal, or the on-demand
+#    `refresh_connectivity` wire-op fires (NetworkManager
+#    connectivity verdict, Wi-Fi device enumeration,
+#    per-interface link state). These commands are NOT polled
+#    on a fixed cadence in steady state — the
+#    connectivity-check redesign retired the 10-Hz tick. The
+#    polling source remains as a cold-start fallback only,
+#    governed by `adaptive_tick` (60 s floor / 5 min ceiling),
+#    and the `Defaults!EVO_NM_POLL !pam_session, !syslog`
+#    line below suppresses PAM session open/close lines for
+#    this alias for the rare bursts when many event triggers
+#    arrive in quick succession (e.g. interface re-up). Any
+#    nmcli argv outside the alias falls through to the
+#    broader rule below and retains full audit logging.
+#
+#    `curl` is intentionally NOT in this alias. The
+#    reachability probe (when the operator opts into a
+#    non-`off` `probe_kind`) is a GET on a public endpoint and
+#    runs without elevation via direct exec.
+#
+# 2. Broad `/usr/bin/nmcli` grant — covers state-changing
+#    invocations (`connection up`, `connection down`,
+#    `connection add`, `connection modify`, `radio wifi on`,
+#    `radio wifi off`, and similar). These retain full
+#    journald audit logging.
+#
+# 3. Broad `/usr/sbin/iw` grant — PHY probes, virtual `ap0`
+#    lifecycle (`interface add … type __ap` / `del`), and
+#    `iw reg set XX` for `radio_policy.country`.
+#
+# 4. Broad `rfkill` grant — flight-mode multi-family block
+#    coordination (Wi-Fi + Bluetooth). Read-only state stays
+#    on `/sys/class/rfkill` (no privilege).
+#
+# Per-verb argv scoping on the broad nmcli/iw/rfkill rules is
+# intentionally not done: sudoers argv-match against those
+# option flags is brittle and the binary itself is the
+# operator-relevant trust boundary.
+#
+# Path discipline: the nmcli path MUST match
+# `PluginConfig.nmcli_path` (default `/usr/bin/nmcli`,
+# overridable via the plugin's `nmcli_path` config field).
+# The bootstrap script substitutes this path verbatim at
+# install time. iw / rfkill paths are the canonical Debian
+# locations; non-standard distributions add substitutions
+# to the bootstrap script.
+#
+# Apply via the bootstrap script:
+#   scripts/bootstrap.sh --install-network-nm-sudoers
+#
+# Or manually (substitute the placeholder):
+#   sed 's/@EVO_SERVICE_USER@/<your-service-user>/' \
+#       dist/sudoers.d/evo-network-nm.in \
+#       | sudo install -m 0440 -o root -g root /dev/stdin \
+#         /etc/sudoers.d/evo-network-nm
+#
+# `visudo -c -f /etc/sudoers.d/evo-network-nm` verifies
+# syntactically valid sudoers.
+
+Cmnd_Alias EVO_NM_POLL = \
+    /usr/bin/nmcli -t -f CONNECTIVITY general, \
+    /usr/sbin/iw dev, \
+    /usr/sbin/iw dev * link
+
+# Bare nmcli (the broader privilege the network plugin's
+# non-poll surfaces use — connection manipulation verbs, etc.)
+# wrapped in its own Cmnd_Alias so the matching Defaults
+# below silences PAM session + syslog entries. Without
+# !pam_session every PPAG probe at admission + every actual
+# invocation produces 3 journal lines; the lines describe
+# "service user opened a session to run a command it was
+# already allowed to run", which is pure litter for an
+# automated framework grant.
+Cmnd_Alias EVO_NM_FULL = \
+    /usr/bin/nmcli
+
+# Full iw — PHY inventory, ap0 vif lifecycle, regdomain.
+Cmnd_Alias EVO_IW_FULL = \
+    /usr/sbin/iw
+
+# Flight-mode kernel radio block (both common path layouts).
+Cmnd_Alias EVO_RFKILL_FULL = \
+    /usr/sbin/rfkill, \
+    /usr/bin/rfkill
+
+Defaults!EVO_NM_POLL !pam_session, !syslog
+Defaults!EVO_NM_FULL !pam_session, !syslog
+Defaults!EVO_IW_FULL !pam_session, !syslog
+Defaults!EVO_RFKILL_FULL !pam_session, !syslog
+
+@EVO_SERVICE_USER@ ALL=(root) NOPASSWD: EVO_NM_POLL
+@EVO_SERVICE_USER@ ALL=(root) NOPASSWD: EVO_NM_FULL
+@EVO_SERVICE_USER@ ALL=(root) NOPASSWD: EVO_IW_FULL
+@EVO_SERVICE_USER@ ALL=(root) NOPASSWD: EVO_RFKILL_FULL

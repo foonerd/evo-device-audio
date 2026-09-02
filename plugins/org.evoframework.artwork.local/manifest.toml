@@ -1,0 +1,57 @@
+[plugin]
+name = "org.evoframework.artwork.local"
+# Keep in sync with this crate's Cargo.toml [package].version (PluginIdentity + packaging).
+version = "0.1.0"
+contract = 1
+
+[[stockings]]
+shelf = "artwork.providers"
+shape = 1
+role = "respondent"
+# Multi-occupant shelf per the Stocking primitive: this plugin
+# owns the `artwork.resolve` verb (local sidecar + embedded
+# cascade), while `org.evoframework.artwork.online` co-occupies
+# the same shelf and owns `artwork.resolve_online` (CAA / Last.fm
+# / iTunes / Volumio meta cascade). The framework's partition
+# gate routes each verb to its declaring plugin.
+request_types = ["artwork.resolve", "artwork.local.clear_cache"]
+
+[kind]
+instance = "singleton"
+interaction = "respondent"
+
+[transport]
+type = "in-process"
+exec = "<compiled-in>"
+
+[trust]
+class = "standard"
+
+[prerequisites]
+evo_min_version = "0.1.9"
+os_family = "linux"
+outbound_network = false
+# Example (optional) in org.evoframework.artwork.local.toml for relative MPD file paths:
+#   [library]
+#   roots = ["/data/music", "/media/usb/Music"]
+filesystem_scopes = []
+
+[resources]
+max_memory_mb = 32
+max_cpu_percent = 5
+
+[lifecycle]
+# Reload-cleanable: operator-tunable state is the library-roots
+# list (which paths the plugin scans for cover-art). A TOML
+# edit triggers teardown + re-admit; the plugin is stateless
+# across requests so the cycle is cheap.
+mode = "reload-cleanable"
+autostart = true
+restart_on_crash = true
+restart_budget = 5
+
+[capabilities.respondent]
+# Resolve visual material (e.g. cover art) for a subject. Payload and response
+# formats will follow the artwork.providers shelf as Milestone 4 phases land.
+request_types = ["artwork.resolve", "artwork.local.clear_cache"]
+response_budget_ms = 10000

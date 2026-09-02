@@ -1,0 +1,74 @@
+schema_version: "1.0"
+plugin: org.evoframework.network.smb-server
+owner: evo-device-audio
+isolation: oop
+has_os_dependencies: true
+
+# Out-of-process plugin shipped as a signed bundle under
+# `/opt/evo/plugins/org.evoframework.network.smb-server/`. The
+# steward spawns the wire binary as a subprocess and wires the
+# SDK contract over a Unix domain socket. The plugin's core
+# function is server-side SMB — publishing operator-configured
+# share exports over the LAN so paired devices can upload to the
+# host running evo. Every mutating verb requires out-of-plugin
+# host binaries (`smbd` runtime, `testparm` for config
+# validation, `evo-smb-user-sync` for user provisioning,
+# `systemctl` for smbd lifecycle); their absence makes the
+# plugin non-functional and admission MUST refuse or degrade to
+# `Unhealthy` with the missing binary named.
+
+capability_intent:
+  - id: smbd_config_validate
+    need: invoke `testparm -s --suppress-prompt` against the plugin's rendered `smb.conf` fragment to validate syntax and reject a bad config before `smbd` reloads. Read-only; no elevation required.
+    access_path: direct exec
+    failure_mode: absent testparm makes the plugin refuse the apply verb before writing the fragment; the plugin remains healthy but every apply returns `PluginError::Permanent` naming the missing binary.
+  - id: smbd_restart
+    need: invoke `systemctl restart smbd` after a config apply so `smbd` re-reads the rendered fragment. Runs as root because systemctl unit control is a privileged action; a non-root service identity dispatches via `sudo -n /usr/bin/systemctl restart smbd` against a narrow NOPASSWD drop-in shipped by the distribution's bootstrap.
+    access_path: sudoers/command
+    failure_mode: absent smbd-restart privilege leaves the newly-rendered fragment on disk but not in effect; the apply verb returns `PluginError::Transient` naming the sudo strategy + the underlying stderr; the operator UI's remedy string names the missing sudoers entry.
+  - id: smb_user_provision
+    need: invoke `/usr/local/bin/evo-smb-user-sync add <user>` (create non-login NSS account + Samba passdb) and `… delete <user>` (remove passdb + provisioned NSS entry) for the plugin's user_add / user_revoke verbs. Runs as root because account create/delete and smbpasswd TDB write require root; non-root service identity dispatches via `sudo -n /usr/local/bin/evo-smb-user-sync` against a narrow NOPASSWD drop-in. The steward MUST NOT be granted raw useradd / userdel / smbpasswd.
+    access_path: sudoers/command
+    failure_mode: absent evo-smb-user-sync or its sudoers surface makes user_add / user_revoke return `PluginError::Permanent` naming the missing binary or privilege; existing users remain functional; smbd continues to serve.
+
+required_binaries:
+  - name: smbd
+    min_version: "4.10"
+    failure_mode: refuse to admit; the plugin's core function is publishing SMB shares — smbd is the runtime that does this. Structured admission error names the missing binary and the `samba` package that provides it.
+  - name: testparm
+    min_version: "4.10"
+    failure_mode: refuse to admit; without config validation the plugin cannot safely mutate `smb.conf`. Ships in the same `samba` (Debian) / `samba-common-tools` (Fedora) / `samba` (Alpine, Arch) package as smbd.
+  - name: smbpasswd
+    min_version: "4.10"
+    failure_mode: warn at admission and mark the plugin degraded with reason `smbpasswd_missing`; existing users continue to work; user_add / user_revoke verbs refuse at boundary. Invoked only inside `evo-smb-user-sync` (not directly by the steward). The `samba-common-bin` (Debian) / `samba-common-tools` (Fedora) / `samba` (Alpine, Arch) package provides this.
+  - name: evo-smb-user-sync
+    min_version: "0"
+    failure_mode: warn at admission and mark the plugin degraded with reason `smb_user_sync_missing`; user_add / user_revoke refuse at boundary. Installed by the distribution bootstrap to `/usr/local/bin/evo-smb-user-sync` from this plugin's `dist/bin/`.
+  - name: systemctl
+    min_version: "245"
+    failure_mode: warn at admission and mark the plugin degraded with reason `systemctl_missing`; smbd cannot be restarted after a config change; the fragment is written but not applied. Debian bookworm and every supported distribution ship systemd 245+.
+  - name: nmbd
+    min_version: "4.10"
+    failure_mode: warn at admission and mark the plugin degraded with reason `nmbd_missing`; SMB shares remain reachable over point-to-point IP but disappear from Windows/macOS "Network" browsers that discover peers via NetBIOS name broadcasts. Ships in the same `samba` (Debian) / `samba` (Fedora, Alpine, Arch) package as smbd; declared here so the parity gate treats NetBIOS advertisement as a first-class prerequisite (nmbd.service is separately-managed even though the binary ships with smbd).
+  - name: avahi-daemon
+    min_version: "0.7"
+    failure_mode: warn at admission and mark the plugin degraded with reason `avahi_daemon_missing`; SMB shares remain reachable by IP or explicit hostname but disappear from macOS Finder and Linux `avahi-browse` peers that discover shares via mDNS `_smb._tcp`. The `avahi-daemon` package on Debian / Fedora / Alpine / Arch provides the mDNS responder; declared here (in addition to network.shares' avahi-browse client) so the parity gate installs the daemon even when the host was provisioned with `--no-install-recommends` (in which case avahi-utils would install without pulling avahi-daemon).
+
+required_kernel_modules: []
+
+required_system_services:
+  - smbd.service
+  - nmbd.service
+  - avahi-daemon.service
+
+verification:
+  commands:
+    - "test -d /var/lib/evo"
+    - "which smbd"
+    - "which testparm"
+  expected:
+    - state directory exists as the steward identity
+    - smbd binary in PATH
+    - testparm binary in PATH
+
+host_provisioning: {}

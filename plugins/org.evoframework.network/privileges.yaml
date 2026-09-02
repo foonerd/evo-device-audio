@@ -1,0 +1,86 @@
+schema_version: "1.0"
+plugin: org.evoframework.network
+owner: evo-device-audio
+isolation: oop
+has_os_dependencies: true
+
+# Out-of-process plugin shipped as a signed bundle under
+# `/opt/evo/plugins/org.evoframework.network/`. The steward
+# spawns the wire binary as a subprocess and wires the SDK
+# contract over a Unix domain socket. The reference
+# distribution provisions narrow NOPASSWD sudoers drop-ins
+# for `nmcli` (plus `iw` and `rfkill` for radio operations)
+# so the service identity can issue NetworkManager
+# operations without escalation prompts; the framework's
+# Privilege Preflight Admission Gate (PPAG) probes the
+# drop-ins at admission time, stamps the resolution on
+# `LoadContext::capabilities`, and the plugin's dispatcher
+# composite reads that resolution to pick its invocation
+# strategy (direct under root, sudo -n under a non-root
+# service user). The plugin must remain non-panic under
+# hardware/BIOS radio lock, software rfkill, and partial
+# NetworkManager degradation — failures are reported as
+# structured events, never as panics.
+
+capability_intent:
+  - id: nmcli_invocation
+    need: invoke `nmcli` to query and modify NetworkManager state — connection profile control (list / activate / deactivate / edit), Wi-Fi radio toggle, connectivity-check read, scan, captive-portal helpers. Under root the plugin exec's nmcli directly; under a non-root service identity it dispatches via `sudo -n nmcli` against a narrow NOPASSWD drop-in shipped by the distribution's bootstrap. The framework's preflight runner probes whichever path the calling identity needs and populates `LoadContext::capabilities` so the plugin's dispatcher reads the resolved strategy at load time instead of re-probing.
+    access_path: sudoers/command
+    failure_mode: every nmcli-backed verb responds with PluginError::Transient carrying the strategy name + the underlying sudo / nmcli stderr; the steward keeps running; networking-shelf state degrades to "unreachable" with the framework's remedy string surfaced to operators.
+  - id: iw_invocation
+    need: invoke `iw` for per-PHY capability detection (concurrent managed+AP support, supported interface modes, channel-count limits) and for the virtual AP interface lifecycle (`iw dev <sta> interface add <ap> type __ap` and `iw dev <ap> del`). Single-PHY concurrent STA+AP on chipsets that support it relies on this surface. Same dispatch shape as `nmcli_invocation` — direct under root, `sudo -n iw` under a non-root service identity against a NOPASSWD drop-in.
+    access_path: sudoers/command
+    failure_mode: PHY capability probes degrade to "single-radio assumed" (concurrent STA+AP refused at apply time with operator-readable rationale); ensure_ap_vif_* helpers return PluginError::Transient with the underlying iw stderr; the steward keeps running.
+  - id: rfkill_invocation
+    need: invoke `rfkill` to set hardware/software radio block state at the kernel level. Used by the runtime supervisor to enforce flight-mode across radio families (Wi-Fi + Bluetooth) when nmcli's Wi-Fi-only toggle is insufficient, and to coordinate with the bluetooth plugin via the shared `RadioPolicy.flight_mode` bit. Read-only state lookups stay sysfs-direct via `/sys/class/rfkill` (no privilege required).
+    access_path: sudoers/command
+    failure_mode: structured event names the family that could not be blocked/unblocked; the steward keeps running; sysfs-read state continues to surface accurately for diagnostics.
+  # NOTE: `curl_invocation` was historically declared here as a privileged
+  # capability intent. That declaration was retired by the connectivity-check
+  # event-driven redesign: the routine reachability probe is a GET on a public
+  # endpoint that needs no root, and the default `probe_kind = off` means no
+  # probe runs at all without explicit operator opt-in. The plugin invokes
+  # `curl` (when needed by an opt-in probe mode) via direct exec; sudoers
+  # surface no longer covers it. If a future captive-portal credential-submit
+  # flow needs to bind a specific source interface that requires elevation,
+  # it will declare its own `captive_portal_credential_submit` intent with
+  # the elevation rationale recorded in the manifest at that time.
+  - id: nm_connection_control
+    need: query and modify NetworkManager connection profiles (list, activate, deactivate, edit). Implementation routes through `nmcli_invocation`; the intent stays declared independently so operator-facing tooling can surface what the plugin requires from the host.
+    access_path: sudoers/command
+    failure_mode: degraded networking-shelf state; structured event names the missing profile; no panic.
+  - id: wifi_radio_control
+    need: toggle Wi-Fi soft-block / unblock (the flight-mode signal device plugins consume). Implementation routes through `nmcli_invocation` for the operator-visible path plus `rfkill_invocation` when the supervisor needs to enforce a multi-family block (Wi-Fi + Bluetooth in lockstep for flight mode).
+    access_path: sudoers/command
+    failure_mode: warning + recoverable operator action; structured event distinguishes hardware-vs-software block; no panic.
+  - id: connectivity_query
+    need: read NetworkManager connectivity-check state (online / limited / portal / none) for shelf state reporting. Implementation routes through `nmcli_invocation` with read-only `general` / `connection show` argv shapes; the optional reachability probe (when the operator opted into a non-`off` `probe_kind`) invokes curl via direct exec without elevation.
+    access_path: sudoers/command
+    failure_mode: report unknown connectivity; structured event; no panic.
+
+required_binaries:
+  - name: nmcli
+    min_version: "1.30"
+    failure_mode: refuse to admit; structured admission error names the missing binary.
+  - name: iw
+    min_version: "5.16"
+    failure_mode: refuse to admit; PHY capability detection + virtual AP vif lifecycle have no fallback at this version.
+  - name: rfkill
+    min_version: "2.36"
+    failure_mode: warn at admission and degrade flight-mode coordination to the Wi-Fi-only nmcli path; structured event names the missing binary; the steward keeps running.
+  - name: curl
+    min_version: "7.74"
+    failure_mode: warn at admission. The default `probe_kind = off` means curl is unused at steady state; absence is benign. When the operator opts into a non-`off` `probe_kind` and curl is absent, the on-demand `refresh_connectivity` wire-op returns the subject with `internet_reachable = None` and the structured event names the missing binary; the steward keeps running.
+
+required_kernel_modules: []
+
+required_system_services:
+  - NetworkManager.service
+
+verification:
+  commands:
+    - "test -d /var/lib/evo"
+  expected:
+    - state directory exists as the steward identity
+
+host_provisioning: {}

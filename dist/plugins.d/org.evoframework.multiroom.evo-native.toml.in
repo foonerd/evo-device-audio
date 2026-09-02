@@ -1,0 +1,57 @@
+# Plugin config template — installed by the bootstrap script
+# at /etc/evo/plugins.d/org.evoframework.multiroom.evo-native.toml
+# (mode 0644, owned by the steward service user).
+#
+# Codifies the multiroom plugin's per-device role +
+# topology participation. Operator role choices:
+#
+#   - source: device captures audio from a local PCM (typically
+#             the playback chain's snd-aloop loopback) and fans
+#             frames out to receivers in the same group via the
+#             audio plane. Set `--multiroom-source-pcm` to the
+#             ALSA PCM the capture half binds (e.g.
+#             `hw:Loopback,1,0` for a standard snd-aloop wiring).
+#             Set `--multiroom-alsa-pcm` to the source-local DAC
+#             render target the plugin writes (defaults to
+#             `evo_local` when unset).
+#             Source role additionally requires
+#             `--multiroom-group-members` (the receiver device
+#             ids it fans out to) and
+#             `--multiroom-group-member-addresses` (each
+#             receiver's audio-plane host:port). The plugin
+#             instantiates the group from `group_members` on
+#             load and dials each address in
+#             `group_member_addresses` directly — the source-
+#             host is the active dialer, receivers stay passive
+#             listeners.
+#   - receiver: device renders frames received from the group's
+#               source host through `--multiroom-alsa-pcm` (the
+#               configured ALSA PCM, e.g. `evo` for the
+#               distribution's standard pcm alias).
+#   - auto: device admits with no role engaged. Plugin defers
+#           PCM choice; operator later flips to source or
+#           receiver via the `set_device_role` wire op (the
+#           framework's RoleStore substrate carries the live
+#           role, not this TOML).
+#
+# The `@MULTIROOM_*@` placeholders are substituted at install
+# time by bootstrap.sh from operator-provided flags.
+#
+# IMPORTANT — the `role` field below is a first-boot seed
+# only. The live role surface is the framework's `RoleStore`
+# substrate; bootstrap-time substitution sets the initial
+# value, but every subsequent role transition flows through
+# `set_device_role` and the plugin's substrate subscriber.
+# Hardware claims are gated on a live group with non-local
+# members at engage time — the role value here MUST NOT cause
+# any DAC open, loopback bridge, or audio-plane peer dial
+# absent a live group; the local-playback floor is preserved
+# by construction.
+
+role = "@MULTIROOM_ROLE@"
+group_id = "@MULTIROOM_GROUP_ID@"
+@MULTIROOM_GROUP_MEMBERS_LINE@
+@MULTIROOM_GROUP_MEMBER_ADDRESSES_LINE@
+@MULTIROOM_ALSA_PCM_LINE@
+@MULTIROOM_SOURCE_PCM_LINE@
+leader_ms = 200

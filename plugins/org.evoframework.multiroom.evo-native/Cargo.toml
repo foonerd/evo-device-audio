@@ -1,0 +1,52 @@
+[package]
+name = "org-evoframework-multiroom-evo-native"
+# Keep in sync with manifest.toml [plugin].version and PluginIdentity in describe().
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "evo-native multi-room audio-frame fan-out plugin. Bridges the local audio chain to the framework's audio-plane TCP transport: captures from the source-host's mpd output and fans audio frames to multi-room receivers; subscribes to incoming audio frames and renders to the local ALSA delivery chain on receivers. Stocks the audio.multiroom shelf at shape 1."
+
+[lib]
+path = "src/lib.rs"
+
+# Out-of-process wire binary — the production-shaped OOP entrypoint
+# the framework's release plane cross-builds, signs, packs, and
+# publishes as a plugin bundle. The companion in-process
+# admission path uses the lib crate directly.
+[[bin]]
+name = "multiroom-evo-native-wire"
+path = "src/bin/multiroom-evo-native-wire.rs"
+
+# `alsa-substrate` (off by default) pulls in the `alsa` crate
+# and turns on the receiver-side ALSA playback path. Without
+# the feature the plugin still admits, equips the audio-plane
+# handle, and counts incoming frames — the substrate proves
+# the wire-up; audible playback requires the substrate
+# feature. Production builds (Pi 5, amd64 with audio
+# hardware) build with the feature on; CI host builds skip
+# it to avoid the libasound2-dev dependency.
+
+[features]
+default = []
+alsa-substrate = ["dep:alsa"]
+
+[dependencies]
+anyhow = { workspace = true }
+evo-plugin-sdk = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "macros", "time"] }
+toml = "0.8"
+tracing = { workspace = true }
+base64 = { workspace = true }
+alsa = { version = "0.10", optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+
+[lints]
+workspace = true

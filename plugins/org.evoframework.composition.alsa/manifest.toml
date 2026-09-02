@@ -1,0 +1,81 @@
+[plugin]
+name = "org.evoframework.composition.alsa"
+# Keep in sync with this crate's Cargo.toml [package].version (PluginIdentity + packaging).
+version = "0.1.0"
+contract = 1
+
+[target]
+shelf = "audio.composition"
+shape = 2
+
+[kind]
+instance = "singleton"
+interaction = "respondent"
+
+[transport]
+type = "in-process"
+exec = "<compiled-in>"
+
+[trust]
+class = "standard"
+
+[prerequisites]
+evo_min_version = "0.1.12"
+os_family = "linux"
+outbound_network = false
+filesystem_scopes = []
+
+[resources]
+max_memory_mb = 32
+max_cpu_percent = 5
+
+[lifecycle]
+# Reactive-only: the plugin is topology-driven via the
+# framework's audio_routing substrate. Composition mode changes
+# arrive as RouteChangeCallback invocations; no operator-tunable
+# TOML fields exist for this plugin, and any future operator
+# surface would land via wire ops + substrate subscriptions, not
+# TOML edits. Frozen would also be defensible but reactive-only
+# is the future-aligned shape (the plugin's reactivity is
+# already wired through the substrate).
+mode = "reactive-only"
+autostart = true
+restart_on_crash = true
+restart_budget = 5
+
+[capabilities.respondent]
+request_types = ["composition.select_mode"]
+response_budget_ms = 1000
+
+# Audio data plane: composition stage. The framework configures
+# CompositionEndpoints (input + output) and a negotiated
+# AudioFormat per topology; this plugin opens the endpoints,
+# drives audio bytes through them, and reacts to topology
+# rewires through a registered RouteChangeCallback. Audio bytes
+# never traverse the wire protocol or any SDK callback — they
+# flow exclusively through the OS-native primitive the
+# framework selected (ALSA loopback for the reference build).
+[capabilities.composition]
+input_kind = "audio.pcm"
+output_kind = "audio.pcm"
+default_mode = "passthrough"
+
+# Passthrough mode: byte-identical copy from input endpoint to
+# output endpoint, no transformation. Preserves bit-perfect by
+# definition. Subsequent commits layer further modes (resampler,
+# dsd_to_pcm) onto this same plugin without requiring a shape
+# bump.
+[[capabilities.composition.modes]]
+name = "passthrough"
+preserves_bit_perfect = true
+
+# EQ-only mode: 10-band parametric EQ. Applies the configured
+# biquad-cascade per channel to s16le / f32le PCM streams. The
+# operator's per-band parameters (freq_hz, gain_db, Q) live in
+# the `audio.options.settings` subject; the plugin subscribes
+# and recomputes biquad coefficients on every change. Does NOT
+# preserve bit-perfect — the byte stream changes whenever
+# `eq_engaged = true` AND any band has non-zero gain.
+[[capabilities.composition.modes]]
+name = "eq_only"
+preserves_bit_perfect = false

@@ -1,0 +1,114 @@
+[plugin]
+name = "org.evoframework.network"
+version = "0.1.0"
+contract = 1
+
+[target]
+shelf = "networking.link"
+shape = 1
+
+[kind]
+instance = "singleton"
+interaction = "respondent"
+
+[transport]
+type = "out-of-process"
+exec = "plugin.bin"
+
+[trust]
+class = "standard"
+
+[prerequisites]
+evo_min_version = "0.1.11-rc.1"
+os_family = "linux"
+outbound_network = false
+filesystem_scopes = []
+
+[resources]
+max_memory_mb = 64
+max_cpu_percent = 10
+
+[lifecycle]
+# The framework's reload runtime checks `mode` to decide
+# which path to take on operator-gestured reload. `mode`
+# defaults to `Frozen` (refuses reload) when not declared.
+# The supervisor's multi-source ingest + adaptive_tick +
+# probe URL configuration are operator-tunable; reload
+# requires a clean teardown of the rtnetlink / NM / polling
+# sources and re-admit at the new configuration, so we
+# declare `reload-cleanable`. The legacy
+# `hot_reload = "restart"` field previously carried alone
+# is now removed — `mode` is the canonical surface.
+mode = "reload-cleanable"
+autostart = true
+restart_on_crash = true
+restart_budget = 5
+
+[capabilities.respondent]
+request_types = [
+    "network.nm.status",
+    "network.nm.scan",
+    "network.nm.intent.get",
+    "network.nm.intent.set",
+    "network.nm.intent.apply",
+    "network.nm.captive.status",
+    "network.nm.captive.start",
+    "network.nm.captive.submit",
+    "network.nm.captive.complete",
+    "network.nm.captive.session.start",
+    "network.nm.captive.upstream.fetch",
+    "network.nm.captive.session.close",
+    "network.nm.security.status",
+    "network.nm.security.harden",
+    "network.nm.flight_mode.get",
+    "network.nm.flight_mode.set",
+    "network.nm.radio.status",
+    "network.nm.radio.set",
+    "network.nm.supervisor.status",
+    "network.nm.wifi_devices",
+    "network.nm.wifi.disconnect",
+    "network.nm.wifi.forget",
+    "network.refresh_connectivity",
+]
+response_budget_ms = 15000
+
+# Per-verb capability gate declarations.
+#
+# Read-only verbs — status / intent.get / wifi_devices /
+# supervisor.status / refresh_connectivity / scan /
+# flight_mode.get / radio.status / captive.status — default to
+# anonymous-OK. Every prior-art peer (NetworkManager's
+# `nmcli device wifi list`, iOS, Android, classic Volumio)
+# lists networks without elevation; discovery reconfigures
+# nothing.
+#
+# Write-class verbs — the paired-operator connect path.
+# `intent.set` / `intent.apply` (join a network) and
+# `captive.start` / `captive.submit` / `captive.complete` (walk
+# the portal on a network already being joined) gate at
+# `write:network_admin`. Connecting to Wi-Fi is the most basic
+# network operation on every consumer device; no peer forces a
+# fresh admin re-auth on every join. A paired operator holds
+# `write` continuously; anonymous sessions lack it and are
+# refused.
+#
+# Step-up verbs — destructive posture changes that DO warrant
+# a fresh operator-presence proof: `flight_mode.set` (kills
+# every wireless family device-wide), `radio.set` (per-family
+# radio kill), `security.harden` (rewrites secret-at-rest
+# configuration).
+[capabilities.respondent.verb_capabilities]
+"network.nm.intent.set" = { kind = "write", scope = "network_admin" }
+"network.nm.intent.apply" = { kind = "write", scope = "network_admin" }
+"network.nm.wifi.disconnect" = { kind = "write", scope = "network_admin" }
+"network.nm.wifi.forget" = { kind = "write", scope = "network_admin" }
+"network.nm.captive.start" = { kind = "write", scope = "network_admin" }
+"network.nm.captive.submit" = { kind = "write", scope = "network_admin" }
+"network.nm.captive.complete" = { kind = "write", scope = "network_admin" }
+# See manifest.toml — session_id unguessability is the auth for
+# upstream.fetch + session.close; session.start is the sole
+# capability-gated entry point.
+"network.nm.captive.session.start" = { kind = "write", scope = "network_admin" }
+"network.nm.security.harden" = { kind = "step_up", scope = "network_admin" }
+"network.nm.flight_mode.set" = { kind = "step_up", scope = "network_admin" }
+"network.nm.radio.set" = { kind = "step_up", scope = "network_admin" }
