@@ -57,7 +57,7 @@ OOP_PLUGINS=(
 # OOP_PLUGINS in the change that ships it. The parity test requires every
 # plugin with an out-of-process manifest to be on exactly one of the two.
 OOP_PLUGINS_STAGED=(
-    "org.evoframework.receiver.bluetooth:org-evoframework-receiver-bluetooth:receiver-bluetooth-wire:"
+    "org.evoframework.receiver.bluetooth:org-evoframework-receiver-bluetooth:receiver-bluetooth-wire:alsa-substrate"
 )
 
 # Expected admitted-plugin count after a clean install/reinstall.

@@ -20,9 +20,12 @@
 //! needs no scope. The state is published on the `audio_receiver_bluetooth`
 //! subject. No link key is ever part of the state, a log line or an error.
 //!
-//! This release registers the sink endpoint but does not yet take audio from
-//! a connected device: a source that starts playing finds its stream
-//! unacquired.
+//! A source that starts playing is taken only once everything that can refuse
+//! has agreed: the Loopback device opens and the player takes the capture.
+//! The audio is decoded in process (SBC), a 48 kHz stream is converted to
+//! the player's 44.1 kHz, and it plays through the local player like any
+//! other queue item. Volume and track information from the phone (AVRCP)
+//! are not in this release.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -39,9 +42,18 @@ use evo_plugin_sdk::Manifest;
 
 pub mod bluez;
 pub mod dbus;
+pub mod elastic;
+pub mod pipeline;
+pub mod player;
 pub mod policy;
+pub mod resample;
+pub mod rtp;
 pub mod runtime;
+pub mod sink;
 pub mod state;
+pub mod stream;
+#[cfg(test)]
+mod testdata;
 
 use runtime::{is_verb, BluetoothRuntime, RuntimeConfig, VerbError, VERBS};
 
@@ -120,10 +132,31 @@ impl Plugin for ReceiverBluetoothPlugin {
                     ctx.state_dir.display()
                 ))
             })?;
+            // The player is `playback.mpd`, reached by its verbs. Without the
+            // peer dispatcher no stream is taken, so a phone is never
+            // connected to a sink that then plays nothing.
+            let player: Arc<dyn player::Player> = match ctx
+                .shelf_request_dispatcher
+                .clone()
+            {
+                Some(d) => Arc::new(player::PeerPlayer::new(d)),
+                None => {
+                    tracing::warn!(
+                        plugin = PLUGIN_NAME,
+                        "no shelf request dispatcher in the load context; streams are left \
+                         unacquired until the steward provides one"
+                    );
+                    Arc::new(player::NoPlayer)
+                }
+            };
             let rt = Arc::new(BluetoothRuntime::open(
                 &ctx.state_dir,
                 RuntimeConfig::production(),
                 Arc::new(dbus::SystemConnector),
+                stream::Audio {
+                    player,
+                    pcm: sink::production_opener(),
+                },
             ));
             if let Err(e) = rt
                 .attach_subject_publisher(Arc::clone(&ctx.subject_announcer))

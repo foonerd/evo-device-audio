@@ -7,7 +7,9 @@ has_os_dependencies: false
 # Out-of-process plugin shipped as a signed bundle. The plugin is the sink: it
 # needs no host binary, no systemd unit and no sudo. While enabled it holds one
 # connection to the system message bus, over which it talks to the platform's
-# Bluetooth stack, and nothing else outside its own state directory:
+# Bluetooth stack, and, while a source streams, one playback substream of the
+# ALSA Loopback and the player's verbs. Nothing else outside its own state
+# directory:
 #
 #   - the system message bus, to register an A2DP sink endpoint with the
 #     Bluetooth stack, register a pairing agent for as long as a pairing window
@@ -25,6 +27,16 @@ capability_intent:
     need: connect to the system message bus and talk to the platform's Bluetooth stack (org.bluez) to register an A2DP sink endpoint, register a pairing agent for the length of a pairing window, read and set the adapter's power, discoverable and pairable flags, list the known devices, mark a newly paired one trusted and remove one.
     access_path: system message bus
     failure_mode: the stack being absent, the adapter missing or blocked, or the registration being refused leaves the plugin enabled but degraded with a reason code (bluetooth_unavailable, no_adapter, adapter_blocked, endpoint_refused); nothing is left registered, the adapter is not left visible, and the plugin tries again.
+
+  - id: loopback_substream
+    need: open the reserved ALSA Loopback playback substream `hw:Loopback,0,5` for writing, and write the decoded audio of one stream to it; the player plays the capture end of the same substream.
+    access_path: direct device (ALSA)
+    failure_mode: a missing Loopback or a substream held by something else leaves the stream unacquired and the sink shows `blocked` with reason `loopback_unavailable`; nothing is queued in the player; the sink stays enabled and the source waits.
+
+  - id: player_verbs
+    need: ask the `playback.mpd` plugin, by its `audio.playback` verbs, to play, tag and end the capture named `bluetooth`.
+    access_path: peer dispatch
+    failure_mode: a player that is playing another capture leaves the stream unacquired and the sink shows `blocked` with reason `capture_busy`; a player that cannot be reached or refuses leaves it unacquired with reason `playback_refused`; a player that goes away mid-stream ends the stream; nothing is left half open.
 
 required_binaries: []
 

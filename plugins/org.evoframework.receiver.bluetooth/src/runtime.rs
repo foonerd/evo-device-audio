@@ -25,12 +25,19 @@ use evo_plugin_sdk::contract::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc::{
+    unbounded_channel, UnboundedReceiver, UnboundedSender,
+};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use crate::bluez::{AdapterInfo, Bluez, BtError, Connector, DeviceInfo, Event};
+use crate::bluez::{
+    device_of_transport, AdapterInfo, Bluez, BtError, Connector, DeviceInfo,
+    Event, TransportState,
+};
 use crate::policy::{is_address, PairingGate};
 use crate::state::{self, Persisted};
+use crate::stream::{Audio, End, Note, Stream};
 
 /// Subject type of the receiver's state.
 pub const SUBJECT_TYPE: &str = "audio_receiver_bluetooth";
@@ -91,6 +98,9 @@ pub fn addressing() -> ExternalAddressing {
 pub struct RuntimeConfig {
     /// How long to wait before trying again after a failure.
     pub retry_every: Duration,
+    /// How often a running stream checks that the capture is still the
+    /// player's.
+    pub watch_every: Duration,
 }
 
 impl RuntimeConfig {
@@ -98,6 +108,7 @@ impl RuntimeConfig {
     pub fn production() -> Self {
         Self {
             retry_every: Duration::from_secs(15),
+            watch_every: Duration::from_secs(2),
         }
     }
 }
@@ -150,10 +161,44 @@ pub struct Envelope {
     /// The pairing window, while it is open.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pairing: Option<PairingInfo>,
+    /// The stream being played, while there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<StreamingInfo>,
+    /// Why a source that wants to stream is not being played: one of
+    /// `capture_busy` (another capture is playing), `playback_refused`,
+    /// `loopback_unavailable`, `transport_refused`, `unsupported_rate`.
+    /// Absent when nothing is being refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
     /// The devices the stack knows (empty while disabled or degraded).
     pub devices: Vec<DeviceInfo>,
     /// Milliseconds since the Unix epoch at the last change.
     pub last_update_at_ms: u64,
+}
+
+/// The stream being played, as shown to the operator.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct StreamingInfo {
+    /// The device that is playing.
+    pub device: DeviceBrief,
+    /// When the stream began, in milliseconds since the epoch.
+    pub since_ms: u64,
+}
+
+/// A device, as shown beside a stream.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DeviceBrief {
+    /// The device's address.
+    pub address: String,
+    /// The name it gave.
+    pub name: String,
+}
+
+/// A stream in progress.
+struct Running {
+    stream: Stream,
+    device: DeviceBrief,
+    since_ms: u64,
 }
 
 struct Window {
@@ -179,6 +224,16 @@ struct Inner {
     epoch: u64,
     /// Bumped every time a window opens, so a late timer is ignored.
     window_seq: u64,
+    /// The stream being played.
+    stream: Option<Running>,
+    /// The transport of a source that wants to stream and is being refused.
+    waiting: Option<String>,
+    /// Why it is refused.
+    blocked: Option<String>,
+    /// Numbers the streams, so a late note for an earlier one is ignored.
+    stream_seq: u64,
+    /// Tries a refused source again.
+    stream_retry: Option<JoinHandle<()>>,
 }
 
 /// The runtime behind the verbs.
@@ -187,6 +242,9 @@ pub struct BluetoothRuntime {
     cfg: RuntimeConfig,
     connector: Arc<dyn Connector>,
     gate: Arc<PairingGate>,
+    audio: Audio,
+    notes_tx: UnboundedSender<Note>,
+    notes_rx: StdMutex<Option<UnboundedReceiver<Note>>>,
     inner: Mutex<Inner>,
     publisher: StdMutex<Option<Arc<dyn SubjectAnnouncer>>>,
 }
@@ -299,12 +357,17 @@ impl BluetoothRuntime {
         state_dir: &Path,
         cfg: RuntimeConfig,
         connector: Arc<dyn Connector>,
+        audio: Audio,
     ) -> Self {
+        let (notes_tx, notes_rx) = unbounded_channel();
         Self {
             state_dir: state_dir.to_path_buf(),
             cfg,
             connector,
             gate: Arc::new(PairingGate::new()),
+            audio,
+            notes_tx,
+            notes_rx: StdMutex::new(Some(notes_rx)),
             inner: Mutex::new(Inner {
                 persisted: state::load(state_dir),
                 base: Base::Disabled,
@@ -317,6 +380,11 @@ impl BluetoothRuntime {
                 events: None,
                 epoch: 0,
                 window_seq: 0,
+                stream: None,
+                waiting: None,
+                blocked: None,
+                stream_seq: 0,
+                stream_retry: None,
             }),
             publisher: StdMutex::new(None),
         }
@@ -329,6 +397,7 @@ impl BluetoothRuntime {
             Base::Starting => "starting",
             Base::Degraded(_) => "degraded",
             Base::Running if g.window.is_some() => "pairing",
+            Base::Running if g.stream.is_some() => "streaming",
             Base::Running if g.devices.iter().any(|d| d.connected) => {
                 "connected"
             }
@@ -356,6 +425,11 @@ impl BluetoothRuntime {
             pairing: g.window.as_ref().map(|w| PairingInfo {
                 until_ms: w.until_ms,
             }),
+            streaming: g.stream.as_ref().map(|r| StreamingInfo {
+                device: r.device.clone(),
+                since_ms: r.since_ms,
+            }),
+            blocked: if running { g.blocked.clone() } else { None },
             devices: if running {
                 g.devices.clone()
             } else {
@@ -416,6 +490,7 @@ impl BluetoothRuntime {
 
     /// Start (or try again). Returns the state after the attempt.
     async fn start(self: &Arc<Self>, from_retry: bool) -> Envelope {
+        self.ensure_notes_task();
         let env = {
             let mut g = self.inner.lock().await;
             if !g.persisted.enabled || g.base == Base::Running {
@@ -569,6 +644,14 @@ impl BluetoothRuntime {
                     if let Some(w) = g.window.take() {
                         w.timer.abort();
                     }
+                    // The stream is over with the stack. The player is still
+                    // told, or it would play the capture's silence.
+                    self.end_stream(&mut g, false).await;
+                    g.waiting = None;
+                    g.blocked = None;
+                    if let Some(retry) = g.stream_retry.take() {
+                        retry.abort();
+                    }
                     g.bluez = None;
                     g.adapter = None;
                     g.devices.clear();
@@ -577,6 +660,9 @@ impl BluetoothRuntime {
                     self.schedule_retry(&mut g);
                 }
                 Event::Back => {}
+                Event::Transport { path, state } => {
+                    self.on_transport(&mut g, path, state).await;
+                }
             }
             self.envelope_of(&g)
         };
@@ -798,6 +884,171 @@ impl BluetoothRuntime {
         self.stop_locked(&mut g).await;
     }
 
+    /// Start the task that hears from running streams, once.
+    fn ensure_notes_task(self: &Arc<Self>) {
+        let Some(mut rx) = self
+            .notes_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        let weak: Weak<Self> = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while let Some(note) = rx.recv().await {
+                let Some(rt) = weak.upgrade() else { break };
+                rt.on_note(note).await;
+            }
+        });
+    }
+
+    /// A transport changed state.
+    async fn on_transport(
+        self: &Arc<Self>,
+        g: &mut Inner,
+        path: String,
+        state: TransportState,
+    ) {
+        match state {
+            TransportState::Pending | TransportState::Active => {
+                if g.stream.is_none()
+                    && g.waiting.as_deref() != Some(path.as_str())
+                {
+                    self.try_stream(g, &path).await;
+                }
+            }
+            TransportState::Idle => {
+                if g.stream.as_ref().is_some_and(|r| r.stream.path() == path) {
+                    // the source stopped: what is held plays out first
+                    self.end_stream(g, true).await;
+                }
+                if g.waiting.as_deref() == Some(path.as_str()) {
+                    g.waiting = None;
+                    g.blocked = None;
+                    if let Some(retry) = g.stream_retry.take() {
+                        retry.abort();
+                    }
+                }
+            }
+        }
+    }
+
+    /// A source at `path` wants to stream: take it if it can be played, and
+    /// say why not if it cannot.
+    async fn try_stream(self: &Arc<Self>, g: &mut Inner, path: &str) {
+        let Some(bluez) = g.bluez.clone() else { return };
+        let address = device_of_transport(path).unwrap_or_default();
+        let name = g
+            .devices
+            .iter()
+            .find(|d| d.address.eq_ignore_ascii_case(&address))
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| address.clone());
+        g.stream_seq += 1;
+        match Stream::start(
+            &self.audio,
+            bluez,
+            path,
+            &name,
+            g.stream_seq,
+            self.notes_tx.clone(),
+            self.cfg.watch_every,
+        )
+        .await
+        {
+            Ok(stream) => {
+                g.stream = Some(Running {
+                    stream,
+                    device: DeviceBrief { address, name },
+                    since_ms: now_ms(),
+                });
+                g.blocked = None;
+                g.waiting = None;
+                if let Some(retry) = g.stream_retry.take() {
+                    retry.abort();
+                }
+            }
+            Err(why) => {
+                tracing::info!(
+                    reason = why,
+                    "a source wants to stream and is not taken"
+                );
+                g.blocked = Some(why.to_string());
+                g.waiting = Some(path.to_string());
+                self.schedule_stream_retry(g, path.to_string());
+            }
+        }
+    }
+
+    /// Ask again, now and then, while a source is waiting to be played.
+    fn schedule_stream_retry(self: &Arc<Self>, g: &mut Inner, path: String) {
+        if let Some(old) = g.stream_retry.take() {
+            old.abort();
+        }
+        let weak: Weak<Self> = Arc::downgrade(self);
+        let every = self.cfg.retry_every;
+        g.stream_retry = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                let Some(rt) = weak.upgrade() else { return };
+                let env = {
+                    let mut g = rt.inner.lock().await;
+                    if g.base != Base::Running
+                        || g.stream.is_some()
+                        || g.waiting.as_deref() != Some(path.as_str())
+                    {
+                        return;
+                    }
+                    rt.try_stream(&mut g, &path).await;
+                    if g.stream.is_none() {
+                        continue;
+                    }
+                    rt.envelope_of(&g)
+                };
+                rt.publish(&env).await;
+                return;
+            }
+        }));
+    }
+
+    /// End the stream in progress, if there is one.
+    async fn end_stream(&self, g: &mut Inner, drain: bool) {
+        if let Some(running) = g.stream.take() {
+            running.stream.finish(drain, &self.audio).await;
+        }
+    }
+
+    /// A running stream ended on its own.
+    async fn on_note(self: &Arc<Self>, note: Note) {
+        let env = {
+            let mut g = self.inner.lock().await;
+            if g.stream.as_ref().map(|r| r.stream.id()) != Some(note.id) {
+                return;
+            }
+            self.end_stream(&mut g, note.end.drains()).await;
+            match &note.end {
+                // A source that is simply done, and an operator who stopped
+                // the capture, leave nothing to explain.
+                End::SourceEnded | End::PlayerEnded | End::PlayerGone => {}
+                End::DeviceFailed(why) => {
+                    tracing::warn!(error = %why, "the stream ended: the device failed");
+                    g.blocked =
+                        Some(crate::stream::refusal::LOOPBACK.to_string());
+                }
+                End::UnsupportedRate(hz) => {
+                    tracing::warn!(
+                        hz,
+                        "the stream ended: a rate the sink does not serve"
+                    );
+                    g.blocked = Some("unsupported_rate".to_string());
+                }
+            }
+            self.envelope_of(&g)
+        };
+        self.publish(&env).await;
+    }
+
     async fn stop_locked(&self, g: &mut Inner) {
         if let Some(pending) = g.retry.take() {
             pending.abort();
@@ -806,6 +1057,14 @@ impl BluetoothRuntime {
             events.abort();
         }
         g.epoch += 1;
+        if let Some(retry) = g.stream_retry.take() {
+            retry.abort();
+        }
+        // A stream in progress is given back and taken out of the player
+        // before anything is withdrawn.
+        self.end_stream(g, false).await;
+        g.waiting = None;
+        g.blocked = None;
         self.end_window(g, true).await;
         if let Some(bluez) = g.bluez.take() {
             bluez.unregister_endpoint().await;
@@ -934,18 +1193,42 @@ mod tests {
         conn: Arc<FakeConnector>,
         ann: Arc<Capturing>,
         dir: tempfile::TempDir,
+        player: Arc<crate::player::fake::FakePlayer>,
+        written: Arc<std::sync::Mutex<Vec<i16>>>,
     }
 
     fn cfg() -> RuntimeConfig {
         RuntimeConfig {
             retry_every: Duration::from_millis(500),
+            watch_every: Duration::from_millis(100),
         }
     }
 
     async fn rig_over(bt: Arc<FakeBluez>, dir: tempfile::TempDir) -> Rig {
+        rig_with(bt, dir, cfg(), crate::sink::fake::FakePcm::new()).await
+    }
+
+    async fn rig_with(
+        bt: Arc<FakeBluez>,
+        dir: tempfile::TempDir,
+        cfg: RuntimeConfig,
+        (pcm, written): (
+            crate::sink::fake::FakePcm,
+            Arc<std::sync::Mutex<Vec<i16>>>,
+        ),
+    ) -> Rig {
         let conn = FakeConnector::to(&bt);
-        let rt =
-            Arc::new(BluetoothRuntime::open(dir.path(), cfg(), conn.clone()));
+        let player = crate::player::fake::FakePlayer::new();
+        let audio = Audio {
+            player: player.clone(),
+            pcm: crate::sink::fake::FakeOpener::repeating(pcm),
+        };
+        let rt = Arc::new(BluetoothRuntime::open(
+            dir.path(),
+            cfg,
+            conn.clone(),
+            audio,
+        ));
         let ann = Arc::new(Capturing::default());
         rt.attach_subject_publisher(ann.clone()).await.unwrap();
         Rig {
@@ -954,6 +1237,8 @@ mod tests {
             conn,
             ann,
             dir,
+            player,
+            written,
         }
     }
 
@@ -1718,5 +2003,494 @@ mod tests {
                 panic!("{verb} is listed but not dispatched");
             }
         }
+    }
+
+    // ----- streaming: real time, because a real writer thread runs -----
+
+    const TPATH: &str = "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/fd1";
+    const PHONE: &str = "E0:8F:4C:9E:A7:72";
+
+    fn fast() -> RuntimeConfig {
+        RuntimeConfig {
+            retry_every: Duration::from_millis(100),
+            watch_every: Duration::from_millis(40),
+        }
+    }
+
+    async fn stream_rig_with(
+        pcm: (crate::sink::fake::FakePcm, Arc<std::sync::Mutex<Vec<i16>>>),
+    ) -> (Rig, crate::bluez::fake::Link) {
+        stream_rig_cfg(fast(), pcm).await
+    }
+
+    async fn stream_rig_cfg(
+        cfg: RuntimeConfig,
+        pcm: (crate::sink::fake::FakePcm, Arc<std::sync::Mutex<Vec<i16>>>),
+    ) -> (Rig, crate::bluez::fake::Link) {
+        let bt = FakeBluez::new(Some(adapter(true)));
+        bt.add_paired(PHONE, "Test phone");
+        let r = rig_with(bt, tempfile::tempdir().unwrap(), cfg, pcm).await;
+        r.rt.enable().await.unwrap();
+        let link = r.bt.add_transport(TPATH);
+        (r, link)
+    }
+
+    async fn stream_rig() -> (Rig, crate::bluez::fake::Link) {
+        stream_rig_with(crate::sink::fake::FakePcm::new()).await
+    }
+
+    async fn word_is(r: &Rig, want: &str) {
+        for _ in 0..500 {
+            if r.rt.get_state().await.state == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never reached {want}: {:?}", r.rt.get_state().await);
+    }
+
+    async fn play_vector(link: &crate::bluez::fake::Link) -> Vec<i16> {
+        let (frames, expected) =
+            crate::testdata::vector(crate::testdata::XQ_44K);
+        for pk in
+            crate::testdata::packets(&crate::testdata::split(&frames), 3, 100)
+        {
+            link.send(pk);
+        }
+        expected
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_that_starts_streaming_is_played_through_and_ends_cleanly()
+    {
+        let (r, link) = stream_rig().await;
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let e = r.rt.get_state().await;
+        let streaming = e.streaming.expect("streaming is shown");
+        assert_eq!(
+            streaming.device,
+            DeviceBrief {
+                address: PHONE.into(),
+                name: "Test phone".into()
+            }
+        );
+        assert!(streaming.since_ms > 0);
+        assert!(e.blocked.is_none());
+        assert_eq!(
+            r.player.calls()[0],
+            crate::player::fake::Call::Play(crate::player::Tags::for_device(
+                "Test phone"
+            ))
+        );
+        let expected = play_vector(&link).await;
+        link.hang_up();
+        word_is(&r, "ready").await;
+        assert_eq!(
+            *r.written.lock().unwrap(),
+            expected,
+            "all of it, exactly as decoded"
+        );
+        assert_eq!(r.bt.st.lock().unwrap().released, [TPATH]);
+        assert_eq!(
+            r.player.calls().last(),
+            Some(&crate::player::fake::Call::End)
+        );
+        assert!(r.rt.get_state().await.streaming.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_source_waits_and_the_first_is_undisturbed() {
+        let (r, _link) = stream_rig().await;
+        r.bt.add_paired("AA:BB:CC:DD:EE:02", "Second");
+        let second = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_02/fd2";
+        let _l2 = r.bt.add_transport(second);
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        r.bt.transport_is(second, TransportState::Pending);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            r.bt.st.lock().unwrap().acquired,
+            [TPATH],
+            "the second is left unacquired"
+        );
+        let e = r.rt.get_state().await;
+        assert_eq!(e.streaming.unwrap().device.address, PHONE);
+        assert_eq!(
+            r.player
+                .count(|c| matches!(c, crate::player::fake::Call::Play(_))),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_that_is_refused_is_shown_blocked_and_played_when_it_can_be(
+    ) {
+        let (r, _link) = stream_rig().await;
+        *r.player.play_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Busy);
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        for _ in 0..300 {
+            if r.rt.get_state().await.blocked.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let e = r.rt.get_state().await;
+        assert_eq!(e.blocked.as_deref(), Some("capture_busy"));
+        assert_ne!(e.state, "streaming");
+        assert!(
+            r.bt.st.lock().unwrap().acquired.is_empty(),
+            "left unacquired"
+        );
+        // the other capture ends; the source is still waiting
+        *r.player.play_error.lock().unwrap() = None;
+        word_is(&r, "streaming").await;
+        let e = r.rt.get_state().await;
+        assert!(e.blocked.is_none());
+        assert_eq!(r.bt.st.lock().unwrap().acquired, [TPATH]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_that_gives_up_waiting_clears_the_block_and_is_not_tried_again(
+    ) {
+        let (r, _link) = stream_rig().await;
+        *r.player.play_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Busy);
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        for _ in 0..300 {
+            if r.rt.get_state().await.blocked.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        r.bt.transport_is(TPATH, TransportState::Idle);
+        for _ in 0..300 {
+            if r.rt.get_state().await.blocked.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(r.rt.get_state().await.blocked.is_none());
+        *r.player.play_error.lock().unwrap() = None;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_ne!(
+            r.rt.get_state().await.state,
+            "streaming",
+            "nothing is taken that stopped asking"
+        );
+        assert!(r.bt.st.lock().unwrap().acquired.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_that_is_refused_twice_is_still_tried_a_third_time() {
+        let (r, _link) = stream_rig().await;
+        let busy = || Some(crate::player::PlayerError::Busy);
+        r.player
+            .play_script
+            .lock()
+            .unwrap()
+            .extend([busy(), busy(), None]);
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        assert_eq!(
+            r.player
+                .count(|c| matches!(c, crate::player::fake::Call::Play(_))),
+            3
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_source_that_signals_again_is_not_asked_about_again_before_its_turn(
+    ) {
+        let slow = RuntimeConfig {
+            retry_every: Duration::from_secs(30),
+            watch_every: Duration::from_millis(40),
+        };
+        let (r, _link) =
+            stream_rig_cfg(slow, crate::sink::fake::FakePcm::new()).await;
+        *r.player.play_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Busy);
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        for _ in 0..300 {
+            if r.rt.get_state().await.blocked.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        r.bt.transport_is(TPATH, TransportState::Active);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            r.player
+                .count(|c| matches!(c, crate::player::fake::Call::Play(_))),
+            1,
+            "one ask; the next is the timer's"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_device_going_idle_does_not_end_the_stream_in_progress() {
+        let (r, _link) = stream_rig().await;
+        r.bt.add_paired("AA:BB:CC:DD:EE:02", "Second");
+        let second = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_02/fd2";
+        let _l2 = r.bt.add_transport(second);
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        r.bt.transport_is(second, TransportState::Idle);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(r.rt.get_state().await.state, "streaming");
+        assert!(r.bt.st.lock().unwrap().released.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_note_from_an_earlier_stream_ends_nothing() {
+        let (r, _link) = stream_rig().await;
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let first =
+            r.rt.inner.lock().await.stream.as_ref().unwrap().stream.id();
+        // nothing is streaming after this ...
+        r.bt.transport_is(TPATH, TransportState::Idle);
+        word_is(&r, "ready").await;
+        // ... so a stale note about a device failure changes nothing
+        r.rt.notes_tx
+            .send(Note {
+                id: first,
+                end: End::DeviceFailed("late".into()),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(r.rt.get_state().await.blocked.is_none());
+        // and a second stream is not ended by the first one's late note
+        let _link2 = r.bt.add_transport(TPATH);
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let second =
+            r.rt.inner.lock().await.stream.as_ref().unwrap().stream.id();
+        assert_ne!(second, first, "every stream has a number of its own");
+        r.rt.notes_tx
+            .send(Note {
+                id: first,
+                end: End::PlayerEnded,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(r.rt.get_state().await.state, "streaming");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rate_the_sink_does_not_serve_ends_the_stream_and_says_so() {
+        let (r, link) = stream_rig().await;
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let (frames, _) = crate::testdata::vector(crate::testdata::RATE_32K);
+        link.send(
+            crate::testdata::packets(&crate::testdata::split(&frames), 4, 0)
+                .remove(0),
+        );
+        word_is(&r, "ready").await;
+        assert_eq!(
+            r.rt.get_state().await.blocked.as_deref(),
+            Some("unsupported_rate")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operator_stop_is_prompt_even_when_the_device_has_no_room() {
+        let (mut pcm, written) = crate::sink::fake::FakePcm::new();
+        pcm.full_every = 1;
+        let (r, link) = stream_rig_with((pcm, written)).await;
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let _ = play_vector(&link).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let t = std::time::Instant::now();
+        *r.player.tags_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Absent);
+        word_is(&r, "ready").await;
+        assert!(
+            t.elapsed() < Duration::from_millis(1_200),
+            "nothing is held back for an operator's stop: {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_the_stack_has_not_listed_is_shown_by_its_address() {
+        let (r, _link) = stream_rig().await;
+        let stranger = "/org/bluez/hci0/dev_11_22_33_44_55_66/fd3";
+        let _l = r.bt.add_transport(stranger);
+        r.bt.transport_is(stranger, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let d = r.rt.get_state().await.streaming.unwrap().device;
+        assert_eq!(d.name, d.address);
+        assert_eq!(d.address, "11:22:33:44:55:66");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_block_does_not_outlive_the_stack_it_was_shown_for() {
+        let (r, _link) = stream_rig().await;
+        *r.player.play_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Busy);
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        for _ in 0..300 {
+            if r.rt.get_state().await.blocked.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        r.bt.send(Event::Gone);
+        word_is(&r, "degraded").await;
+        *r.player.play_error.lock().unwrap() = None;
+        word_is(&r, "ready").await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let e = r.rt.get_state().await;
+        assert!(e.blocked.is_none(), "{e:?}");
+        assert_eq!(e.state, "ready", "and the old source is not taken");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_source_going_idle_ends_the_stream_and_what_is_held_plays_out()
+    {
+        let (r, link) = stream_rig().await;
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let expected = play_vector(&link).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        r.bt.transport_is(TPATH, TransportState::Idle);
+        word_is(&r, "ready").await;
+        assert_eq!(*r.written.lock().unwrap(), expected);
+        assert_eq!(r.bt.st.lock().unwrap().released, [TPATH]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_operator_stopping_the_capture_ends_the_stream_and_gives_it_back(
+    ) {
+        let (r, _link) = stream_rig().await;
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        *r.player.tags_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Absent);
+        word_is(&r, "ready").await;
+        assert_eq!(
+            r.bt.st.lock().unwrap().released,
+            [TPATH],
+            "the source is told to stop"
+        );
+        assert!(
+            r.rt.get_state().await.blocked.is_none(),
+            "an operator's stop is not a fault"
+        );
+        assert_eq!(
+            r.player.calls().last(),
+            Some(&crate::player::fake::Call::End)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disabling_during_a_stream_ends_it_before_anything_is_withdrawn() {
+        let (r, _link) = stream_rig().await;
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let e = r.rt.disable().await.unwrap();
+        assert_eq!(e.state, "disabled");
+        assert!(e.streaming.is_none() && e.blocked.is_none());
+        assert_eq!(r.bt.st.lock().unwrap().released, [TPATH]);
+        assert_eq!(
+            r.player.calls().last(),
+            Some(&crate::player::fake::Call::End)
+        );
+        assert!(!r.bt.st.lock().unwrap().endpoint);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_stack_going_away_mid_stream_ends_it_and_the_player_is_still_told(
+    ) {
+        let (r, _link) = stream_rig().await;
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        r.bt.send(Event::Gone);
+        word_is(&r, "degraded").await;
+        assert!(r.rt.get_state().await.streaming.is_none());
+        assert_eq!(
+            r.player.calls().last(),
+            Some(&crate::player::fake::Call::End),
+            "no capture is left playing silence"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transport_event_on_a_sink_that_is_not_running_does_nothing() {
+        let (r, _link) = stream_rig().await;
+        r.rt.disable().await.unwrap();
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(r.player.calls().is_empty());
+        assert!(r.bt.st.lock().unwrap().acquired.is_empty());
+        assert_eq!(r.rt.get_state().await.state, "disabled");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_open_window_outranks_a_stream_in_the_word_and_both_are_shown() {
+        let (r, _link) = stream_rig().await;
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let e = r.rt.start_pairing(30).await.unwrap();
+        assert_eq!(e.state, "pairing");
+        assert!(e.streaming.is_some() && e.pairing.is_some());
+        let e = r.rt.stop_pairing().await.unwrap();
+        assert_eq!(e.state, "streaming");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_that_fails_under_the_stream_ends_it_and_says_so() {
+        let (mut pcm, written) = crate::sink::fake::FakePcm::new();
+        pcm.fail_after = Some(1);
+        let (r, link) = stream_rig_with((pcm, written)).await;
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        // enough audio to pass the prebuffer, so the writer writes
+        let (frames, _) = crate::testdata::vector(crate::testdata::REAL_48K);
+        for pk in
+            crate::testdata::packets(&crate::testdata::split(&frames), 8, 0)
+        {
+            link.send(pk);
+        }
+        for _ in 0..300 {
+            if r.rt.get_state().await.blocked.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let e = r.rt.get_state().await;
+        assert_eq!(e.blocked.as_deref(), Some("loopback_unavailable"));
+        assert!(e.streaming.is_none());
+        assert_eq!(
+            r.player.calls().last(),
+            Some(&crate::player::fake::Call::End)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_published_state_carries_the_stream_and_the_block_when_there_are_any(
+    ) {
+        let (r, _link) = stream_rig().await;
+        let j = serde_json::to_value(r.rt.get_state().await).unwrap();
+        assert!(j.get("streaming").is_none() && j.get("blocked").is_none());
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let j = serde_json::to_value(r.rt.get_state().await).unwrap();
+        assert_eq!(j["state"], "streaming");
+        assert_eq!(j["streaming"]["device"]["name"], "Test phone");
+        assert_eq!(j["streaming"]["device"]["address"], PHONE);
+        let updates = r
+            .ann
+            .updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|u| u["state"] == "streaming")
+            .count();
+        assert!(updates >= 1, "the subject was told");
     }
 }

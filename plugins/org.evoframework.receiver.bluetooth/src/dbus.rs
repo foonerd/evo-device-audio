@@ -8,8 +8,10 @@
 //! registrations belong to the bus connection: if the plugin dies they vanish
 //! with it, so nothing stale is left in the stack.
 //!
-//! This release registers the endpoint so a source can connect and configure
-//! a stream, but it never asks for the stream's transport: no audio is taken.
+//! The endpoint lets a source connect and configure a stream. The stream's
+//! transport is taken only when the session layer asks for it, after
+//! everything that can refuse has agreed; it is handed over as a
+//! non-blocking socket and given back when the stream ends.
 //!
 //! The stack makes the adapter pairable whenever a default agent is
 //! registered. So the agent is registered for a pairing window and only for
@@ -29,14 +31,15 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, Connection, MatchRule, MessageStream};
 
 use crate::bluez::{
-    AdapterInfo, Bluez, BtError, Connector, DeviceInfo, Event,
-    SBC_CAPABILITIES, SINK_UUID,
+    AdapterInfo, Bluez, BtError, Connector, DeviceInfo, Event, Transport,
+    TransportState, SBC_CAPABILITIES, SINK_UUID,
 };
 use crate::policy::{allow_pairing, allow_service, PairingGate};
 
 const BLUEZ: &str = "org.bluez";
 const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
+const TRANSPORT_IFACE: &str = "org.bluez.MediaTransport1";
 const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 const AGENT_PATH: &str = "/org/evoframework/bluetooth/agent";
 const ENDPOINT_PATH: &str = "/org/evoframework/bluetooth/endpoint";
@@ -480,6 +483,15 @@ impl SystemBluez {
                         let Ok((iface, changed, _)) =
                             m.body().deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
                         else { continue };
+                        if iface == TRANSPORT_IFACE {
+                            if let Some(state) = string_prop(&changed, "State") {
+                                let _ = tx.send(Event::Transport {
+                                    path: path.clone(),
+                                    state: TransportState::parse(&state),
+                                });
+                            }
+                            continue;
+                        }
                         if iface == DEVICE_IFACE && bool_prop(&changed, "Paired") == Some(true) {
                             if let Some(a) = address_of_path(&path) {
                                 let _ = tx.send(Event::Paired(a));
@@ -490,8 +502,28 @@ impl SystemBluez {
                             let _ = tx.send(Event::Changed);
                         }
                     }
-                    Some(Ok(_)) = added.next() => { let _ = tx.send(Event::Changed); }
-                    Some(Ok(_)) = removed.next() => { let _ = tx.send(Event::Changed); }
+                    Some(Ok(m)) = added.next() => {
+                        // a transport appears already configured, possibly already pending
+                        if let Ok((path, ifaces)) = m.body().deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>)>() {
+                            if let Some(t) = ifaces.get(TRANSPORT_IFACE) {
+                                let state = string_prop(t, "State")
+                                    .map(|w| TransportState::parse(&w))
+                                    .unwrap_or(TransportState::Idle);
+                                let _ = tx.send(Event::Transport { path: path.as_str().to_string(), state });
+                                continue;
+                            }
+                        }
+                        let _ = tx.send(Event::Changed);
+                    }
+                    Some(Ok(m)) = removed.next() => {
+                        if let Ok((path, ifaces)) = m.body().deserialize::<(OwnedObjectPath, Vec<String>)>() {
+                            if ifaces.iter().any(|i| i == TRANSPORT_IFACE) {
+                                let _ = tx.send(Event::Transport { path: path.as_str().to_string(), state: TransportState::Idle });
+                                continue;
+                            }
+                        }
+                        let _ = tx.send(Event::Changed);
+                    }
                     Some(Ok(m)) = owner.next() => {
                         if let Ok((name, _old, new)) = m.body().deserialize::<(String, String, String)>() {
                             if name == BLUEZ {
@@ -764,8 +796,89 @@ impl Bluez for SystemBluez {
         Ok(())
     }
 
+    async fn open_transport(
+        &self,
+        path: &str,
+    ) -> Result<Box<dyn Transport>, BtError> {
+        let reply = self
+            .conn
+            .call_method(
+                Some(BLUEZ),
+                path,
+                Some(TRANSPORT_IFACE),
+                "Acquire",
+                &(),
+            )
+            .await
+            .map_err(err)?;
+        let (fd, read_mtu, _write_mtu) = reply
+            .body()
+            .deserialize::<(zbus::zvariant::OwnedFd, u16, u16)>()
+            .map_err(|e| BtError::Refused(e.to_string()))?;
+        let file = std::fs::File::from(std::os::fd::OwnedFd::from(fd));
+        // The stack hands the stream over non-blocking: reads wait on the
+        // reactor, never on a thread.
+        let io = tokio::io::unix::AsyncFd::new(file)
+            .map_err(|e| BtError::Refused(e.to_string()))?;
+        Ok(Box::new(LinkTransport {
+            io,
+            buf: vec![0u8; usize::from(read_mtu).clamp(64, 65_535)],
+        }))
+    }
+
+    async fn release_transport(&self, path: &str) {
+        let _ = self
+            .conn
+            .call_method(
+                Some(BLUEZ),
+                path,
+                Some(TRANSPORT_IFACE),
+                "Release",
+                &(),
+            )
+            .await;
+    }
+
     fn events(&self) -> broadcast::Receiver<Event> {
         self.tx.subscribe()
+    }
+}
+
+/// A stream taken from the stack: a non-blocking socket of packets.
+struct LinkTransport {
+    io: tokio::io::unix::AsyncFd<std::fs::File>,
+    buf: Vec<u8>,
+}
+
+#[async_trait]
+impl Transport for LinkTransport {
+    async fn recv(&mut self) -> Result<Option<Vec<u8>>, BtError> {
+        use std::io::Read;
+        loop {
+            let mut ready = self
+                .io
+                .readable()
+                .await
+                .map_err(|e| BtError::Unavailable(e.to_string()))?;
+            match ready.try_io(|io| {
+                let mut file = io.get_ref();
+                file.read(&mut self.buf)
+            }) {
+                Ok(Ok(0)) => return Ok(None),
+                Ok(Ok(n)) => return Ok(Some(self.buf[..n].to_vec())),
+                Ok(Err(e)) => {
+                    use std::io::ErrorKind::*;
+                    return match e.kind() {
+                        // the link went: that is the end of the stream, not a fault
+                        ConnectionReset | ConnectionAborted | BrokenPipe
+                        | NotConnected | UnexpectedEof => Ok(None),
+                        Interrupted => continue,
+                        _ => Err(BtError::Unavailable(e.to_string())),
+                    };
+                }
+                Err(_would_block) => continue,
+            }
+        }
     }
 }
 
