@@ -3398,7 +3398,8 @@ impl MpdPlaybackPlugin {
     /// Handle `play_capture`: put the named capture at the end of the
     /// queue, tag it and play it. Refused while nothing writes to the
     /// capture, so the verb cannot leave the player holding an empty
-    /// live source.
+    /// live source, and refused (`capture_busy`) while another capture is
+    /// being written, so two live sources never share the queue.
     async fn handle_play_capture(
         &self,
         req: &Request,
@@ -3408,6 +3409,18 @@ impl MpdPlaybackPlugin {
         let (source, tags) = payload.resolve("play_capture")?;
         if !self.capture_probe.has_writer(&source) {
             return Err(PluginError::Transient("capture_idle".to_string()));
+        }
+        // One capture at a time: a capture whose writer is open while
+        // another's is too would interleave two live sources in one queue.
+        // The caller that is refused leaves its stream unacquired and says so.
+        if let Some(other) = capture::sources()
+            .iter()
+            .find(|o| o.name != source.name && self.capture_probe.has_writer(o))
+        {
+            return Err(PluginError::Transient(format!(
+                "capture_busy: {} is playing",
+                other.name
+            )));
         }
         let supervisor = self.active_supervisor("play_capture")?;
         let outcome = supervisor
@@ -5378,12 +5391,12 @@ mod tests {
     async fn course_correct_maps_ack_to_permanent() {
         // Command-conn sequence (with audio-protocol-settings apply
         // at session-init): 1 = crossfade, 2 = single, 3 = replay gain,
-        // 4 = status, 5 = currentsong, 6 = the start-up capture sweep's
-        // playlistfind, 7 = its second (presence) playlistfind, 8 = play
-        // -> ACK.
+        // 4 = status, 5 = currentsong, then one playlistfind per capture in
+        // the table for the start-up sweep and again for the presence check
+        // (two captures: 6 to 9), then play -> ACK.
         let (mut p, _mock) = loaded_plugin_with_mock(vec![
             ConnBehaviour::AckOnNth {
-                nth: 8,
+                nth: 6 + 2 * crate::capture::sources().len(),
                 code: 2,
                 message: "Bad song index".to_string(),
             },
@@ -7218,12 +7231,39 @@ mod tests {
 
     use crate::playback_supervisor::test_mock::FakeMpd;
 
-    /// A probe that says whether anything is writing, as a test sets it.
+    /// A probe that says whether anything is writing to the AirPlay capture,
+    /// as a test sets it. No other capture has a writer.
     struct SwitchProbe(Arc<std::sync::atomic::AtomicBool>);
 
     impl crate::capture::WriterProbe for SwitchProbe {
-        fn has_writer(&self, _: &crate::capture::CaptureSource) -> bool {
-            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        fn has_writer(&self, s: &crate::capture::CaptureSource) -> bool {
+            s.name == "airplay"
+                && self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A probe with one switch per capture, as a test sets them.
+    struct EachProbe(std::sync::Mutex<std::collections::HashSet<&'static str>>);
+
+    impl EachProbe {
+        fn with(writers: &[&'static str]) -> Arc<Self> {
+            Arc::new(Self(std::sync::Mutex::new(
+                writers.iter().copied().collect(),
+            )))
+        }
+        fn set(&self, name: &'static str, open: bool) {
+            let mut w = self.0.lock().unwrap();
+            if open {
+                w.insert(name);
+            } else {
+                w.remove(name);
+            }
+        }
+    }
+
+    impl crate::capture::WriterProbe for EachProbe {
+        fn has_writer(&self, s: &crate::capture::CaptureSource) -> bool {
+            self.0.lock().unwrap().contains(s.name)
         }
     }
 
@@ -7242,7 +7282,24 @@ mod tests {
             Self::with_queue(&MUSIC, writer_present).await
         }
 
+        /// A rig whose capture watch and verbs both see `probe`, which must
+        /// be in place before custody is taken: the watch keeps what it was
+        /// given then.
+        async fn with_probe(
+            probe: Arc<dyn crate::capture::WriterProbe>,
+        ) -> Self {
+            Self::build(&MUSIC, false, Some(probe)).await
+        }
+
         async fn with_queue(queue: &[&str], writer_present: bool) -> Self {
+            Self::build(queue, writer_present, None).await
+        }
+
+        async fn build(
+            queue: &[&str],
+            writer_present: bool,
+            probe: Option<Arc<dyn crate::capture::WriterProbe>>,
+        ) -> Self {
             let model = FakeMpd::new(queue);
             let (mut plugin, mock) = loaded_plugin_with_mock(vec![
                 F4Conn::Model(model.clone()),
@@ -7251,7 +7308,8 @@ mod tests {
             .await;
             let writer =
                 Arc::new(std::sync::atomic::AtomicBool::new(writer_present));
-            plugin.capture_probe = Arc::new(SwitchProbe(writer.clone()));
+            plugin.capture_probe =
+                probe.unwrap_or_else(|| Arc::new(SwitchProbe(writer.clone())));
             plugin.capture_watch_every = std::time::Duration::from_millis(30);
             let reporter: Arc<dyn CustodyStateReporter> =
                 Arc::new(CapturingReporter::default());
@@ -7352,6 +7410,123 @@ mod tests {
             assert_eq!(m.current, Some(MUSIC.len()));
             assert_eq!(m.queue.len(), MUSIC.len() + 1);
         }
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn the_bluetooth_capture_plays_through_the_same_verbs() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        let body = rig
+            .call(
+                "play_capture",
+                json!({ "v": 1, "capture": "bluetooth",
+                        "title": "Bluetooth", "artist": "A phone" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body["ok"], true);
+        {
+            let m = rig.model.lock().unwrap();
+            let last = m.queue.last().unwrap();
+            assert_eq!(last.uri, crate::capture::BLUETOOTH.uri);
+            assert_eq!(m.queue.len(), MUSIC.len() + 1);
+        }
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "bluetooth", "title": "Next" }),
+        )
+        .await
+        .unwrap();
+        rig.call("end_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        assert_eq!(rig.uris(), CaptureRig::music());
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn one_capture_at_a_time_the_second_is_refused_and_nothing_moves() {
+        for (first, second) in
+            [("airplay", "bluetooth"), ("bluetooth", "airplay")]
+        {
+            let probe = EachProbe::with(&[first]);
+            let rig = CaptureRig::with_probe(probe.clone()).await;
+            rig.call("play_capture", json!({ "v": 1, "capture": first }))
+                .await
+                .unwrap();
+            let queue = rig.uris();
+            // the other receiver has opened its own device and asks to play
+            probe.set(second, true);
+            let err = rig
+                .call("play_capture", json!({ "v": 1, "capture": second }))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, PluginError::Transient(why) if why.starts_with("capture_busy")),
+                "{first} then {second}: {err:?}"
+            );
+            assert_eq!(rig.uris(), queue, "the running capture is undisturbed");
+            // tags and ending are never refused for being busy
+            rig.call(
+                "set_capture_tags",
+                json!({ "v": 1, "capture": first, "title": "t" }),
+            )
+            .await
+            .unwrap();
+            // when the first goes, the second is accepted
+            probe.set(first, false);
+            rig.call("end_capture", json!({ "v": 1, "capture": first }))
+                .await
+                .unwrap();
+            rig.call("play_capture", json!({ "v": 1, "capture": second }))
+                .await
+                .expect("the second plays once the first has gone");
+            rig.release().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_capture_may_restate_itself_while_it_is_the_only_one_written() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        for title in ["one", "two"] {
+            rig.call(
+                "play_capture",
+                json!({ "v": 1, "capture": "bluetooth", "title": title }),
+            )
+            .await
+            .expect("its own writer is not another capture");
+        }
+        assert_eq!(rig.uris().len(), MUSIC.len() + 1, "still one capture item");
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_refusal_never_masks_idle_and_never_touches_the_queue() {
+        // nothing writes to Bluetooth, AirPlay does: Bluetooth is idle, not busy
+        let rig = CaptureRig::with_probe(EachProbe::with(&["airplay"])).await;
+        let err = rig
+            .call("play_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Transient(why) if why == "capture_idle"),
+            "{err:?}"
+        );
+        assert!(!mutated(&rig.model));
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_written_capture_is_not_ended_because_the_other_has_no_writer() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        rig.model.lock().unwrap().repeat = true;
+        rig.call("play_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        // several watch periods: AirPlay has no writer and no item; Bluetooth
+        // has both, and must stay
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(rig.uris().len(), MUSIC.len() + 1, "the live capture stays");
         rig.release().await;
     }
 
@@ -7628,9 +7803,10 @@ mod tests {
             .iter()
             .filter(|c| c.starts_with("playlistfind"))
             .count();
-        // The start-up sweep asks, once or twice; a ticking watch would ask
-        // every 30 ms.
-        assert!(asked <= 3, "{asked} questions with nothing to watch");
+        // The start-up sweep asks, once or twice, about each capture in the
+        // table; a ticking watch would ask every 30 ms.
+        let most = 3 * crate::capture::sources().len();
+        assert!(asked <= most, "{asked} questions with nothing to watch");
         rig.release().await;
     }
 

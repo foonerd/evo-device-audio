@@ -4,6 +4,10 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Playback: the player takes a second live source, the Bluetooth sink's, beside
+  the AirPlay receiver's, and plays one at a time: a stream is refused while
+  another is being written, and the refused side keeps its stream unacquired.
+  `org.evoframework.playback.mpd` is 0.1.5.
 - Stored playlists: a playlist's view lists a network stream by the title,
   artist, album and composer the player last knew it by, where the server
   gave the playlist none (MPD reads no tag from an HTTP stream, so a saved

@@ -41,8 +41,16 @@ pub(crate) const AIRPLAY: CaptureSource = CaptureSource {
     writer_status: "Loopback/pcm0p/sub4/status",
 };
 
+/// The Bluetooth sink's capture: the read end of its own reserved Loopback
+/// substream, beside AirPlay's.
+pub(crate) const BLUETOOTH: CaptureSource = CaptureSource {
+    name: "bluetooth",
+    uri: "alsa://hw:Loopback,1,5?format=44100:16:2",
+    writer_status: "Loopback/pcm0p/sub5/status",
+};
+
 /// The whole table. Adding a capture is adding a line here.
-const TABLE: [CaptureSource; 1] = [AIRPLAY];
+const TABLE: [CaptureSource; 2] = [AIRPLAY, BLUETOOTH];
 
 /// Every capture in the table.
 pub(crate) fn sources() -> &'static [CaptureSource] {
@@ -407,7 +415,15 @@ mod tests {
     #[test]
     fn only_a_named_capture_resolves_and_it_is_the_loopback_read_end() {
         assert_eq!(resolve("airplay"), Some(AIRPLAY));
-        for other in ["", "AirPlay", "airplay ", "hw:Loopback,1,4", "mpd"] {
+        assert_eq!(resolve("bluetooth"), Some(BLUETOOTH));
+        for other in [
+            "",
+            "AirPlay",
+            "airplay ",
+            "Bluetooth",
+            "hw:Loopback,1,4",
+            "mpd",
+        ] {
             assert_eq!(resolve(other), None, "{other:?}");
         }
         for source in &TABLE {
@@ -417,6 +433,31 @@ mod tests {
                 source.name
             );
         }
+    }
+
+    #[test]
+    fn each_capture_has_its_own_substream_and_its_own_writer_to_watch() {
+        let names: Vec<_> = sources().iter().map(|s| s.name).collect();
+        assert_eq!(names, ["airplay", "bluetooth"]);
+        for (i, a) in sources().iter().enumerate() {
+            for b in &sources()[i + 1..] {
+                assert_ne!(
+                    a.uri, b.uri,
+                    "{} and {} share a read end",
+                    a.name, b.name
+                );
+                assert_ne!(
+                    a.writer_status, b.writer_status,
+                    "{} and {} share a write end",
+                    a.name, b.name
+                );
+            }
+        }
+        // the reservation: write ends 0,4 (AirPlay) and 0,5 (Bluetooth) read
+        // at 1,4 and 1,5, at the player's own rate
+        assert_eq!(AIRPLAY.uri, "alsa://hw:Loopback,1,4?format=44100:16:2");
+        assert_eq!(BLUETOOTH.uri, "alsa://hw:Loopback,1,5?format=44100:16:2");
+        assert_eq!(BLUETOOTH.writer_status, "Loopback/pcm0p/sub5/status");
     }
 
     #[test]
