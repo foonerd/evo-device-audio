@@ -101,6 +101,12 @@ pub struct RuntimeConfig {
     /// How often a running stream checks that the capture is still the
     /// player's.
     pub watch_every: Duration,
+    /// How often a source that wants to stream and was refused is asked
+    /// about again.
+    pub stream_retry_every: Duration,
+    /// How long after an operator's stop a source's asking to start is taken
+    /// as the source asking again (and so held back) and not as a new play.
+    pub park_grace: Duration,
 }
 
 impl RuntimeConfig {
@@ -109,6 +115,8 @@ impl RuntimeConfig {
         Self {
             retry_every: Duration::from_secs(15),
             watch_every: Duration::from_secs(2),
+            stream_retry_every: Duration::from_secs(3),
+            park_grace: Duration::from_secs(5),
         }
     }
 }
@@ -194,6 +202,20 @@ pub struct DeviceBrief {
     pub name: String,
 }
 
+/// A source the operator stopped from the glass while it was still sending.
+/// Its stream is not taken again until the source has stopped asking itself
+/// (its transport has asked to start and given up), or has gone: otherwise
+/// the operator's stop would last as long as it takes the source to ask
+/// again, which is a moment.
+struct Parked {
+    /// The source device.
+    address: String,
+    /// Whether the source has asked to start since the stop.
+    asked: bool,
+    /// When the operator stopped it.
+    since: tokio::time::Instant,
+}
+
 /// A stream in progress.
 struct Running {
     stream: Stream,
@@ -234,6 +256,8 @@ struct Inner {
     stream_seq: u64,
     /// Tries a refused source again.
     stream_retry: Option<JoinHandle<()>>,
+    /// The source the operator stopped, while it has not stopped asking.
+    parked: Option<Parked>,
 }
 
 /// The runtime behind the verbs.
@@ -385,6 +409,7 @@ impl BluetoothRuntime {
                 blocked: None,
                 stream_seq: 0,
                 stream_retry: None,
+                parked: None,
             }),
             publisher: StdMutex::new(None),
         }
@@ -649,6 +674,7 @@ impl BluetoothRuntime {
                     self.end_stream(&mut g, false).await;
                     g.waiting = None;
                     g.blocked = None;
+                    g.parked = None;
                     if let Some(retry) = g.stream_retry.take() {
                         retry.abort();
                     }
@@ -696,6 +722,15 @@ impl BluetoothRuntime {
         }
         if let Ok(d) = bluez.devices().await {
             g.devices = d;
+        }
+        // a stopped source that has gone is not waited for
+        if let Some(parked) = &g.parked {
+            let there = g.devices.iter().any(|d| {
+                d.connected && d.address.eq_ignore_ascii_case(&parked.address)
+            });
+            if !there {
+                g.parked = None;
+            }
         }
     }
 
@@ -910,6 +945,30 @@ impl BluetoothRuntime {
         path: String,
         state: TransportState,
     ) {
+        let address = device_of_transport(&path).unwrap_or_default();
+        if let Some(parked) = g.parked.as_mut() {
+            if parked.address.eq_ignore_ascii_case(&address) {
+                match state {
+                    // within the grace the source is asking again, and is
+                    // held; after it, a start is a new play
+                    TransportState::Pending | TransportState::Active
+                        if parked.asked
+                            || parked.since.elapsed()
+                                <= self.cfg.park_grace =>
+                    {
+                        parked.asked = true;
+                        return;
+                    }
+                    TransportState::Pending | TransportState::Active => {
+                        g.parked = None;
+                    }
+                    // a transport that has only just been set up says idle;
+                    // idle after asking is the source giving up
+                    TransportState::Idle if !parked.asked => return,
+                    TransportState::Idle => g.parked = None,
+                }
+            }
+        }
         match state {
             TransportState::Pending | TransportState::Active => {
                 if g.stream.is_none()
@@ -987,7 +1046,7 @@ impl BluetoothRuntime {
             old.abort();
         }
         let weak: Weak<Self> = Arc::downgrade(self);
-        let every = self.cfg.retry_every;
+        let every = self.cfg.stream_retry_every;
         g.stream_retry = Some(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(every).await;
@@ -1026,7 +1085,15 @@ impl BluetoothRuntime {
             if g.stream.as_ref().map(|r| r.stream.id()) != Some(note.id) {
                 return;
             }
+            let ended = g.stream.as_ref().map(|r| r.device.address.clone());
             self.end_stream(&mut g, note.end.drains()).await;
+            if note.end == End::PlayerEnded {
+                g.parked = ended.map(|address| Parked {
+                    address,
+                    asked: false,
+                    since: tokio::time::Instant::now(),
+                });
+            }
             match &note.end {
                 // A source that is simply done, and an operator who stopped
                 // the capture, leave nothing to explain.
@@ -1065,6 +1132,7 @@ impl BluetoothRuntime {
         self.end_stream(g, false).await;
         g.waiting = None;
         g.blocked = None;
+        g.parked = None;
         self.end_window(g, true).await;
         if let Some(bluez) = g.bluez.take() {
             bluez.unregister_endpoint().await;
@@ -1201,6 +1269,8 @@ mod tests {
         RuntimeConfig {
             retry_every: Duration::from_millis(500),
             watch_every: Duration::from_millis(100),
+            stream_retry_every: Duration::from_millis(500),
+            park_grace: Duration::from_millis(500),
         }
     }
 
@@ -2014,6 +2084,8 @@ mod tests {
         RuntimeConfig {
             retry_every: Duration::from_millis(100),
             watch_every: Duration::from_millis(40),
+            stream_retry_every: Duration::from_millis(100),
+            park_grace: Duration::from_millis(600),
         }
     }
 
@@ -2206,6 +2278,8 @@ mod tests {
         let slow = RuntimeConfig {
             retry_every: Duration::from_secs(30),
             watch_every: Duration::from_millis(40),
+            stream_retry_every: Duration::from_secs(30),
+            park_grace: Duration::from_millis(600),
         };
         let (r, _link) =
             stream_rig_cfg(slow, crate::sink::fake::FakePcm::new()).await;
@@ -2347,6 +2421,96 @@ mod tests {
         let e = r.rt.get_state().await;
         assert!(e.blocked.is_none(), "{e:?}");
         assert_eq!(e.state, "ready", "and the old source is not taken");
+    }
+
+    const TPATH2: &str = "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/fd2";
+
+    async fn stopped_by_the_operator() -> (Rig, crate::bluez::fake::Link) {
+        let (r, link) = stream_rig().await;
+        r.bt.set_connected(PHONE, true);
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        *r.player.tags_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Absent);
+        word_is(&r, "connected").await;
+        *r.player.tags_error.lock().unwrap() = None;
+        (r, link)
+    }
+
+    fn plays(r: &Rig) -> usize {
+        r.player
+            .count(|c| matches!(c, crate::player::fake::Call::Play(_)))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_operators_stop_holds_against_the_source_asking_again_until_it_gives_up(
+    ) {
+        let (r, _link) = stopped_by_the_operator().await;
+        assert_eq!(plays(&r), 1);
+        // the source's stack sets the stream up again at once and asks
+        let _l2 = r.bt.add_transport(TPATH2);
+        r.bt.transport_is(TPATH2, TransportState::Idle);
+        r.bt.transport_is(TPATH2, TransportState::Pending);
+        r.bt.transport_is(TPATH2, TransportState::Active);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(plays(&r), 1, "the stop is held: the player is not asked");
+        assert_eq!(r.rt.get_state().await.state, "connected");
+        assert!(
+            r.rt.get_state().await.blocked.is_none(),
+            "and it is no fault"
+        );
+        // it has asked, so it stays held after the grace too, however often
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        r.bt.transport_is(TPATH2, TransportState::Active);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(plays(&r), 1, "still held once the grace has passed");
+        // it gives up; a later play of its own is a new play
+        r.bt.transport_is(TPATH2, TransportState::Idle);
+        r.bt.transport_is(TPATH2, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        assert_eq!(plays(&r), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_play_after_the_grace_is_a_new_play_and_not_held() {
+        let (r, _link) = stopped_by_the_operator().await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let _l2 = r.bt.add_transport(TPATH2);
+        r.bt.transport_is(TPATH2, TransportState::Idle);
+        r.bt.transport_is(TPATH2, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        assert_eq!(plays(&r), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_source_that_goes_away_is_not_waited_for() {
+        let (r, _link) = stopped_by_the_operator().await;
+        r.bt.set_connected(PHONE, false);
+        for _ in 0..300 {
+            if !r.rt.get_state().await.devices[0].connected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        r.bt.set_connected(PHONE, true);
+        let _l2 = r.bt.add_transport(TPATH2);
+        r.bt.transport_is(TPATH2, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        assert_eq!(plays(&r), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_device_is_not_held_by_a_stop_of_the_first() {
+        let (r, _link) = stopped_by_the_operator().await;
+        r.bt.add_paired("AA:BB:CC:DD:EE:02", "Second");
+        let second = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_02/fd1";
+        let _l2 = r.bt.add_transport(second);
+        r.bt.transport_is(second, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        assert_eq!(
+            r.rt.get_state().await.streaming.unwrap().device.address,
+            "AA:BB:CC:DD:EE:02"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
