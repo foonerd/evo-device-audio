@@ -58,6 +58,10 @@ systemctl, install, find and sed, and installs the package of any that is
 missing (a minimal Debian base has no openssl); it stops, naming the tool,
 only if that package cannot be installed.
 
+A redeploy (`dist/scripts/deploy-distribution.sh`) runs the same package step on
+the target, with the installer's own functions, before it builds or stops
+anything; a package that cannot be installed stops the deploy and is named.
+
 The Bluetooth sink's unit, `bluetooth.service`, is not on that list: the
 package starts it where the host has a Bluetooth controller and not
 otherwise, and a host without a controller is degraded for its hardware, not

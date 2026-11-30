@@ -4,6 +4,14 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Redeploy: `dist/scripts/deploy-distribution.sh` runs the installer's package
+  step on the target before it builds or stops anything, so a missing host
+  package is installed or the deploy stops naming it. It enabled the units the
+  plugins declare and installed no package, so a box that lacked one had a
+  plugin refused at admission after the steward had restarted. The functions it
+  ships are the installer's own, taken from `evo-install.sh` as they stand; the
+  units-only loop is gone. `deploy-package-step.test.sh` runs the step against
+  stand-ins for ssh, apt and systemctl.
 - In-app updater: an apply of a plugin is refused as `host_package_missing`
   when the new bundle's privileges record names a program the device does not
   have, before anything is changed. The refusal names the program and its

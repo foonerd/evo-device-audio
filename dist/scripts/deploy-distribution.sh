@@ -3,6 +3,11 @@
 # steward for a target architecture, ship it to the target host,
 # restart the unit, and verify the boot trace.
 #
+# Before it builds or stops anything it runs the installer's package
+# step on the target (step 0.5): every program and unit the shipped
+# plugins declare is installed and enabled there, or the deploy stops
+# naming what could not be.
+#
 # Idempotent in shape: re-running re-builds + re-ships + restarts
 # cleanly. The previous binary is preserved as
 # `evo-device-audio.prev` for single-step rollback after deploy.
@@ -145,6 +150,72 @@ source "${REPO_ROOT}/dist/scripts/lib/oop-plugins.sh"
 # compile-link admission for plugins that benefit from in-
 # process latency (none of the reference plugins do today).
 
+# The installer's package step, run on the target. These are the
+# installer's own functions, taken from evo-install.sh as they stand
+# and shipped to the target as place_plugin_tool is, so the program
+# to package map is the installer's and is never copied here.
+PACKAGE_STEP_FUNCTIONS=(
+    debian_package_for_binary
+    extract_required_binaries
+    extract_has_os_dependencies
+    extract_required_system_services
+    ensure_system_packages
+)
+
+# host_packages_step: every program and unit the shipped plugins
+# declare is installed or enabled on the target, or the deploy stops
+# naming what could not be. The plugins' privileges records are
+# shipped to a scratch directory on the target (as the stage tree the
+# installer reads), the installer's functions run there as root, and
+# the scratch directory is removed.
+host_packages_step() {
+    local src fn remote stage name e
+    src=""
+    for fn in "${PACKAGE_STEP_FUNCTIONS[@]}"; do
+        local body
+        body="$(sed -n "/^${fn}() {\$/,/^}\$/p" "${SCRIPT_DIR}/evo-install.sh")"
+        if [[ -z "${body}" ]]; then
+            echo "FAIL: ${fn} not found in ${SCRIPT_DIR}/evo-install.sh" >&2
+            return 3
+        fi
+        src+="${body}"$'\n'
+    done
+    stage="$(mktemp -d)"
+    for e in "${OOP_PLUGINS[@]}"; do
+        name="${e%%:*}"
+        if [[ ! -f "${REPO_ROOT}/plugins/${name}/privileges.yaml" ]]; then
+            echo "FAIL: ${name} privileges.yaml missing" >&2
+            rm -rf "${stage}"
+            return 3
+        fi
+        mkdir -p "${stage}/plugins/${name}"
+        : > "${stage}/plugins/${name}/manifest.toml"
+        cp "${REPO_ROOT}/plugins/${name}/privileges.yaml" \
+            "${stage}/plugins/${name}/privileges.yaml"
+    done
+    remote="$(ssh "${SSH_TARGET}" 'mktemp -d')" || {
+        echo "FAIL: could not make a scratch directory on the target" >&2
+        rm -rf "${stage}"
+        return 3
+    }
+    if ! tar -C "${stage}" -cf - . \
+            | ssh "${SSH_TARGET}" "tar -C '${remote}' -xf -"; then
+        echo "FAIL: could not ship the privileges records to the target" >&2
+        rm -rf "${stage}"
+        return 3
+    fi
+    rm -rf "${stage}"
+    local rc=0 script
+    script="$(printf '%s\nSTAGE_DIR=%q\nensure_system_packages\n' "${src}" "${remote}")"
+    ssh "${SSH_TARGET}" 'sudo -n bash -s' <<<"${script}" || rc=$?
+    ssh "${SSH_TARGET}" "rm -rf '${remote}'" || true
+    if (( rc != 0 )); then
+        echo "FAIL: the target's host packages are not in place (exit ${rc}); nothing else on the target has moved" >&2
+        return 3
+    fi
+    return 0
+}
+
 echo "=== deploy-distribution.sh ==="
 echo "Target:        ${SSH_TARGET}"
 echo "Target triple: ${TARGET_TRIPLE}"
@@ -231,6 +302,20 @@ if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "${SSH_TARGET}" "
 " >/dev/null 2>&1; then
     echo "FAIL: target pre-flight failed; cannot continue" >&2
     exit 1
+fi
+echo "  ok"
+echo
+
+# ----------------------------------------------------------
+# [0.5/7] Host packages. Before the build and before anything on
+# the target moves: the installer's package step brings every
+# program the shipped plugins declare (and the baseline), enables
+# and verifies every declared unit, or stops this deploy naming
+# what could not be installed.
+# ----------------------------------------------------------
+echo "[0.5/7] host packages (the installer's package step on the target) ..."
+if ! host_packages_step; then
+    exit 3
 fi
 echo "  ok"
 echo
@@ -666,58 +751,13 @@ echo "  ok (card=${CARD_NAME})"
 echo
 
 # ----------------------------------------------------------
-# [6/7] Enable + start every declared required_system_services
-# unit across the OOP plugin set, then start the steward.
-#
-# Symmetric with `evo-install.sh`'s ensure_system_packages step
-# (which handles the same responsibility on the production
-# install path): the steward's compulsory admission-time parity
-# gate refuses admission when a plugin declares
-# required_system_services but the unit is inactive. The dev
-# deploy path must bring the units up before restarting the
-# steward or the parity gate refuses on next start.
-#
-# Extraction mirrors `evo-install.sh`'s awk parser: bounded by
-# ^required_system_services: through the next top-level key.
-# Unit strings match the schema pattern (letters + digits + `.`
-# + `-` + `_` + `@`).
+# [6/7] The packages and units the plugins declare were brought at
+# step 0.5 by the installer's own package step, which also enabled
+# and verified every declared required_system_services unit. There
+# is no second, units-only path here: a unit enabled without the
+# package that provides it is how a plugin was refused at admission
+# on a box that happened to lack the package.
 # ----------------------------------------------------------
-echo "[6/7] ensure required_system_services enabled + started ..."
-declare -A UNITS_SEEN
-for entry in "${OOP_PLUGINS[@]}"; do
-    IFS=':' read -r p_name _ _ _ <<< "${entry}"
-    p_privileges_src="${REPO_ROOT}/plugins/${p_name}/privileges.yaml"
-    [[ -f "${p_privileges_src}" ]] || continue
-    while IFS= read -r unit; do
-        [[ -n "${unit}" ]] || continue
-        [[ -n "${UNITS_SEEN[$unit]:-}" ]] && continue
-        UNITS_SEEN[$unit]=1
-        # Client-side expansion of ${unit} is intentional: the loop assembles
-        # the unit name from the plugin's privileges.yaml on the dev box and
-        # passes it as a literal so the target sees a concrete systemctl arg.
-        # shellcheck disable=SC2029
-        if ! ssh "${SSH_TARGET}" "sudo -n systemctl enable --now ${unit}" \
-                >/dev/null 2>&1; then
-            echo "FAIL: plugin ${p_name} declares required_system_service ${unit} but enable --now failed on target" >&2
-            # shellcheck disable=SC2029
-            ssh "${SSH_TARGET}" "sudo -n systemctl status --no-pager ${unit}" \
-                >&2 || true
-            exit 4
-        fi
-        echo "  ok (${unit})"
-    done < <(awk '
-        /^required_system_services:/ { in_block=1; next }
-        in_block && /^[a-z_][a-z_0-9]*:/ && !/^required_system_services:/ { in_block=0 }
-        in_block && /^[[:space:]]*-[[:space:]]/ {
-            sub(/^[[:space:]]*-[[:space:]]+/, "")
-            gsub(/[[:space:]]+$/, "")
-            gsub(/["'\'']/, "")
-            print
-        }
-    ' "${p_privileges_src}")
-done
-echo
-
 echo "[6/7] start steward ..."
 # The admission verdict at step 7 reads the journal from here on,
 # so a refusal from an earlier start cannot count against this one.
