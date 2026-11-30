@@ -35,9 +35,10 @@ const DRAIN_BUDGET: Duration = Duration::from_secs(2);
 /// stream is ended: a player that is gone is a capture nobody plays.
 const MISSES: u32 = 5;
 
-/// A silence from the source longer than this is worth a line in the debug
+/// A silence from the source longer than this (a lab source sends in bursts
+/// about 60 ms apart, which is ordinary) is worth a line in the debug
 /// log.
-const QUIET_NOTE: Duration = Duration::from_millis(60);
+const QUIET_NOTE: Duration = Duration::from_millis(100);
 
 /// What a stream needs from outside.
 #[derive(Clone)]
