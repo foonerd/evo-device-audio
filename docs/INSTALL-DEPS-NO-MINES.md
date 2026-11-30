@@ -18,9 +18,10 @@ RED if:
 
 Hardware absence (no controller) is not a missing package.
 In-tree crates are ours. Third-party **sink** daemons remain
-jailed (R-074 / R-079); declaring `bluez` as substrate is not
-admitting `bluealsa`.
+forbidden as the product build path; declaring `bluez` as the
+platform Bluetooth substrate is not admitting `bluealsa` or any
+other sink daemon.
 
 Cursor mirror: `.cursor/rules/install-deps-no-mines.mdc`.
-Risk: R-084 in `evo-internal`. Authority does not grant package
-holds. The sitting that inverts cannot rewrite this pin.
+Authority does not grant package holds. The sitting that inverts
+cannot rewrite this pin.
