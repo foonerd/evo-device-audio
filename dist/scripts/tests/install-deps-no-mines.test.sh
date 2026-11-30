@@ -25,7 +25,10 @@
 #      unit itself;
 #   5. the installer's own package step, run on a host that has none of the
 #      packages, asks apt for the package of every declared binary of every
-#      plugin in the tree, shipped or staged, and finishes.
+#      plugin in the tree, shipped or staged, and finishes;
+#   6. the installer's own tools: a host that lacks one is given its package
+#      before anything is touched, and the installer stops, naming the tool,
+#      only when the package cannot be installed.
 #
 # What it cannot see: a program run through a name held in a variable, and the
 # programs our shell wrappers run (those are declared on the plugin that owns
@@ -51,7 +54,7 @@ bad() { echo "FAIL  $1"; FAIL=$((FAIL + 1)); }
 fn_src=""
 for fn in debian_package_for_binary extract_required_binaries \
           extract_has_os_dependencies extract_required_system_services \
-          ensure_system_packages; do
+          ensure_system_packages need_tool; do
     body="$(sed -n "/^${fn}() {/,/^}/p" "$INSTALLER")"
     if [[ -z "$body" ]]; then
         echo "FAIL  installer function ${fn} not found in ${INSTALLER}"
@@ -301,13 +304,55 @@ else
 fi
 
 # The packages a minimal host lacked.
-for pkg in bluez avahi-daemon psmisc systemd; do
+for pkg in bluez avahi-daemon psmisc systemd procps kmod; do
     if grep -qxF "$pkg" "$work/apt-install.log"; then
         ok "apt is asked for ${pkg}"
     else
         bad "apt is never asked for ${pkg}"
     fi
 done
+
+# ---- 6: the installer's own tools
+tooldir="$work/tools"
+mkdir -p "$tooldir"
+cat >"$tooldir/apt-get" <<STUB
+#!/bin/bash
+echo "\$*" >>"$work/tool-apt.log"
+if [[ "\$*" == *install*openssl* && -z "\${APT_FAIL:-}" ]]; then
+    printf '#!/bin/sh\nexit 0\n' >"$tooldir/openssl"
+    chmod +x "$tooldir/openssl"
+fi
+exit 0
+STUB
+chmod +x "$tooldir/apt-get"
+: >"$work/tool-apt.log"
+rc=0
+out="$(PATH="$tooldir" need_tool openssl 2>&1)" || rc=$?
+if (( rc == 0 )) && grep -q "install -y -qq openssl" "$work/tool-apt.log"; then
+    ok "a host without openssl is given the package, and the installer goes on"
+else
+    bad "a missing installer tool is not installed (rc=$rc): $out"
+fi
+rm -f "$tooldir/openssl"
+: >"$work/tool-apt.log"
+rc=0
+out="$(APT_FAIL=1 PATH="$tooldir" need_tool openssl 2>&1)" || rc=$?
+if (( rc == 1 )) && [[ "$out" == *"required tool missing: openssl"* ]]; then
+    ok "when the package cannot be installed the installer stops and names the tool"
+else
+    bad "a tool that cannot be installed does not stop the installer (rc=$rc): $out"
+fi
+# Every tool the preflight asks for has a package named beside it, so none
+# can be refused for want of a name.
+unnamed=""
+for tool in $(sed -n 's/^need_tool \([a-z0-9]*\)$/\1/p' "$INSTALLER"); do
+    sed -n '/^need_tool() {/,/^}/p' "$INSTALLER" | grep -qE "(^|[|[:space:]])${tool}(\||\))" || unnamed+="$tool "
+done
+if [[ -z "$unnamed" ]]; then
+    ok "every tool the installer's preflight requires has a package named beside it"
+else
+    bad "preflight tools with no package named: $unnamed"
+fi
 
 echo
 echo "install-deps-no-mines: ${PASS} passed, ${FAIL} failed"

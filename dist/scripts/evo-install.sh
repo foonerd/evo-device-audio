@@ -278,9 +278,36 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 # -------- Pre-flight: required tools --------
+#
+# The installer's own tools. A host that lacks one is given the package
+# that provides it, not refused: a minimal Debian base has no openssl and
+# may have no curl. The package is named here, next to the tool, and is
+# installed before anything on the device is touched. An installer that
+# cannot install a package (no apt-get, no network) still stops here, with
+# the tool named, before it has changed anything.
 need_tool() {
-    if ! command -v "$1" >/dev/null 2>&1; then
-        echo "FAIL: required tool missing: $1" >&2
+    local tool="$1" pkg
+    if command -v "${tool}" >/dev/null 2>&1; then
+        return 0
+    fi
+    case "${tool}" in
+        curl)            pkg="curl" ;;
+        tar)             pkg="tar" ;;
+        gzip)            pkg="gzip" ;;
+        openssl)         pkg="openssl" ;;
+        sha256sum|install) pkg="coreutils" ;;
+        systemctl)       pkg="systemd" ;;
+        find)            pkg="findutils" ;;
+        sed)             pkg="sed" ;;
+        *)               pkg="" ;;
+    esac
+    if [[ -n "${pkg}" ]] && command -v apt-get >/dev/null 2>&1; then
+        echo "  required tool ${tool} missing — installing ${pkg}"
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${pkg}" >/dev/null 2>&1 || true
+    fi
+    if ! command -v "${tool}" >/dev/null 2>&1; then
+        echo "FAIL: required tool missing: ${tool}${pkg:+ (package ${pkg} could not be installed)}" >&2
         exit 1
     fi
 }
@@ -550,7 +577,10 @@ ensure_system_packages() {
     # audio-reference bundle's steady-state runtime.
     local pkgs_needed=()
     local pkg
-    for pkg in mpd alsa-utils mpc network-manager; do
+    # procps (pkill, which stops a prior steward's plugins) and kmod
+    # (modprobe and lsmod, which load the Loopback module) are the
+    # installer's own tools, absent from a minimal base.
+    for pkg in mpd alsa-utils mpc network-manager procps kmod; do
         if ! dpkg -s "${pkg}" >/dev/null 2>&1; then
             pkgs_needed+=("${pkg}")
         fi

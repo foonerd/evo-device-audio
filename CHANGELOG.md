@@ -19,7 +19,10 @@ All notable changes to evo-device-audio are recorded here.
   (bluez). `install-deps-no-mines.test.sh` fails when a plugin runs or talks
   to something it does not declare, when a declared binary has no mapping,
   or when the installer's package step does not finish on a host with none of
-  the packages. `docs/INSTALL-DEPS-NO-MINES.md` lists what is brought.
+  the packages. The installer's own tools are no longer a hand-installed
+  precondition: a host without `openssl` or `curl` is given them before
+  anything on the device is touched, and `procps` and `kmod` come with the
+  baseline. `docs/INSTALL-DEPS-NO-MINES.md` lists what is brought.
 - Playback: the player takes a second live source, the Bluetooth sink's, beside
   the AirPlay receiver's, and plays one at a time: a stream is refused while
   another is being written, and the refused side keeps its stream unacquired.

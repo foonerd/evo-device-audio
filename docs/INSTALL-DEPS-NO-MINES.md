@@ -51,6 +51,13 @@ declared program is missing from the host.
 | system.power | systemd, sudo | systemd-journald |
 | system.updater | curl, systemd, sudo | |
 
+Alongside the plugins' packages the installer brings a baseline (mpd, mpc,
+alsa-utils, network-manager, procps, kmod) and its own tools. Before it
+touches the device it checks for curl, tar, gzip, openssl, sha256sum,
+systemctl, install, find and sed, and installs the package of any that is
+missing (a minimal Debian base has no openssl); it stops, naming the tool,
+only if that package cannot be installed.
+
 The Bluetooth sink's unit, `bluetooth.service`, is not on that list: the
 package starts it where the host has a Bluetooth controller and not
 otherwise, and a host without a controller is degraded for its hardware, not
@@ -59,6 +66,7 @@ through is loaded and persisted by the installer's bootstrap step.
 
 `dist/scripts/tests/install-deps-no-mines.test.sh` holds the rule: it fails
 when a plugin runs a program or talks to a bus daemon it does not declare,
-when a declared program has no package mapping, and when the installer's
-package step does not finish on a host that has none of the packages.
+when a declared program has no package mapping, when the installer's
+package step does not finish on a host that has none of the packages, and
+when a tool the installer itself needs is refused instead of installed.
 
