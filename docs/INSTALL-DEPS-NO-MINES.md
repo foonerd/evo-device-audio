@@ -25,3 +25,40 @@ other sink daemon.
 Cursor mirror: `.cursor/rules/install-deps-no-mines.mdc`.
 Authority does not grant package holds. The sitting that inverts
 cannot rewrite this pin.
+
+## What the installer brings
+
+Each plugin's privileges record names the host programs and units it needs;
+the installer maps each program to its Debian package and installs it, then
+enables and starts each declared unit. The same step runs on a fresh install
+and on an install over an existing device, so a device converges onto the
+packages a fresh one would have. A plugin is refused at admission if a
+declared program is missing from the host.
+
+| Plugin | Packages brought | Units enabled |
+|---|---|---|
+| delivery.alsa | alsa-utils | |
+| hardware.audio-config | alsa-utils, coreutils, sudo | |
+| identity.locale | systemd, sudo | |
+| network | network-manager, iw, rfkill, curl, sudo | NetworkManager |
+| network.shares | cifs-utils, nfs-common, smbclient, avahi-utils, avahi-daemon, mpc, psmisc, systemd | avahi-daemon |
+| network.smb-server | samba, samba-common-bin, avahi-daemon, systemd, sudo | smbd, nmbd, avahi-daemon |
+| playback.mpd | mpd, systemd, sudo | mpd |
+| receiver.airplay | avahi-daemon | avahi-daemon |
+| receiver.bluetooth | bluez | |
+| storage.usb | util-linux, dosfstools, exfatprogs, ntfs-3g, e2fsprogs, eject, psmisc | |
+| system.kiosk | systemd, sudo | |
+| system.power | systemd, sudo | systemd-journald |
+| system.updater | curl, systemd, sudo | |
+
+The Bluetooth sink's unit, `bluetooth.service`, is not on that list: the
+package starts it where the host has a Bluetooth controller and not
+otherwise, and a host without a controller is degraded for its hardware, not
+missing a package. The ALSA Loopback kernel module the two receivers write
+through is loaded and persisted by the installer's bootstrap step.
+
+`dist/scripts/tests/install-deps-no-mines.test.sh` holds the rule: it fails
+when a plugin runs a program or talks to a bus daemon it does not declare,
+when a declared program has no package mapping, and when the installer's
+package step does not finish on a host that has none of the packages.
+

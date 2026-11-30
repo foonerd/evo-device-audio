@@ -4,6 +4,22 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Installer: every host program a plugin runs, and every host daemon it
+  talks to over the system bus, is declared in that plugin's privileges
+  record, and the installer brings the package that provides it. Before, the
+  installer stopped at its package step for `identity.locale` (`timedatectl`
+  had no package mapping); the Bluetooth sink and the AirPlay receiver
+  declared nothing although they need BlueZ and Avahi; and several plugins
+  ran `sudo`, `systemctl`, `fuser`, `mpc`, `showmount`, `hostnamectl` and the
+  systemd mount tools without declaring them (a minimal host had no
+  `psmisc`, so a busy drive or share was refused without naming what held
+  it). New mappings: `timedatectl`, `hostnamectl`, `journalctl`,
+  `systemd-run`, `systemd-mount`, `systemd-umount` (systemd), `fuser`
+  (psmisc), `showmount` (nfs-common), `visudo` (sudo), `bluetoothctl`
+  (bluez). `install-deps-no-mines.test.sh` fails when a plugin runs or talks
+  to something it does not declare, when a declared binary has no mapping,
+  or when the installer's package step does not finish on a host with none of
+  the packages. `docs/INSTALL-DEPS-NO-MINES.md` lists what is brought.
 - Playback: the player takes a second live source, the Bluetooth sink's, beside
   the AirPlay receiver's, and plays one at a time: a stream is refused while
   another is being written, and the refused side keeps its stream unacquired.
