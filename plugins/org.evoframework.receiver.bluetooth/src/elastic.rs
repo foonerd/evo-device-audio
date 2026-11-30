@@ -5,13 +5,13 @@
 //! The source decides when audio arrives; the output decides when it is
 //! used. The two clocks are never quite the same, so left alone the gap
 //! between them either grows without end or runs dry. This buffer holds
-//! about a tenth of a second, so jitter on the link does not reach the ear,
+//! about a fifth of a second, so jitter on the link does not reach the ear,
 //! and keeps it there:
 //!
-//! * the writer does not start until a tenth of a second has gathered, and
+//! * the writer does not start until a fifth of a second has gathered, and
 //!   after it has run dry it waits for that much again, playing quiet
 //!   meanwhile, so a dry spell is one clean gap and not a stutter;
-//! * if the source runs ahead and more than three tenths of a second has
+//! * if the source runs ahead and more than half a second has
 //!   gathered, the oldest ten milliseconds are dropped (a *slip*), which keeps
 //!   the delay bounded; every slip is counted.
 //!
@@ -26,10 +26,10 @@ const fn ms(n: usize) -> usize {
     (44_100 * n / 1000) * 2
 }
 
-/// How much must gather before audio starts: 100 ms.
-pub const PREBUFFER: usize = ms(100);
-/// How much may gather before the oldest is dropped: 300 ms.
-pub const HIGH: usize = ms(300);
+/// How much must gather before audio starts: 200 ms.
+pub const PREBUFFER: usize = ms(200);
+/// How much may gather before the oldest is dropped: 500 ms.
+pub const HIGH: usize = ms(500);
 /// How much is dropped at a time: 10 ms.
 pub const SLIP: usize = ms(10);
 
@@ -179,7 +179,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_plays_until_a_tenth_of_a_second_has_gathered() {
+    fn nothing_plays_until_a_fifth_of_a_second_has_gathered() {
         let e = Elastic::new();
         e.push(&ramp(0, PREBUFFER - 2));
         assert_eq!(e.take(1024, SHORT), Taken::Gathering);
@@ -228,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dry_spell_is_one_gap_and_playing_resumes_only_after_a_tenth_gathers() {
+    fn a_dry_spell_is_one_gap_and_playing_resumes_only_after_a_fifth_gathers() {
         let e = Elastic::new();
         e.push(&ramp(0, PREBUFFER));
         while matches!(e.take(2048, SHORT), Taken::Audio(_)) {}
@@ -303,8 +303,8 @@ mod tests {
 
     #[test]
     fn the_sizes_are_what_they_claim() {
-        assert_eq!(PREBUFFER, 8_820);
-        assert_eq!(HIGH, 26_460);
+        assert_eq!(PREBUFFER, 17_640);
+        assert_eq!(HIGH, 44_100);
         assert_eq!(SLIP, 882);
         const { assert!(PREBUFFER % 2 == 0 && HIGH % 2 == 0 && SLIP % 2 == 0) };
     }

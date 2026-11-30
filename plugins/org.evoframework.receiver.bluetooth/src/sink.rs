@@ -452,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_written_before_a_tenth_of_a_second_has_gathered() {
+    fn nothing_is_written_before_a_fifth_of_a_second_has_gathered() {
         let buffer = Arc::new(Elastic::new());
         let (pcm, written) = FakePcm::new();
         let (h, stop, _) = spawn_writer(pcm, &buffer);
