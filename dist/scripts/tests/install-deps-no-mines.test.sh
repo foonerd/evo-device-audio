@@ -354,6 +354,43 @@ else
     bad "preflight tools with no package named: $unnamed"
 fi
 
+# ---- 7: the updater's table is the installer's table
+# The updater helper refuses an apply whose bundle needs a program the host lacks,
+# and names the package from its own table (crates/evo-apply-update/src/packages.rs).
+# That table must give, for every program a plugin declares, the package the installer
+# brings, and must not give any other package for a program the installer knows.
+PKG_RS="$REPO_ROOT/crates/evo-apply-update/src/packages.rs"
+if [[ -f "$PKG_RS" ]]; then
+    table="$(python3 -I - "$PKG_RS" <<'PYEOF'
+import re, sys
+text = open(sys.argv[1]).read()
+body = text[text.index("pub const BINARY_PACKAGES"):]
+body = body[:body.index("];")]
+for m in re.finditer(r'\("([^"]+)",\s*"([^"]+)"\)', body):
+    print(m.group(1), m.group(2))
+PYEOF
+)"
+    differ=""
+    while read -r b p; do
+        [[ -n "$b" ]] || continue
+        [[ "$(debian_package_for_binary "$b")" == "$p" ]] || differ+="$b(${p}!=$(debian_package_for_binary "$b")) "
+    done <<<"$table"
+    uncovered=""
+    for d in "${plugin_dirs[@]}"; do
+        while IFS= read -r b; do
+            [[ -n "$b" && "$b" != evo-* ]] || continue
+            grep -qE "^${b//./\\.} " <<<"$table" || uncovered+="$(basename "$d"):$b "
+        done < <(extract_required_binaries "$d/privileges.yaml")
+    done
+    if [[ -z "$differ" && -z "$uncovered" ]]; then
+        ok "the updater's program-to-package table agrees with the installer's, and covers every declared program"
+    else
+        bad "the updater's table differs from the installer's: ${differ}| declared programs the updater cannot name: ${uncovered}"
+    fi
+else
+    bad "the updater helper has no package table at crates/evo-apply-update/src/packages.rs"
+fi
+
 echo
 echo "install-deps-no-mines: ${PASS} passed, ${FAIL} failed"
 [[ $FAIL -eq 0 ]]

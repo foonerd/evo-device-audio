@@ -25,6 +25,9 @@ pub trait Host {
     fn visudo_check(&self, path: &Path) -> Res<()>;
     /// Start the `evo-apply-update@<instance>.service` unit without waiting.
     fn start_unit(&self, instance: &str) -> Res<()>;
+    /// Whether the program `name` is installed: an executable file in one of
+    /// the directories a service's `PATH` holds.
+    fn binary_present(&self, name: &str) -> bool;
 }
 
 /// The real host.
@@ -136,11 +139,68 @@ impl Host for SystemHost {
         let unit = format!("evo-apply-update@{instance}.service");
         run("/usr/bin/systemctl", &["start", "--no-block", &unit]).map(|_| ())
     }
+
+    fn binary_present(&self, name: &str) -> bool {
+        binary_in(SERVICE_PATH, name)
+    }
+}
+
+/// The directories systemd gives a service's `PATH`, which is what the
+/// steward's admission check looks in.
+pub const SERVICE_PATH: &[&str] = &[
+    "/usr/local/sbin",
+    "/usr/local/bin",
+    "/usr/sbin",
+    "/usr/bin",
+    "/sbin",
+    "/bin",
+];
+
+/// Is `name` a plain program name with an executable regular file of that
+/// name in one of `dirs`?
+pub fn binary_in(dirs: &[&str], name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        return false;
+    }
+    dirs.iter().any(|d| {
+        std::fs::metadata(Path::new(d).join(name))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_is_present_only_as_an_executable_file_in_the_given_directories(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_string_lossy().to_string();
+        std::fs::write(d.path().join("tool"), b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            d.path().join("tool"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(d.path().join("plain"), b"x").unwrap();
+        std::fs::set_permissions(
+            d.path().join("plain"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        std::fs::create_dir(d.path().join("adir")).unwrap();
+        let dirs = [dir.as_str()];
+        assert!(binary_in(&dirs, "tool"));
+        assert!(!binary_in(&dirs, "plain"), "not executable");
+        assert!(!binary_in(&dirs, "adir"), "a directory is not a program");
+        assert!(!binary_in(&dirs, "absent"));
+        assert!(!binary_in(&dirs, "../tool"), "a name is not a path");
+        assert!(!binary_in(&dirs, ""));
+        assert!(!binary_in(&[], "tool"));
+    }
 
     #[test]
     fn user_names_are_plain() {

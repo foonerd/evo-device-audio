@@ -48,6 +48,8 @@ impl Fetch for FakeFetch {
 }
 
 struct FakeHost {
+    /// Programs the fake host does not have; every other program is there.
+    absent: RefCell<Vec<String>>,
     ready: RefCell<Vec<bool>>,
     restarts: RefCell<u32>,
     started: RefCell<Vec<String>>,
@@ -79,6 +81,9 @@ impl Host for FakeHost {
     fn start_unit(&self, instance: &str) -> Res<()> {
         self.started.borrow_mut().push(instance.to_string());
         Ok(())
+    }
+    fn binary_present(&self, name: &str) -> bool {
+        !self.absent.borrow().iter().any(|a| a == name)
     }
 }
 
@@ -112,6 +117,27 @@ fn bundle(name: &str, version: &str, bin: &[u8]) -> Vec<u8> {
         (&format!("{name}/privileges.yaml"), b"p: 1", 0o644),
     ])
 }
+
+/// A bundle whose privileges record is `record`.
+fn bundle_with_record(
+    name: &str,
+    version: &str,
+    bin: &[u8],
+    record: &str,
+) -> Vec<u8> {
+    build_tar_gz(&[
+        (
+            &format!("{name}/manifest.toml"),
+            manifest(name, version).as_bytes(),
+            0o644,
+        ),
+        (&format!("{name}/manifest.sig"), b"sig", 0o644),
+        (&format!("{name}/plugin.bin"), bin, 0o755),
+        (&format!("{name}/privileges.yaml"), record.as_bytes(), 0o644),
+    ])
+}
+
+const NEEDS_FUSER: &str = "has_os_dependencies: true\nrequired_binaries:\n  - name: sudo\n    failure_mode: x\n  - name: fuser\n    failure_mode: y\n  - name: evo-usb-mount\n    failure_mode: z\nrequired_system_services: []\n";
 
 impl Fx {
     fn new() -> Self {
@@ -177,6 +203,7 @@ create = false
             allow,
             fetch: FakeFetch::default(),
             host: FakeHost {
+                absent: RefCell::new(vec![]),
                 ready: RefCell::new(vec![]),
                 restarts: RefCell::new(0),
                 started: RefCell::new(vec![]),
@@ -633,6 +660,110 @@ fn a_bundle_that_names_another_plugin_or_version_is_refused() {
     assert_eq!(
         fs::read(f.roots.plugins_dir.join(PLUGIN).join("plugin.bin")).unwrap(),
         b"old"
+    );
+}
+
+#[test]
+fn a_bundle_that_needs_a_package_the_host_lacks_is_refused_and_nothing_moves() {
+    let f = Fx::new();
+    f.install(PLUGIN, "0.1.13", b"old");
+    let kept = f.plugin_state(PLUGIN).join("keep");
+    fs::write(&kept, b"state").unwrap();
+    f.publish(&[(
+        PLUGIN,
+        "0.1.14",
+        &bundle_with_record(PLUGIN, "0.1.14", b"new", NEEDS_FUSER),
+    )]);
+    *f.host.absent.borrow_mut() = vec!["fuser".into()];
+    let before = format!("{:?}", f.state.applied());
+    let e = apply_plugin(&f.ctx(), PLUGIN, "0.1.14").unwrap_err();
+    assert_eq!(e.code, "host_package_missing");
+    assert!(e.detail.contains("fuser (package psmisc)"), "{}", e.detail);
+    assert!(!e.detail.contains("sudo"), "only what is missing is named");
+    assert_eq!(
+        fs::read(f.roots.plugins_dir.join(PLUGIN).join("plugin.bin")).unwrap(),
+        b"old",
+        "the running bundle is untouched"
+    );
+    assert_eq!(
+        *f.host.restarts.borrow(),
+        0,
+        "the steward was not restarted"
+    );
+    assert_eq!(
+        fs::read_dir(&f.roots.rollback_dir).unwrap().count(),
+        0,
+        "no rollback copy is made for an apply that never starts"
+    );
+    let leftovers: Vec<String> = fs::read_dir(&f.roots.plugins_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(leftovers, vec![PLUGIN.to_string()], "no half-placed tree");
+    assert_eq!(
+        fs::read(&kept).unwrap(),
+        b"state",
+        "plugin state is untouched"
+    );
+    assert_eq!(
+        format!("{:?}", f.state.applied()),
+        before,
+        "nothing is recorded as applied"
+    );
+    // and the surface says so, with the code
+    let (s, ok) = dispatch(
+        &f.ctx(),
+        &Request::Apply {
+            component: PLUGIN.into(),
+            version: "0.1.14".into(),
+        },
+    );
+    assert!(!ok && s["state"] == "refused", "{s}");
+    assert_eq!(s["error"]["code"], "host_package_missing", "{s}");
+}
+
+#[test]
+fn a_bundle_whose_programs_are_all_there_is_applied() {
+    let f = Fx::new();
+    f.install(PLUGIN, "0.1.13", b"old");
+    f.publish(&[(
+        PLUGIN,
+        "0.1.14",
+        &bundle_with_record(PLUGIN, "0.1.14", b"new", NEEDS_FUSER),
+    )]);
+    // only our own wrapper is absent: it is not a package and is not asked about
+    *f.host.absent.borrow_mut() = vec!["evo-usb-mount".into()];
+    let (outcome, _) = apply_plugin(&f.ctx(), PLUGIN, "0.1.14").unwrap();
+    assert_eq!(outcome, Outcome::Applied);
+    assert_eq!(
+        fs::read(f.roots.plugins_dir.join(PLUGIN).join("plugin.bin")).unwrap(),
+        b"new"
+    );
+}
+
+#[test]
+fn the_refusal_is_lifted_when_the_package_is_installed_and_the_apply_is_asked_again(
+) {
+    let f = Fx::new();
+    f.install(PLUGIN, "0.1.13", b"old");
+    f.publish(&[(
+        PLUGIN,
+        "0.1.14",
+        &bundle_with_record(PLUGIN, "0.1.14", b"new", NEEDS_FUSER),
+    )]);
+    *f.host.absent.borrow_mut() = vec!["fuser".into(), "sudo".into()];
+    let e = apply_plugin(&f.ctx(), PLUGIN, "0.1.14").unwrap_err();
+    assert!(
+        e.detail
+            .contains("sudo (package sudo), fuser (package psmisc)"),
+        "{}",
+        e.detail
+    );
+    f.host.absent.borrow_mut().clear();
+    assert_eq!(
+        apply_plugin(&f.ctx(), PLUGIN, "0.1.14").unwrap().0,
+        Outcome::Applied
     );
 }
 

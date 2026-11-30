@@ -47,10 +47,17 @@ install is bounded by the signed documents and hashes, not by who asked.
 2. Unpacks it into a root-owned scratch directory, refusing paths that
    leave the tree and any link, and checks the manifest names the requested
    plugin and version.
-3. Copies the installed bundle to `/opt/evo/rollback/<plugin>-<utc>/`
+3. Reads the bundle's `privileges.yaml` and looks on the device for every
+   program it names under `required_binaries` (the wrappers the host files
+   deliver, whose names begin `evo-`, excepted). If one is missing the apply
+   is refused as `host_package_missing`, naming the program and the package
+   that provides it, and nothing else happens: the installed bundle, its
+   state and the rollback copies are as they were. The updater installs no
+   package; the installer brings it, and the apply is asked again.
+4. Copies the installed bundle to `/opt/evo/rollback/<plugin>-<utc>/`
    (the newest two are kept).
-4. Replaces `/opt/evo/plugins/<plugin>` by rename and restarts `evo`.
-5. Waits for the plugin to be admitted again. If it is not, the previous
+5. Replaces `/opt/evo/plugins/<plugin>` by rename and restarts `evo`.
+6. Waits for the plugin to be admitted again. If it is not, the previous
    bundle is put back, `evo` is restarted, and the run ends `rolled_back`.
 
 Nothing under `/var/lib/evo/plugins/<plugin>` (plugin `state/` and

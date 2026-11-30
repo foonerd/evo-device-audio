@@ -18,6 +18,7 @@ use crate::check::{best_version, load_registry, plugin_reason};
 use crate::ctx::{installed_plugins, manifest_version, under_base, Ctx};
 use crate::docs::sha256_hex;
 use crate::error::{io_err, Res, UpdError};
+use crate::packages;
 use crate::state::AppliedEntry;
 use crate::timeutil;
 
@@ -239,6 +240,18 @@ fn swap_in(
         .map_err(|e| io_err("stage_failed", "mkdir", e))?;
     extract_tar_gz(bytes, &tree, Some(name))?;
     check_tree(&tree, name, version)?;
+    // Before anything is touched: a bundle whose record names a program the
+    // host lacks would be refused at admission, so it is not swapped in. The
+    // running bundle and its rollback copy are left exactly as they are.
+    let record = fs::read_to_string(tree.join("privileges.yaml"))
+        .map_err(|e| io_err("bundle_incomplete", "privileges.yaml", e))?;
+    let needed = packages::missing(&record, &|b| ctx.host.binary_present(b));
+    if !needed.is_empty() {
+        return Err(UpdError::new(
+            "host_package_missing",
+            packages::describe(&needed),
+        ));
+    }
 
     let pid = std::process::id();
     let plugins = &ctx.roots.plugins_dir;

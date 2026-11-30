@@ -4,6 +4,14 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- In-app updater: an apply of a plugin is refused as `host_package_missing`
+  when the new bundle's privileges record names a program the device does not
+  have, before anything is changed. The refusal names the program and its
+  package; the installed bundle, its state and the rollback copies are
+  untouched, and the steward is not restarted. Before, such a bundle was
+  swapped in, refused at admission and rolled back. The updater installs no
+  package; the installer brings it. The helper's program-to-package table is
+  held equal to the installer's by `install-deps-no-mines.test.sh`.
 - AirPlay receiver: a stream refused because the player is playing another
   capture (the Bluetooth sink's) is shown as `degraded` with reason
   `capture_busy`, for a minute, instead of `playback_refused` that cleared

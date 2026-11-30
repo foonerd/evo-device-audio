@@ -27,6 +27,7 @@ pub mod error;
 pub mod fetch;
 pub mod grammar;
 pub mod host;
+pub mod packages;
 pub mod request;
 pub mod roots;
 pub mod state;
