@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 use crate::conduct::Conduct;
 use crate::lan::LanGate;
 use crate::mdns::{Advertiser, Loss, Registered, Registration, ServiceRecords};
-use crate::player::{Player, Tags};
+use crate::player::{Player, PlayerError, Tags};
 use crate::sink::{EndCapture, LoopbackSink, Note, PcmOpener};
 use crate::state::{self, Persisted};
 
@@ -165,6 +165,12 @@ pub struct RuntimeConfig {
     /// How often a running stream checks that the player still has its
     /// capture.
     pub watch_every: Duration,
+    /// How long a refusal because another capture is playing stays shown.
+    /// Nothing the receiver can ask the player says when that capture ends
+    /// (asking to play would start one), so the refusal is shown as the last
+    /// one and cleared after this long; a sender that asks again is judged
+    /// afresh and the block is shown again if it still holds.
+    pub busy_hold: Duration,
 }
 
 impl RuntimeConfig {
@@ -175,6 +181,7 @@ impl RuntimeConfig {
             friendly_name: None,
             retry_every: Duration::from_secs(15),
             watch_every: Duration::from_secs(1),
+            busy_hold: Duration::from_secs(60),
         }
     }
 }
@@ -576,7 +583,12 @@ impl ReceiverRuntime {
         let rt = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(rt.cfg.retry_every).await;
+                let wait = if reason == "capture_busy" {
+                    rt.cfg.busy_hold
+                } else {
+                    rt.cfg.retry_every
+                };
+                tokio::time::sleep(wait).await;
                 {
                     let g = rt.inner.lock().await;
                     let still = g.running.is_some()
@@ -587,6 +599,8 @@ impl ReceiverRuntime {
                 }
                 let fixed = match reason {
                     "loopback_unavailable" => rt.playable().await.is_ok(),
+                    // Held for `busy_hold`, then shown no more.
+                    "capture_busy" => true,
                     _ => rt.audio.player.end_capture().await.is_ok(),
                 };
                 if !fixed {
@@ -760,7 +774,14 @@ impl ReceiverRuntime {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     drop(pcm);
-                    let _ = notes.send(Note::Refused("playback_refused"));
+                    // Another capture playing is a named block of its own;
+                    // anything else the player says is a refusal.
+                    let reason = if e == PlayerError::Busy {
+                        "capture_busy"
+                    } else {
+                        "playback_refused"
+                    };
+                    let _ = notes.send(Note::Refused(reason));
                     return Err(SinkError::new(format!(
                         "the player did not take the capture: {e}"
                     )));
@@ -1087,6 +1108,7 @@ mod tests {
             friendly_name: Some("Test receiver".into()),
             retry_every: Duration::from_millis(150),
             watch_every: Duration::from_millis(30),
+            busy_hold: Duration::from_millis(400),
         }
     }
 
@@ -1309,6 +1331,108 @@ mod tests {
         })
         .await;
         assert_eq!(taken(&r), 0, "nothing was played");
+    }
+
+    #[tokio::test]
+    async fn a_player_busy_with_another_capture_refuses_the_stream_and_says_so()
+    {
+        let r = rig();
+        *r.player.play_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Busy);
+        let e = r.rt.enable(None).await.unwrap();
+        let (_s, reply, ports) = begin(e.port).await;
+        assert_eq!(reply.code(), 503, "{}", reply.status);
+        assert!(ports.is_none());
+        eventually("the device is closed again", || {
+            r.opener.live.load(Ordering::SeqCst) == 0
+        })
+        .await;
+        eventually("the block is named", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.status == Status::Degraded("capture_busy".into())
+            })
+        })
+        .await;
+        let env = r.rt.get_state().await;
+        assert_eq!(env.state, "degraded");
+        assert_eq!(env.reason.as_deref(), Some("capture_busy"));
+        assert_eq!(taken(&r), 0, "nothing was played");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_for_another_capture_is_shown_for_a_while_and_then_no_more(
+    ) {
+        let r = rig();
+        *r.player.play_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Busy);
+        let e = r.rt.enable(None).await.unwrap();
+        let (_s, _reply, _ports) = begin(e.port).await;
+        eventually("the block is named", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.status == Status::Degraded("capture_busy".into())
+            })
+        })
+        .await;
+        // The player's answer does not change, and still the block is not
+        // kept for ever: the next sender is judged afresh.
+        eventually("the block is let go", || {
+            r.rt.inner
+                .try_lock()
+                .is_ok_and(|g| g.status == Status::Advertising)
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_second_refusal_keeps_the_block_shown_from_the_second() {
+        let r = rig();
+        *r.player.play_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Busy);
+        let e = r.rt.enable(None).await.unwrap();
+        let (_s, _reply, _ports) = begin(e.port).await;
+        eventually("the block is named", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.status == Status::Degraded("capture_busy".into())
+            })
+        })
+        .await;
+        // A second sender is refused soon after, so the first refusal's timer
+        // runs out while the second's block is still young: it must not
+        // clear the block the second one just earned.
+        let seen = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (_s2, _r2, _p2) = begin(e.port).await;
+        tokio::time::sleep_until(seen + Duration::from_millis(450)).await;
+        assert_eq!(
+            r.rt.inner.lock().await.status,
+            Status::Degraded("capture_busy".into()),
+            "the first timer ran out at the latest 400 ms after the block was first seen; the second's has not"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_player_takes_after_a_busy_refusal_clears_the_block() {
+        let r = rig();
+        *r.player.play_error.lock().unwrap() =
+            Some(crate::player::PlayerError::Busy);
+        let e = r.rt.enable(None).await.unwrap();
+        let (_s, _reply, _ports) = begin(e.port).await;
+        eventually("the block is named", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.status == Status::Degraded("capture_busy".into())
+            })
+        })
+        .await;
+        *r.player.play_error.lock().unwrap() = None;
+        let (_s2, reply, ports) = begin(e.port).await;
+        assert_eq!(reply.code(), 200, "{}", reply.status);
+        assert!(ports.is_some());
+        eventually("the session is shown", || {
+            r.rt.inner
+                .try_lock()
+                .is_ok_and(|g| matches!(g.status, Status::Session { .. }))
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -38,7 +38,7 @@ capability_intent:
   - id: player_verbs
     need: ask the `playback.mpd` plugin, by its `audio.playback` verbs, to play, tag and end the capture, and to set the device volume and mute from the sender's volume.
     access_path: peer dispatch
-    failure_mode: a player that cannot be reached refuses the stream with reason `playback_refused`; a player that goes away mid-stream ends the stream; nothing is left half open.
+    failure_mode: a player that is playing another capture (the Bluetooth sink's, say) refuses the stream with reason `capture_busy`, shown for a minute and shown again if a sender is refused again; a player that cannot be reached refuses it with reason `playback_refused`; a player that goes away mid-stream ends the stream; nothing is queued by a refused attempt and nothing is left half open.
 
 required_binaries:
   - name: avahi-daemon

@@ -93,6 +93,10 @@ pub enum PlayerError {
     /// The capture is not in the player's queue: the operator ended it.
     #[error("the capture is not in the player")]
     Absent,
+    /// Another capture is being played (the Bluetooth sink's, say): the
+    /// player takes one at a time and leaves this one unacquired.
+    #[error("another capture is playing")]
+    Busy,
     /// The player cannot be reached right now.
     #[error("player unavailable: {0}")]
     Unavailable(String),
@@ -173,19 +177,28 @@ impl PeerPlayer {
 }
 
 /// Sort a dispatch failure into what the receiver can do about it. The
-/// player says why in words; the two the receiver acts on are matched.
+/// player says why in words; the three the receiver acts on are matched.
+///
+/// The words survive the hop between plugins but their class does not: a
+/// refusal the player makes as transient reaches the caller as a permanent
+/// error whose text still ends in the player's own word ("permanent error:
+/// shelf_dispatch: permanent error: plugin error: permanent error: transient
+/// error: capture_busy: bluetooth is playing", read off a real device). So the
+/// words are looked for in the whole message, whatever the variant calls it.
 pub fn map_dispatch_error(verb: &str, e: ShelfDispatchError) -> PlayerError {
+    let text = e.to_string();
+    if text.contains("capture_idle") {
+        return PlayerError::Idle;
+    }
+    if text.contains("capture_busy") {
+        return PlayerError::Busy;
+    }
+    if text.contains("capture_absent") {
+        return PlayerError::Absent;
+    }
     match e {
-        ShelfDispatchError::Transient { detail } => {
-            if detail.contains("capture_idle") {
-                PlayerError::Idle
-            } else if detail.contains("capture_absent") {
-                PlayerError::Absent
-            } else {
-                PlayerError::Unavailable(format!("{verb}: {detail}"))
-            }
-        }
-        ShelfDispatchError::SubstrateFailure { detail } => {
+        ShelfDispatchError::Transient { detail }
+        | ShelfDispatchError::SubstrateFailure { detail } => {
             PlayerError::Unavailable(format!("{verb}: {detail}"))
         }
         ShelfDispatchError::DeadlineExceeded { budget_ms } => {
@@ -436,6 +449,43 @@ mod tests {
         assert!(matches!(
             map_dispatch_error("v", t("mpd away")),
             PlayerError::Unavailable(_)
+        ));
+        assert_eq!(
+            map_dispatch_error("v", t("capture_busy: bluetooth is playing")),
+            PlayerError::Busy
+        );
+        // as a real device delivers them: the class is lost, the words are not
+        for (detail, want) in [
+            (
+                "shelf_dispatch: permanent error: plugin error: permanent error: transient error: capture_absent",
+                PlayerError::Absent,
+            ),
+            (
+                "shelf_dispatch: permanent error: plugin error: permanent error: transient error: capture_busy: bluetooth is playing",
+                PlayerError::Busy,
+            ),
+            (
+                "shelf_dispatch: permanent error: plugin error: permanent error: transient error: capture_idle",
+                PlayerError::Idle,
+            ),
+        ] {
+            let e = map_dispatch_error(
+                "v",
+                ShelfDispatchError::Permanent {
+                    detail: detail.into(),
+                },
+            );
+            assert_eq!(e, want, "{detail}");
+        }
+        // a permanent refusal that names none of the words stays a refusal
+        assert!(matches!(
+            map_dispatch_error(
+                "v",
+                ShelfDispatchError::Permanent {
+                    detail: "shelf_dispatch: permanent error: plugin error: permanent error: bad payload".into()
+                }
+            ),
+            PlayerError::Refused(_)
         ));
         assert!(matches!(
             map_dispatch_error(

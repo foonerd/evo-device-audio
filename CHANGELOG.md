@@ -4,6 +4,15 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- AirPlay receiver: a stream refused because the player is playing another
+  capture (the Bluetooth sink's) is shown as `degraded` with reason
+  `capture_busy`, for a minute, instead of `playback_refused` that cleared
+  itself after about fifteen seconds. The receiver now recognises the player's
+  refusal words (`capture_busy`, `capture_idle`, `capture_absent`) as a real
+  device delivers them, whatever class the message arrives under, so an
+  operator's stop of the capture ends the stream at once rather than after
+  the player has "not answered" a few times.
+  `org.evoframework.receiver.airplay` is 0.1.4.
 - Ship list: the Bluetooth sink (`org.evoframework.receiver.bluetooth`) is on
   `dist/scripts/lib/oop-plugins.sh`, so the installer bundle, the redeploy
   script and the published pieces carry it, and the installer brings the
