@@ -25,6 +25,17 @@ required_binaries:
   - name: sudo
     min_version: "1.9"
     failure_mode: refuse to admit; the narrow NOPASSWD grant relies on sudoers parsing introduced in 1.9.
+  # The three below are run by the root helper this plugin starts
+  # (`evo-apply-update`, in-tree), not by the plugin itself; they are
+  # the updater's host dependencies all the same.
+  - name: curl
+    min_version: "7.74"
+    failure_mode: refuse to admit; the helper fetches the signed registry and each bundle with `curl`, so without it no check or apply can run.
+  - name: systemctl
+    min_version: "245"
+    failure_mode: refuse to admit; the helper restarts `evo.service` after replacing a bundle and starts its own worker unit with `systemctl`.
+  - name: visudo
+    failure_mode: refuse to admit; the helper checks every sudoers drop-in with `visudo -cf` before it installs one, and installs none without it. Ships in the `sudo` package.
 
 required_kernel_modules: []
 required_system_services: []

@@ -53,6 +53,12 @@ required_binaries:
   - name: avahi-daemon
     min_version: "0.7"
     failure_mode: warn at admission and mark the plugin degraded with reason `avahi_daemon_missing`; SMB shares remain reachable by IP or explicit hostname but disappear from macOS Finder and Linux `avahi-browse` peers that discover shares via mDNS `_smb._tcp`. The `avahi-daemon` package on Debian / Fedora / Alpine / Arch provides the mDNS responder; declared here (in addition to network.shares' avahi-browse client) so the parity gate installs the daemon even when the host was provisioned with `--no-install-recommends` (in which case avahi-utils would install without pulling avahi-daemon).
+  - name: sudo
+    min_version: "1.9"
+    failure_mode: refuse to admit; the plugin applies a share set, a user sync and a hostname change through narrow NOPASSWD grants, which need sudo.
+  - name: hostnamectl
+    min_version: "245"
+    failure_mode: refuse to admit; the device's own hostname is written with `hostnamectl set-hostname` when the NetBIOS name follows it, and without it the name cannot be set. Ships in `systemd`.
 
 required_kernel_modules: []
 

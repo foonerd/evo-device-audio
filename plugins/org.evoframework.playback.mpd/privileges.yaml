@@ -37,6 +37,12 @@ capability_intent:
 required_binaries:
   - name: mpd
     failure_mode: refuse to admit; structured admission error names the missing binary.
+  - name: systemctl
+    min_version: "245"
+    failure_mode: refuse to admit; the restart of `mpd.service` after a fragment change runs `systemctl`, and without it MPD does not pick the fragment up until a manual restart.
+  - name: sudo
+    min_version: "1.9"
+    failure_mode: refuse to admit; the restart of `mpd.service` goes through the narrow NOPASSWD grant for it, which needs sudo.
 
 required_kernel_modules: []
 

@@ -242,17 +242,44 @@ fn the_distribution_installs_no_third_party_airplay_daemon() {
     );
 }
 
+/// The binary names a `privileges.yaml` declares under `required_binaries:`.
+fn declared_binaries(privileges: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_block = false;
+    for line in privileges.lines() {
+        if line.starts_with("required_binaries:") {
+            in_block = true;
+        } else if !line.starts_with(' ')
+            && !line.starts_with('#')
+            && !line.trim().is_empty()
+        {
+            in_block = false;
+        } else if in_block {
+            if let Some(rest) = line.trim_start().strip_prefix("- name:") {
+                names.push(rest.trim().to_string());
+            }
+        }
+    }
+    names
+}
+
 #[test]
-fn the_plugin_declares_no_host_binary_and_no_system_service() {
+fn the_plugin_declares_only_the_mdns_daemon() {
     let root = plugin_dir();
     let privileges = std::fs::read_to_string(root.join("privileges.yaml"))
         .expect("privileges.yaml");
-    assert!(
-        privileges.contains("required_binaries: []"),
-        "the receiver needs no host binary"
+    // The receiver runs no host binary of its own. It registers its names
+    // with the host's mDNS daemon over the system bus, and declares that
+    // daemon (and its unit) so the installer brings it. An AirPlay daemon is
+    // not admitted by declaring Avahi.
+    assert_eq!(
+        declared_binaries(&privileges),
+        vec!["avahi-daemon".to_string()],
+        "the receiver declares the mDNS daemon and nothing else"
     );
     assert!(
-        privileges.contains("required_system_services: []"),
-        "and no system service of its own"
+        privileges
+            .contains("required_system_services:\n  - avahi-daemon.service\n"),
+        "and that daemon's unit, and no other system service"
     );
 }

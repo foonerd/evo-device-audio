@@ -280,10 +280,36 @@ fn the_bluetooth_plugin_names_no_audio_daemon_and_reaches_no_mpd_directly() {
     );
     let privileges = std::fs::read_to_string(plugin.join("privileges.yaml"))
         .expect("privileges.yaml");
-    assert!(
-        privileges.contains("required_binaries: []"),
-        "the sink needs no host binary of its own"
+    // The sink runs no host binary of its own. It does need the platform's
+    // Bluetooth stack, and declares that stack's package by the one program
+    // of it that is on PATH, so the installer brings it. Nothing else may be
+    // declared: a Bluetooth audio daemon is not admitted by declaring BlueZ.
+    assert_eq!(
+        declared_binaries(&privileges),
+        vec!["bluetoothctl".to_string()],
+        "the sink declares the Bluetooth stack's package and nothing else"
     );
+}
+
+/// The binary names a `privileges.yaml` declares under `required_binaries:`.
+fn declared_binaries(privileges: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_block = false;
+    for line in privileges.lines() {
+        if line.starts_with("required_binaries:") {
+            in_block = true;
+        } else if !line.starts_with(' ')
+            && !line.starts_with('#')
+            && !line.trim().is_empty()
+        {
+            in_block = false;
+        } else if in_block {
+            if let Some(rest) = line.trim_start().strip_prefix("- name:") {
+                names.push(rest.trim().to_string());
+            }
+        }
+    }
+    names
 }
 
 #[test]

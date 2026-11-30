@@ -52,6 +52,23 @@ required_binaries:
   - name: avahi-daemon
     min_version: "0.7"
     failure_mode: warn at admission and mark the plugin degraded with reason `avahi_daemon_missing`; both mDNS discovery (this plugin, via avahi-browse) and mDNS advertisement (network.smb-server) go silent; explicit-config paths continue to work. Declared here explicitly (not left to avahi-utils' Recommends dep on avahi-daemon) so the parity gate installs the daemon even on hosts provisioned with `--no-install-recommends`, which is common in slim container base images and hardened build hosts.
+  - name: showmount
+    failure_mode: refuse to admit; NFS export discovery runs `showmount -e`, and without it an NFS server's exports cannot be listed. Ships in `nfs-common`.
+  - name: systemd-mount
+    min_version: "245"
+    failure_mode: refuse to admit; mounts are made as transient systemd units so the mount's own error text can be read back, and without it no share is mounted. Ships in `systemd`.
+  - name: systemd-umount
+    min_version: "245"
+    failure_mode: refuse to admit; the matching unmount of a share mounted as a transient unit. Ships in `systemd`.
+  - name: systemd-run
+    min_version: "245"
+    failure_mode: refuse to admit; a busy share is detached through a transient unit running a lazy `umount`, and without it a busy share cannot be released. Ships in `systemd`.
+  - name: journalctl
+    failure_mode: refuse to admit; the failure text of a transient mount unit is read from the journal to name the cause of a refused mount. Ships in `systemd`.
+  - name: mpc
+    failure_mode: refuse to admit; before a share is unmounted its rows are stopped and pruned from the player's queue, and the music database is updated after a share is removed, both through `mpc`. Without it a share stays busy and the database keeps its rows. Ships in `mpc`.
+  - name: fuser
+    failure_mode: refuse to admit; the parity gate refuses a missing declared binary. The plugin itself degrades to an empty holder list when `fuser` cannot run, so a busy share is refused without naming what holds it. Ships in `psmisc`.
 
 required_kernel_modules:
   - cifs

@@ -423,12 +423,33 @@ debian_package_for_binary() {
         curl)                echo "curl" ;;
         ffmpeg)              echo "ffmpeg" ;;
         systemctl)           echo "systemd" ;;
+        # The systemd command-line tools live in the `systemd`
+        # package on Debian 12 and 13: timezone (identity.locale),
+        # hostname (network.smb-server), the journal and the
+        # transient-unit mount path (network.shares).
+        timedatectl|hostnamectl|journalctl) echo "systemd" ;;
+        systemd-run|systemd-mount|systemd-umount) echo "systemd" ;;
         nmcli)               echo "network-manager" ;;
         iw)                  echo "iw" ;;
         rfkill)              echo "rfkill" ;;
         smbclient)           echo "smbclient" ;;
         mount.cifs)          echo "cifs-utils" ;;
         mount.nfs)           echo "nfs-common" ;;
+        # showmount (NFS export discovery) ships in nfs-common with
+        # the mount helper.
+        showmount)           echo "nfs-common" ;;
+        # fuser names the holder of a busy mount (storage.usb,
+        # network.shares). It is `psmisc`, which a minimal image
+        # does not carry.
+        fuser)               echo "psmisc" ;;
+        # visudo checks a sudoers drop-in before the updater helper
+        # installs it; it ships in the sudo package.
+        visudo)              echo "sudo" ;;
+        # bluetoothctl is the BlueZ client and the one BlueZ binary
+        # on PATH (bluetoothd lives under /usr/libexec). The Bluetooth
+        # sink declares it as the witness that the `bluez` package,
+        # which carries the stack it talks to, is installed.
+        bluetoothctl)        echo "bluez" ;;
         avahi-browse)        echo "avahi-utils" ;;
         # avahi-daemon is the mDNS responder itself; declared as a
         # required_binary by network.smb-server (for _smb._tcp

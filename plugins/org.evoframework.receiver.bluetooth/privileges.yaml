@@ -2,14 +2,22 @@ schema_version: "1.0"
 plugin: org.evoframework.receiver.bluetooth
 owner: evo-device-audio
 isolation: oop
-has_os_dependencies: false
+has_os_dependencies: true
 
 # Out-of-process plugin shipped as a signed bundle. The plugin is the sink: it
-# needs no host binary, no systemd unit and no sudo. While enabled it holds one
-# connection to the system message bus, over which it talks to the platform's
-# Bluetooth stack, and, while a source streams, one playback substream of the
-# ALSA Loopback and the player's verbs. Nothing else outside its own state
-# directory:
+# runs no host binary, starts no systemd unit and needs no sudo. It does need
+# the platform's Bluetooth stack on the host, which is the BlueZ daemon
+# (`bluetoothd`, from the Debian `bluez` package), and it needs the stack's
+# own bus name: the installer brings that package, and the plugin declares the
+# package's command-line client below as the witness that it is installed
+# (the daemon itself lives under /usr/libexec and is on no PATH). The unit,
+# `bluetooth.service`, is deliberately not a declared service: the package
+# starts it only where a controller exists (`ConditionPathIsDirectory=
+# /sys/class/bluetooth`), and a device without a controller is degraded for
+# its hardware, not missing a package. While enabled the plugin holds one
+# connection to the system message bus, over which it talks to the stack, and,
+# while a source streams, one playback substream of the ALSA Loopback and the
+# player's verbs. Nothing else outside its own state directory:
 #
 #   - the system message bus, to register an A2DP sink endpoint with the
 #     Bluetooth stack, register a pairing agent for as long as a pairing window
@@ -38,9 +46,12 @@ capability_intent:
     access_path: peer dispatch
     failure_mode: a player that is playing another capture leaves the stream unacquired and the sink shows `blocked` with reason `capture_busy`; a player that cannot be reached or refuses leaves it unacquired with reason `playback_refused`; a player that goes away mid-stream ends the stream; nothing is left half open.
 
-required_binaries: []
+required_binaries:
+  - name: bluetoothctl
+    failure_mode: refuse to admit; the host has no BlueZ, so there is no Bluetooth stack to register an A2DP sink endpoint with. The binary is the `bluez` package's command-line client, declared as the witness that the package is installed; the plugin does not run it.
 
-required_kernel_modules: []
+required_kernel_modules:
+  - snd_aloop
 
 required_system_services: []
 

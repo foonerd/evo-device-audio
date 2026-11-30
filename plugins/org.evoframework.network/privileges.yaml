@@ -59,6 +59,9 @@ capability_intent:
     failure_mode: report unknown connectivity; structured event; no panic.
 
 required_binaries:
+  - name: sudo
+    min_version: "1.9"
+    failure_mode: refuse to admit; the plugin reaches `nmcli` for the privileged verbs, and the captive-portal wrapper, only through its narrow NOPASSWD grants, which need sudo.
   - name: nmcli
     min_version: "1.30"
     failure_mode: refuse to admit; structured admission error names the missing binary.

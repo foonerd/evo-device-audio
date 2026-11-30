@@ -69,6 +69,11 @@ required_binaries:
   - name: eject
     min_version: "2.1"
     failure_mode: warn at admission with reason `eject_missing`; safe-remove still succeeds (umount + retract from subject), but the best-effort SCSI eject step is skipped. Debian ships in `eject`.
+  # Names which process keeps a drive busy when a safe-remove is
+  # refused. Best-effort in the plugin (an empty list when it cannot
+  # run); declared because the installer must bring it.
+  - name: fuser
+    failure_mode: refuse to admit (the parity gate refuses a missing declared binary). The plugin itself degrades to an empty holder list, so a busy drive is refused without naming what holds it. Debian ships in `psmisc`.
 
 required_kernel_modules:
   # vfat + exfat are in-kernel. NTFS attach is ntfs-3g over
