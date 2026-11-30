@@ -4,6 +4,11 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Ship list: the Bluetooth sink (`org.evoframework.receiver.bluetooth`) is on
+  `dist/scripts/lib/oop-plugins.sh`, so the installer bundle, the redeploy
+  script and the published pieces carry it, and the installer brings the
+  `bluez` package it declares. The list is 27 plugins and none is staged. The
+  sink is off until the operator enables it.
 - Installer: every host program a plugin runs, and every host daemon it
   talks to over the system bus, is declared in that plugin's privileges
   record, and the installer brings the package that provides it. Before, the

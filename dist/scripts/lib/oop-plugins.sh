@@ -48,16 +48,17 @@ OOP_PLUGINS=(
     "org.evoframework.system.updater:org-evoframework-system-updater:system-updater-wire:"
     "org.evoframework.receiver.dlna:org-evoframework-receiver-dlna:receiver-dlna-wire:"
     "org.evoframework.receiver.airplay:org-evoframework-receiver-airplay:receiver-airplay-wire:alsa-substrate"
+    "org.evoframework.receiver.bluetooth:org-evoframework-receiver-bluetooth:receiver-bluetooth-wire:alsa-substrate"
 )
 
-# Plugins that are built and in the tree but deliberately NOT shipped yet.
+# Plugins that are built and in the tree but deliberately NOT shipped yet
+# (none at present).
 # The installer bundle, the redeploy script and the published pieces read
 # OOP_PLUGINS only and never see these, so a staged plugin is neither
 # installed by them nor counted below. It leaves this list by moving onto
 # OOP_PLUGINS in the change that ships it. The parity test requires every
 # plugin with an out-of-process manifest to be on exactly one of the two.
 OOP_PLUGINS_STAGED=(
-    "org.evoframework.receiver.bluetooth:org-evoframework-receiver-bluetooth:receiver-bluetooth-wire:alsa-substrate"
 )
 
 # Expected admitted-plugin count after a clean install/reinstall.
