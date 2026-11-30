@@ -48,6 +48,19 @@ pub enum PipelineError {
     UnsupportedRate(u32),
 }
 
+/// Say, now and then, that a packet was not a good one: the first few, and
+/// then each time the count doubles, so a stream of bad packets is one line
+/// in the log and not thousands.
+fn note_bad_packet(packet: &[u8], why: RtpError, count: u64) {
+    if count <= 3 || count.is_power_of_two() {
+        let seq = packet
+            .get(2..4)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            .unwrap_or(0);
+        tracing::debug!(seq, ?why, bad_so_far = count, "a packet was dropped");
+    }
+}
+
 /// One stream's way from packets to PCM.
 pub struct Pipeline {
     decoder: Decoder,
@@ -92,16 +105,26 @@ impl Pipeline {
     ) -> Result<(), PipelineError> {
         let parsed = match self.depack.parse(packet) {
             Ok(p) => p,
-            Err(RtpError::Stale) | Err(_) => {
+            Err(e) => {
                 self.stats.bad_packets += 1;
+                note_bad_packet(packet, e, self.stats.bad_packets);
                 return Ok(());
             }
         };
         if parsed.restarted {
+            tracing::debug!(
+                seq = parsed.seq,
+                "the stream's numbering restarted"
+            );
             self.stats.restarts += 1;
             self.decoder.reset();
             self.resampler.reset();
         } else if parsed.lost > 0 {
+            tracing::debug!(
+                seq = parsed.seq,
+                missing = parsed.lost,
+                "packets missing from the stream"
+            );
             self.stats.lost_packets += u64::from(parsed.lost);
             // sized from the last packet that held audio; with none yet there
             // is nothing to size it by and nothing is made up
@@ -440,6 +463,31 @@ mod tests {
             "the hole is as long as a packet of audio was"
         );
         assert_eq!(out.len(), before + 2 * 4 * 128 * 2);
+    }
+
+    #[test]
+    fn a_source_that_numbers_again_from_a_lower_place_is_played_after_a_moment()
+    {
+        let (frames, _) = vector(XQ_44K);
+        let all = split(&frames);
+        let mut p = Pipeline::new();
+        let mut out = Vec::new();
+        for pk in packets(&all[..8], 1, 30_000) {
+            p.push(&pk, &mut out).unwrap();
+        }
+        let before = out.len();
+        // sixteen more frames, one a packet, numbered from far behind
+        for pk in packets(&all[8..24], 1, 100) {
+            p.push(&pk, &mut out).unwrap();
+        }
+        let s = p.stats();
+        assert_eq!(s.bad_packets, u64::from(crate::rtp::RESYNC_AFTER) - 1);
+        assert_eq!(s.restarts, 1);
+        assert_eq!(
+            out.len() - before,
+            (16 - (crate::rtp::RESYNC_AFTER as usize - 1)) * 128 * 2,
+            "everything after the few dropped is played"
+        );
     }
 
     #[test]

@@ -19,6 +19,12 @@ const STRAGGLER: u16 = 0x8000;
 /// taken as restarted.
 pub const MAX_CONCEALED_PACKETS: u16 = 256;
 
+/// This many packets in a row that all look older than the last are not
+/// stragglers: the source began its numbering again, and the run restarts
+/// from them. (A lab source did exactly that, and without this every packet
+/// of the new run was dropped until its numbers passed the old ones.)
+pub const RESYNC_AFTER: u16 = 8;
+
 /// Why a packet gave no frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtpError {
@@ -54,6 +60,8 @@ pub struct Packet<'a> {
 #[derive(Debug, Default)]
 pub struct Depacketizer {
     last: Option<u16>,
+    /// Packets in a row that looked older than `last`.
+    behind: u16,
 }
 
 impl Depacketizer {
@@ -65,6 +73,7 @@ impl Depacketizer {
     /// Forget the sequence: the next packet starts a run.
     pub fn reset(&mut self) {
         self.last = None;
+        self.behind = 0;
     }
 
     /// Read one packet. A packet that is not a good one changes nothing.
@@ -110,18 +119,28 @@ impl Depacketizer {
             None => (0, false),
             Some(last) => {
                 let step = seq.wrapping_sub(last);
-                if step == 0 || step >= STRAGGLER {
+                if step == 0 {
                     return Err(RtpError::Stale);
                 }
-                let lost = step - 1;
-                if lost > MAX_CONCEALED_PACKETS {
+                if step >= STRAGGLER {
+                    self.behind += 1;
+                    if self.behind < RESYNC_AFTER {
+                        return Err(RtpError::Stale);
+                    }
+                    // the numbering began again: this is a new run
                     (0, true)
                 } else {
-                    (lost, false)
+                    let lost = step - 1;
+                    if lost > MAX_CONCEALED_PACKETS {
+                        (0, true)
+                    } else {
+                        (lost, false)
+                    }
                 }
             }
         };
         self.last = Some(seq);
+        self.behind = 0;
         Ok(Packet {
             seq,
             lost,
@@ -190,6 +209,54 @@ mod tests {
             0,
             "the run is intact"
         );
+    }
+
+    #[test]
+    fn a_source_that_begins_its_numbering_again_is_followed_after_a_few_packets(
+    ) {
+        let mut d = Depacketizer::new();
+        for seq in 30_000..30_010u16 {
+            d.parse(&packet(seq, &[&[0]])).unwrap();
+        }
+        // the new run starts far behind: the first few are dropped ...
+        for seq in 100..100 + RESYNC_AFTER - 1 {
+            assert_eq!(d.parse(&packet(seq, &[&[0]])), Err(RtpError::Stale));
+        }
+        // ... then it is taken as a restart, and the run goes on from there
+        let first = packet(100 + RESYNC_AFTER - 1, &[&[0]]);
+        let got = d.parse(&first).unwrap();
+        assert!(got.restarted);
+        assert_eq!(got.lost, 0);
+        let second = packet(100 + RESYNC_AFTER, &[&[0]]);
+        let next = d.parse(&second).unwrap();
+        assert!(!next.restarted);
+        assert_eq!(next.lost, 0);
+    }
+
+    #[test]
+    fn a_few_stragglers_do_not_make_a_restart_and_a_good_packet_forgives_them()
+    {
+        let mut d = Depacketizer::new();
+        d.parse(&packet(1_000, &[&[0]])).unwrap();
+        for round in 0..3 {
+            for k in 0..RESYNC_AFTER - 1 {
+                assert_eq!(
+                    d.parse(&packet(10 + k, &[&[0]])),
+                    Err(RtpError::Stale),
+                    "round {round}"
+                );
+            }
+            // the run itself carries on: never seven in a row, so no restart
+            let good = packet(1_001 + round, &[&[0]]);
+            let got = d.parse(&good).unwrap();
+            assert!(!got.restarted, "round {round}");
+        }
+        // repeats of the same number are never counted towards a restart
+        for _ in 0..50 {
+            assert_eq!(d.parse(&packet(1_003, &[&[0]])), Err(RtpError::Stale));
+        }
+        let next = packet(1_004, &[&[0]]);
+        assert_eq!(d.parse(&next).unwrap().lost, 0);
     }
 
     #[test]
