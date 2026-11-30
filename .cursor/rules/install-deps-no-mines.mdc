@@ -1,0 +1,26 @@
+# Install dependencies — no mines (Owner 2026-11-30)
+
+Owner lock: **every** host dependency that `evo-device-audio`
+needs MUST be installed by the installer or the upgrader,
+unless the dependency is shipped in-tree as our code.
+
+RED on invert:
+
+- Declaring `has_os_dependencies: false` (or empty
+  `required_binaries` / `required_system_services`) while the
+  plugin needs a host package, daemon, or binary at runtime.
+- Parking a package as "held until Authority names it" or
+  relying on a hand `apt` / pre-imaged box that already has it.
+- Shipping a plugin whose required binary has no entry in
+  `evo-install.sh` `debian_package_for_binary` (and the SDK
+  `binary_to_package` map, kept in sync).
+- An upgrader path that cannot converge a fielded box onto the
+  same packages a fresh install would bring.
+
+Allowed absence: hardware that does not exist (no Bluetooth
+controller → `no_adapter`), not a missing package on a box that
+has the hardware. In-tree crates (`evo-sbc`, `evo-airplay`, …)
+are ours — not OS packages.
+
+The sitting that inverts cannot rewrite this pin. Authority
+does not grant package holds. Owner lifts only.
