@@ -38,6 +38,10 @@ pub struct PipelineStats {
     pub concealed: u64,
     /// The source's sampling rate, once known.
     pub rate: Option<u32>,
+    /// The longest the source went without a packet, in milliseconds (the
+    /// first packet is not counted: it only says how long the start took).
+    /// Set by whatever reads the link, which is what knows the time.
+    pub max_gap_ms: u64,
 }
 
 /// The pipeline refused the stream.

@@ -35,6 +35,10 @@ const DRAIN_BUDGET: Duration = Duration::from_secs(2);
 /// stream is ended: a player that is gone is a capture nobody plays.
 const MISSES: u32 = 5;
 
+/// A silence from the source longer than this is worth a line in the debug
+/// log.
+const QUIET_NOTE: Duration = Duration::from_millis(60);
+
 /// What a stream needs from outside.
 #[derive(Clone)]
 pub struct Audio {
@@ -194,18 +198,35 @@ impl Stream {
             tokio::spawn(async move {
                 let mut pipeline = Pipeline::new();
                 let mut out: Vec<i16> = Vec::with_capacity(8192);
+                let mut last_at: Option<tokio::time::Instant> = None;
+                let mut max_gap = Duration::ZERO;
                 let end = loop {
                     match transport.recv().await {
                         Ok(Some(packet)) => {
+                            let now = tokio::time::Instant::now();
+                            if let Some(before) = last_at {
+                                let gap = now - before;
+                                max_gap = max_gap.max(gap);
+                                if gap > QUIET_NOTE {
+                                    tracing::debug!(
+                                        gap_ms = gap.as_millis() as u64,
+                                        "the source went quiet for a moment"
+                                    );
+                                }
+                            }
+                            last_at = Some(now);
                             out.clear();
                             match pipeline.push(&packet, &mut out) {
                                 Ok(()) => {
                                     if !out.is_empty() {
                                         buffer.push(&out);
                                     }
+                                    let mut seen = pipeline.stats().clone();
+                                    seen.max_gap_ms =
+                                        max_gap.as_millis() as u64;
                                     *stats.lock().unwrap_or_else(
                                         PoisonError::into_inner,
-                                    ) = pipeline.stats().clone();
+                                    ) = seen;
                                 }
                                 Err(PipelineError::UnsupportedRate(hz)) => {
                                     break End::UnsupportedRate(hz)
@@ -309,6 +330,7 @@ impl Stream {
             rate = ?p.rate,
             slips = b.slips,
             underruns = b.underruns,
+            max_gap_ms = p.max_gap_ms,
             max_fill_ms = b.max_fill / 88,
             "bluetooth stream ended"
         );
@@ -637,6 +659,24 @@ mod tests {
         let (s, _rx, _link) = start(&r).await;
         assert_eq!(s.err(), Some(refusal::PLAYBACK));
         assert!(r.bt.st.lock().unwrap().acquired.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_longest_silence_from_the_source_is_measured() {
+        let r = rig();
+        let (s, _rx, link) = start(&r).await;
+        let s = s.unwrap();
+        let (frames, _) = vector(XQ_44K);
+        let pk = packets(&split(&frames), 4, 0);
+        link.send(pk[0].clone());
+        link.send(pk[1].clone());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        link.send(pk[2].clone());
+        link.send(pk[3].clone());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let gap = s.pipeline_stats().max_gap_ms;
+        assert!((230..=500).contains(&gap), "the 250 ms silence: {gap}");
+        s.finish(false, &r.audio).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
