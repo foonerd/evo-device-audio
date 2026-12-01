@@ -12,7 +12,8 @@ All notable changes to evo-device-audio are recorded here.
   forbids, so tokio moves from 1.53.1 to 1.54.1 with this change. Tests drive
   the transport over a datagram pair (packet boundaries and order kept, a read
   waits for the reactor and wakes on a packet) and a stream pair (a closed or
-  shut-down link ends the stream cleanly).
+  shut-down link ends the stream cleanly). `org.evoframework.receiver.bluetooth`
+  is 0.2.1.
 - Dependency lock: the workspace follows the framework's advisory-clearing lock
   (the sibling `evo-core-eng` checkout at `74eddf3`): h2 0.4.21, quinn 0.11.12
   and quinn-proto 0.11.19, quinn-udp 0.5.16, rustls 0.23.46 with aws-lc-rs
