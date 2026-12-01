@@ -4,6 +4,18 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Privileges records: the `failure_mode` of 19 required binaries on `network`,
+  `network.shares`, `network.smb-server` and `storage.usb` said the plugin would
+  warn at admission and run degraded under reason codes (`smbclient_missing`,
+  `findmnt_missing` and fourteen more) that exist nowhere else. The parity gate
+  refuses to admit a plugin whose declared binary is absent, whatever the text
+  says, and none of the four plugins sets a degraded state. Each text now says
+  it is refused, then what the plugin does if the program goes missing after
+  admission, read from the code: for example the storage wrapper has no
+  fallback for a missing `findmnt` and the `blockdev` size fallback never
+  existed. The three headers and the `lsblk` capability text say the same.
+  `privileges-admission-honesty.test.sh` fails when a record again promises a
+  warning, a degraded or Unhealthy state or a reason code at admission.
 - Redeploy: the readiness line at the end of `dist/scripts/deploy-distribution.sh`
   no longer warns on a healthy steward. It counted info-level lines ("evo
   ready", "fast path listening") in the last 30 seconds of the journal, and a

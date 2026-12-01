@@ -9,14 +9,13 @@ has_os_dependencies: true
 # steward spawns the wire binary as a subprocess and wires the
 # SDK contract over a Unix domain socket. The plugin's core
 # function is discovery and mounting of NAS-hosted SMB and NFS
-# shares under `/var/lib/evo/music/NAS/<alias>`. Every mount path requires
+# shares under `/var/lib/evo/music/NAS/<alias>`. The plugin needs
 # out-of-plugin host binaries (`mount.cifs`, `mount.nfs`,
-# `smbclient`, `avahi-browse`); their absence is not a
-# recoverable runtime condition — a plugin admitted onto a host
-# missing any of these can neither discover nor mount and every
-# verb dispatches into an error path. Admission MUST refuse or
-# degrade to `Unhealthy` with the missing binary named; the
-# operator UI renders the resulting health state honestly.
+# `smbclient`, `avahi-browse`, and the others declared below). The
+# parity gate refuses to admit the plugin onto a host missing any
+# declared binary, whatever its `failure_mode` says, and names the
+# missing binary; each `failure_mode` below therefore states what
+# the plugin does if that binary goes missing after admission.
 
 capability_intent:
   - id: cifs_mount
@@ -42,16 +41,16 @@ required_binaries:
     failure_mode: refuse to admit; the plugin's primary verb (mount) has no fallback for SMB shares. Structured admission error names the missing binary and the Debian / Fedora / Alpine / Arch package that provides it (`cifs-utils`).
   - name: mount.nfs
     min_version: "2.0"
-    failure_mode: warn at admission and mark the plugin degraded with reason `nfs_mount_helper_missing`; SMB shares continue to work; NFS mounts refuse at the `network.share.mount` verb boundary with a structured error naming the missing binary.
+    failure_mode: "refuse to admit (the parity gate refuses a surface whose declared binary is absent). The plugin does not run mount.nfs itself; systemd-mount calls it for NFS mounts. If it goes missing later, an NFS mount fails with the mount's own error (a Transient error to the caller) and the share is marked failed; SMB shares are unaffected."
   - name: smbclient
     min_version: "4.10"
-    failure_mode: warn at admission and mark the plugin degraded with reason `smbclient_missing`; discovery narrows to hostname-only; explicit-config paths continue to work. Package that provides this — Debian `smbclient`, Fedora `samba-client`, Alpine `samba-client`, Arch `smbclient`.
+    failure_mode: "refuse to admit (the parity gate refuses a surface whose declared binary is absent). If it cannot run later, discovery still lists each SMB host found over mDNS but with an empty share list, without an error; adding or mounting a share by hand does not use smbclient. Package that provides this: Debian `smbclient`, Fedora `samba-client`, Alpine `samba-client`, Arch `smbclient`."
   - name: avahi-browse
     min_version: "0.7"
-    failure_mode: warn at admission and mark the plugin degraded with reason `avahi_browse_missing`; mDNS discovery becomes unavailable; explicit-config paths continue to work. The `avahi-utils` package provides this on every supported distribution.
+    failure_mode: "refuse to admit (the parity gate refuses a surface whose declared binary is absent). If it cannot run later, the SMB discovery sweep fails: the discovery verb returns a Transient error, the background sweep logs a warning and keeps the previous list, and NFS hosts are skipped; shares added by hand keep working. The `avahi-utils` package provides this on every supported distribution."
   - name: avahi-daemon
     min_version: "0.7"
-    failure_mode: warn at admission and mark the plugin degraded with reason `avahi_daemon_missing`; both mDNS discovery (this plugin, via avahi-browse) and mDNS advertisement (network.smb-server) go silent; explicit-config paths continue to work. Declared here explicitly (not left to avahi-utils' Recommends dep on avahi-daemon) so the parity gate installs the daemon even on hosts provisioned with `--no-install-recommends`, which is common in slim container base images and hardened build hosts.
+    failure_mode: "refuse to admit (the parity gate refuses a surface whose declared binary is absent). The plugin never runs avahi-daemon; it reaches the daemon only through avahi-browse, so with the daemon down later avahi-browse exits non-zero and discovery fails as for a missing avahi-browse. Declared here explicitly (not left to avahi-utils' Recommends dep on avahi-daemon) so the installer brings the daemon even on hosts provisioned with `--no-install-recommends`."
   - name: showmount
     failure_mode: refuse to admit; NFS export discovery runs `showmount -e`, and without it an NFS server's exports cannot be listed. Ships in `nfs-common`.
   - name: systemd-mount

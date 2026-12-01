@@ -70,10 +70,10 @@ required_binaries:
     failure_mode: refuse to admit; PHY capability detection + virtual AP vif lifecycle have no fallback at this version.
   - name: rfkill
     min_version: "2.36"
-    failure_mode: warn at admission and degrade flight-mode coordination to the Wi-Fi-only nmcli path; structured event names the missing binary; the steward keeps running.
+    failure_mode: "refuse to admit (the parity gate refuses a surface whose declared binary is absent). The plugin does not run rfkill itself: it reads radio block state from /sys/class/rfkill, so a later absence of the program changes nothing the plugin does."
   - name: curl
     min_version: "7.74"
-    failure_mode: warn at admission. The default `probe_kind = off` means curl is unused at steady state; absence is benign. When the operator opts into a non-`off` `probe_kind` and curl is absent, the on-demand `refresh_connectivity` wire-op returns the subject with `internet_reachable = None` and the structured event names the missing binary; the steward keeps running.
+    failure_mode: "refuse to admit (the parity gate refuses a surface whose declared binary is absent). curl is run only by the reachability probe, which is off by default (`probe_kind = off`) and runs only when the operator sets another kind. If curl cannot be started later, the probe reports no HTTP result; nothing else in the plugin changes."
 
 required_kernel_modules: []
 
