@@ -107,7 +107,7 @@ base64 = "0.22"
 chacha20poly1305 = "0.10"
 getrandom = "0.3"
 sha2 = "0.10"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 regex = "1"
 hex = "0.4"
 tar = "0.4"
@@ -128,6 +128,42 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # convenience helper which would pull in a parallel image-crate
 # version axis; we encode from raw rgba8 buffers directly.
 webp = { version = "0.3", default-features = false }
+
+# Unreleased framework work. Until a framework tag carries it, the
+# workspace builds against the sibling evo-core-eng checkout: every
+# crate this lock takes from the published framework repository is
+# taken from that checkout instead, so no crate is linked twice. The
+# checkout is expected clean at the commit the stack names (the
+# ed25519-dalek 3 / curve25519-dalek 5.1 commit and what follows it).
+# Delete this table when a published tag is pinned above; the tag
+# entries in [workspace.dependencies] stay as they are.
+[patch."https://github.com/foonerd/evo-core.git"]
+evo = { path = "../evo-core-eng/crates/evo" }
+evo-auth-bearer = { path = "../evo-core-eng/crates/evo-auth-bearer" }
+evo-coalesce-labels = { path = "../evo-core-eng/crates/evo-coalesce-labels" }
+evo-graphql = { path = "../evo-core-eng/crates/evo-graphql" }
+evo-grpc = { path = "../evo-core-eng/crates/evo-grpc" }
+evo-http3 = { path = "../evo-core-eng/crates/evo-http3" }
+evo-multiroom-sdk = { path = "../evo-core-eng/crates/evo-multiroom-sdk" }
+evo-observatory = { path = "../evo-core-eng/crates/evo-observatory" }
+evo-os-clock = { path = "../evo-core-eng/crates/evo-os-clock" }
+evo-otel-export = { path = "../evo-core-eng/crates/evo-otel-export" }
+evo-plugin-sdk = { path = "../evo-core-eng/crates/evo-plugin-sdk" }
+evo-primitives = { path = "../evo-core-eng/crates/evo-primitives" }
+evo-projection-core = { path = "../evo-core-eng/crates/evo-projection-core" }
+evo-projection-rest = { path = "../evo-core-eng/crates/evo-projection-rest" }
+evo-projection-ws = { path = "../evo-core-eng/crates/evo-projection-ws" }
+evo-runtime-http = { path = "../evo-core-eng/crates/evo-runtime-http" }
+evo-sdk-genkit = { path = "../evo-core-eng/crates/evo-sdk-genkit" }
+evo-sdk-kotlin = { path = "../evo-core-eng/crates/evo-sdk-kotlin" }
+evo-sdk-python = { path = "../evo-core-eng/crates/evo-sdk-python" }
+evo-sdk-rust = { path = "../evo-core-eng/crates/evo-sdk-rust" }
+evo-sdk-swift = { path = "../evo-core-eng/crates/evo-sdk-swift" }
+evo-sdk-typescript = { path = "../evo-core-eng/crates/evo-sdk-typescript" }
+evo-shadow-crypt = { path = "../evo-core-eng/crates/evo-shadow-crypt" }
+evo-tls-certs = { path = "../evo-core-eng/crates/evo-tls-certs" }
+evo-trust = { path = "../evo-core-eng/crates/evo-trust" }
+evo-witness = { path = "../evo-core-eng/crates/evo-witness" }
 
 # Mirrors evo-core's workspace lints. No unsafe; all public items
 # documented.

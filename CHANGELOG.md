@@ -4,6 +4,20 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Ed25519: the workspace signs and verifies with `ed25519-dalek` 3, and
+  `Cargo.lock` resolves `curve25519-dalek` 5.1.0 (was 4.1.3, which
+  RUSTSEC-2026-0620 names: on its AVX-512 backend scalar multiplication with an
+  attacker-chosen point can return a wrong result). The framework crates the
+  workspace links must sit on the same stack, or two would share one lock, so
+  until a published framework tag carries it the workspace builds against the
+  sibling `evo-core-eng` checkout through a `[patch]` table (at the
+  ed25519-dalek 3 commit and the one after it); the table is deleted when a tag
+  is pinned. `evo-airplay` makes its identity key from 32 bytes of the system
+  random source, as `SigningKey::generate` is no longer available over that
+  generator. `ed25519-lock.test.sh` fails if an older curve25519-dalek or
+  ed25519-dalek returns to the lock or a framework crate is linked from two
+  sources; the updater's trust test now also runs RFC 8032 test 2 through the
+  PEM path.
 - Privileges records: the `failure_mode` of 19 required binaries on `network`,
   `network.shares`, `network.smb-server` and `storage.usb` said the plugin would
   warn at admission and run degraded under reason codes (`smbclient_missing`,

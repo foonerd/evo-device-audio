@@ -12,6 +12,7 @@ use std::path::Path;
 
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use uuid::Uuid;
 
 /// The receiver's stable device identity: an Ed25519 keypair (the AirPlay
@@ -52,8 +53,13 @@ impl Identity {
     /// a receiver that greets senders with a new identity every run will not
     /// be recognized.
     pub fn generate() -> Identity {
+        // ed25519-dalek 3 has no `generate` over this RNG: the key is made
+        // from 32 bytes of the operating system's random source, which is
+        // what `generate` drew on.
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
         Identity {
-            signing_key: SigningKey::generate(&mut OsRng),
+            signing_key: SigningKey::from_bytes(&seed),
             pi: Uuid::new_v4(),
         }
     }
@@ -133,6 +139,17 @@ mod tests {
         let restored = Identity::parse(&id.serialize()).unwrap();
         assert_eq!(restored.public_key(), id.public_key());
         assert_eq!(restored.pi(), id.pi());
+    }
+
+    #[test]
+    fn every_identity_has_a_key_of_its_own() {
+        let keys: std::collections::HashSet<[u8; 32]> =
+            (0..8).map(|_| Identity::generate().public_key()).collect();
+        assert_eq!(keys.len(), 8, "generated identities must not repeat a key");
+        assert!(
+            !keys.contains(&[0u8; 32]),
+            "a generated key must not be the all-zero key"
+        );
     }
 
     #[test]

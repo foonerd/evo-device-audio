@@ -212,6 +212,41 @@ mod tests {
         );
     }
 
+    /// RFC 8032 section 7.1, test 2: a raw seed, its public key, a one-byte
+    /// message and the signature every Ed25519 implementation must give.
+    /// The key then goes through the PEM path the trust store reads.
+    #[test]
+    fn rfc_8032_test_2_signs_and_verifies() {
+        use base64::Engine as _;
+        let seed: [u8; 32] = hex::decode(
+            "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        )
+        .unwrap()
+        .try_into()
+        .unwrap();
+        let public = hex::decode(
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        )
+        .unwrap();
+        let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+        assert_eq!(sk.verifying_key().as_bytes().as_slice(), public.as_slice());
+        let sig = sk.sign(&[0x72]).to_bytes();
+        assert_eq!(
+            hex::encode(sig),
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da\
+             085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        );
+        let mut der = SPKI_PREFIX.to_vec();
+        der.extend_from_slice(&public);
+        let pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&der)
+        );
+        let (key, _) = parse_pem(&pem).unwrap();
+        assert!(key.verify(&[0x72], &Signature::from_bytes(&sig)).is_ok());
+        assert!(key.verify(&[0x73], &Signature::from_bytes(&sig)).is_err());
+    }
+
     #[test]
     fn name_prefixes_are_a_prefix_or_an_exact_name() {
         let (k, _) = test_key("a", 1, &["org.evoframework.*", "exact.one"]);
