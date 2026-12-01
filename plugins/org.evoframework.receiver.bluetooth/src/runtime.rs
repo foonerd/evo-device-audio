@@ -33,8 +33,9 @@ use tokio::task::JoinHandle;
 
 use crate::bluez::{
     device_of_transport, AdapterInfo, Bluez, BtError, Connector, DeviceInfo,
-    Event, TransportState,
+    Event, PlayerCommand, PlayerInfo, RemoteInfo, TransportState, VOLUME_MAX,
 };
+use crate::player::Tags;
 use crate::policy::{is_address, PairingGate};
 use crate::state::{self, Persisted};
 use crate::stream::{Audio, End, Note, Stream};
@@ -47,13 +48,14 @@ pub const SUBJECT_SCHEME: &str = "evo.audio.receiver.bluetooth";
 pub const SUBJECT_VALUE: &str = "local";
 
 /// The verbs this plugin answers.
-pub const VERBS: [&str; 6] = [
+pub const VERBS: [&str; 7] = [
     "receiver.bluetooth.get_state",
     "receiver.bluetooth.enable",
     "receiver.bluetooth.disable",
     "receiver.bluetooth.start_pairing",
     "receiver.bluetooth.stop_pairing",
     "receiver.bluetooth.forget_device",
+    "receiver.bluetooth.control",
 ];
 
 /// The pairing window when the caller names none, in seconds.
@@ -180,8 +182,36 @@ pub struct Envelope {
     pub blocked: Option<String>,
     /// The devices the stack knows (empty while disabled or degraded).
     pub devices: Vec<DeviceInfo>,
+    /// What a connected phone says of its own player and volume, while it
+    /// says anything. Absent when no connected phone has either.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteBrief>,
     /// Milliseconds since the Unix epoch at the last change.
     pub last_update_at_ms: u64,
+}
+
+/// A connected phone's own controls, as far as the stack reports them
+/// (AVRCP). Nothing here is the sink's; it is what the phone said.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RemoteBrief {
+    /// The phone.
+    pub device: DeviceBrief,
+    /// The volume the phone set, 0 to 100, while it has set one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_percent: Option<u8>,
+    /// The phone's player: what it is doing and what it says it is playing.
+    /// Absent when the phone has no player the stack can reach; `control`
+    /// then has nobody to send to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player: Option<PlayerInfo>,
+}
+
+/// The volume on the stack's scale of 0 to 127 as a percentage of the
+/// player's, rounded to the nearest whole number.
+pub fn percent_of(raw: u16) -> u8 {
+    let raw = u32::from(raw.min(VOLUME_MAX));
+    let max = u32::from(VOLUME_MAX);
+    ((raw * 100 + max / 2) / max) as u8
 }
 
 /// The stream being played, as shown to the operator.
@@ -258,6 +288,18 @@ struct Inner {
     stream_retry: Option<JoinHandle<()>>,
     /// The source the operator stopped, while it has not stopped asking.
     parked: Option<Parked>,
+    /// What the phone says of its player and volume.
+    remote: Option<Remote>,
+    /// The volume (the stack's scale) the phone had when it was last looked
+    /// at while its stream was being played. A change from it moves the
+    /// player's volume; the value a stream starts with does not.
+    volume_seen: Option<u16>,
+}
+
+/// A connected phone and what the stack knows of its controls.
+struct Remote {
+    device: DeviceBrief,
+    info: RemoteInfo,
 }
 
 /// The runtime behind the verbs.
@@ -286,6 +328,9 @@ pub enum VerbError {
     /// A persisted value could not be written.
     #[error("{0}")]
     State(#[from] state::StateError),
+    /// The phone or the stack would not take a command. It may take it later.
+    #[error("{0}")]
+    Remote(String),
 }
 
 fn now_ms() -> u64 {
@@ -328,6 +373,13 @@ struct ForgetPayload {
     address: String,
 }
 
+#[derive(Deserialize)]
+struct ControlPayload {
+    #[serde(default)]
+    v: Option<u32>,
+    action: String,
+}
+
 fn check_version(v: Option<u32>) -> Result<(), VerbError> {
     if v.is_some_and(|v| v != 1) {
         return Err(VerbError::Invalid("unsupported payload version".into()));
@@ -356,6 +408,24 @@ fn parse_pairing(payload: &[u8]) -> Result<u32, VerbError> {
         )));
     }
     Ok(seconds)
+}
+
+/// Read the command out of a `control` payload. Nothing the payload says is
+/// repeated in an error.
+fn parse_control(payload: &[u8]) -> Result<PlayerCommand, VerbError> {
+    let parsed: ControlPayload =
+        serde_json::from_slice(payload).map_err(|_| {
+            VerbError::Invalid(
+                "the payload is not a valid control request".into(),
+            )
+        })?;
+    check_version(parsed.v)?;
+    PlayerCommand::parse(&parsed.action).ok_or_else(|| {
+        VerbError::Invalid(
+            "the action must be one of play, pause, stop, next, previous"
+                .into(),
+        )
+    })
 }
 
 fn parse_forget(payload: &[u8]) -> Result<String, VerbError> {
@@ -410,6 +480,8 @@ impl BluetoothRuntime {
                 stream_seq: 0,
                 stream_retry: None,
                 parked: None,
+                remote: None,
+                volume_seen: None,
             }),
             publisher: StdMutex::new(None),
         }
@@ -460,6 +532,13 @@ impl BluetoothRuntime {
             } else {
                 Vec::new()
             },
+            remote: g.remote.as_ref().filter(|_| running).map(|r| {
+                RemoteBrief {
+                    device: r.device.clone(),
+                    volume_percent: r.info.volume.map(percent_of),
+                    player: r.info.player.clone(),
+                }
+            }),
             last_update_at_ms: now_ms(),
         }
     }
@@ -647,7 +726,11 @@ impl BluetoothRuntime {
                 return;
             }
             match event {
-                Event::Changed => self.refresh(&mut g).await,
+                Event::Changed => {
+                    self.refresh(&mut g).await;
+                    self.follow_remote(&mut g).await;
+                }
+                Event::Remote(_) => self.follow_remote(&mut g).await,
                 Event::Paired(address) => {
                     if g.window.is_some() {
                         // Trusted, so the stack authorises the device's audio
@@ -681,6 +764,8 @@ impl BluetoothRuntime {
                     g.bluez = None;
                     g.adapter = None;
                     g.devices.clear();
+                    g.remote = None;
+                    g.volume_seen = None;
                     g.powered_by_us = false;
                     g.base = Base::Degraded(reason::UNAVAILABLE.to_string());
                     self.schedule_retry(&mut g);
@@ -919,6 +1004,118 @@ impl BluetoothRuntime {
         self.stop_locked(&mut g).await;
     }
 
+    /// Read the connected phone's player and volume again, and act on what
+    /// changed. The phone is the one being streamed from, else the first
+    /// connected one that has a player or a volume.
+    async fn follow_remote(&self, g: &mut Inner) {
+        let Some(bluez) = g.bluez.clone() else {
+            g.remote = None;
+            return;
+        };
+        let wanted: Vec<DeviceBrief> = match &g.stream {
+            Some(r) => vec![r.device.clone()],
+            None => g
+                .devices
+                .iter()
+                .filter(|d| d.connected)
+                .map(|d| DeviceBrief {
+                    address: d.address.clone(),
+                    name: d.name.clone(),
+                })
+                .collect(),
+        };
+        let mut found = None;
+        for device in wanted {
+            match bluez.remote(&device.address).await {
+                Ok(info) if info.volume.is_some() || info.player.is_some() => {
+                    found = Some(Remote { device, info });
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!(error = %e, "the phone's controls could not be read");
+                }
+            }
+        }
+        g.remote = found;
+        self.apply_remote(g).await;
+    }
+
+    /// Carry what the phone says into the player: the track it names becomes
+    /// what the capture shows, and a change of its volume moves the player's.
+    /// Only while the phone's own stream is the one being played.
+    async fn apply_remote(&self, g: &mut Inner) {
+        let (Some(running), Some(remote)) =
+            (g.stream.as_ref(), g.remote.as_ref())
+        else {
+            return;
+        };
+        if !remote
+            .device
+            .address
+            .eq_ignore_ascii_case(&running.device.address)
+        {
+            return;
+        }
+        let tags = match &remote.info.player {
+            Some(p) => Tags::for_track(&p.track, &running.device.name),
+            None => Tags::for_device(&running.device.name),
+        };
+        if running.stream.tags() != tags {
+            running.stream.set_tags(tags);
+        }
+        let Some(raw) = remote.info.volume else {
+            return;
+        };
+        let moved = g.volume_seen.is_some_and(|before| before != raw);
+        g.volume_seen = Some(raw);
+        if moved {
+            if let Err(e) = self.audio.player.set_volume(percent_of(raw)).await
+            {
+                tracing::warn!(error = %e, "the phone's volume did not reach the player");
+            }
+        }
+    }
+
+    /// Send a command to the connected phone's player.
+    pub async fn control(
+        &self,
+        command: PlayerCommand,
+    ) -> Result<Envelope, VerbError> {
+        let env = {
+            let mut g = self.inner.lock().await;
+            let bluez = g.bluez.clone();
+            let (true, Some(bluez)) = (g.base == Base::Running, bluez) else {
+                return Err(VerbError::Invalid(
+                    "the Bluetooth receiver is not running; enable it first"
+                        .into(),
+                ));
+            };
+            self.follow_remote(&mut g).await;
+            let Some(address) = g
+                .remote
+                .as_ref()
+                .filter(|r| r.info.player.is_some())
+                .map(|r| r.device.address.clone())
+            else {
+                return Err(VerbError::Invalid(
+                    "no connected device has a player to control".into(),
+                ));
+            };
+            bluez.control(&address, command).await.map_err(|e| match e {
+                BtError::NotFound => VerbError::Invalid(
+                    "no connected device has a player to control".into(),
+                ),
+                other => VerbError::Remote(format!(
+                    "the device or the Bluetooth stack did not take the command: {other}"
+                )),
+            })?;
+            self.envelope_of(&g)
+        };
+        self.publish(&env).await;
+        Ok(env)
+    }
+
     /// Start the task that hears from running streams, once.
     fn ensure_notes_task(self: &Arc<Self>) {
         let Some(mut rx) = self
@@ -1022,6 +1219,11 @@ impl BluetoothRuntime {
                     device: DeviceBrief { address, name },
                     since_ms: now_ms(),
                 });
+                // What the phone says of itself is looked at as the stream
+                // starts: its volume now is the one it started with (not a
+                // change), and the track it names is what the capture shows.
+                g.volume_seen = None;
+                self.follow_remote(g).await;
                 g.blocked = None;
                 g.waiting = None;
                 if let Some(retry) = g.stream_retry.take() {
@@ -1073,6 +1275,7 @@ impl BluetoothRuntime {
 
     /// End the stream in progress, if there is one.
     async fn end_stream(&self, g: &mut Inner, drain: bool) {
+        g.volume_seen = None;
         if let Some(running) = g.stream.take() {
             running.stream.finish(drain, &self.audio).await;
         }
@@ -1143,6 +1346,8 @@ impl BluetoothRuntime {
         }
         g.powered_by_us = false;
         g.devices.clear();
+        g.remote = None;
+        g.volume_seen = None;
         g.adapter = None;
         self.gate.close();
         g.base = Base::Disabled;
@@ -1192,6 +1397,9 @@ impl BluetoothRuntime {
             "receiver.bluetooth.stop_pairing" => self.stop_pairing().await?,
             "receiver.bluetooth.forget_device" => {
                 self.forget_device(&parse_forget(payload)?).await?
+            }
+            "receiver.bluetooth.control" => {
+                self.control(parse_control(payload)?).await?
             }
             other => return Err(VerbError::Unknown(other.to_string())),
         };
@@ -2656,5 +2864,470 @@ mod tests {
             .filter(|u| u["state"] == "streaming")
             .count();
         assert!(updates >= 1, "the subject was told");
+    }
+
+    // ----- the phone's own controls (AVRCP) -----
+
+    use crate::bluez::{PlayStatus, PlayerInfo, RemoteInfo, TrackInfo};
+    use crate::player::fake::Call;
+
+    fn track(title: &str, artist: &str, album: &str) -> TrackInfo {
+        TrackInfo {
+            title: Some(title.into()),
+            artist: Some(artist.into()),
+            album: Some(album.into()),
+            duration_ms: Some(224_173),
+            track_number: Some(3),
+            track_count: Some(12),
+        }
+    }
+
+    fn remote(
+        volume: Option<u16>,
+        status: PlayStatus,
+        t: TrackInfo,
+    ) -> RemoteInfo {
+        RemoteInfo {
+            volume,
+            player: Some(PlayerInfo {
+                status,
+                track: t,
+                position_ms: Some(1500),
+            }),
+        }
+    }
+
+    /// Wait until `ok` holds of what the fake player was told.
+    async fn player_told(r: &Rig, ok: impl Fn(&[Call]) -> bool) {
+        for _ in 0..500 {
+            if ok(&r.player.calls()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the player was never told: {:?}", r.player.calls());
+    }
+
+    fn volumes(r: &Rig) -> Vec<u8> {
+        r.player
+            .calls()
+            .iter()
+            .filter_map(|c| match c {
+                Call::Volume(v) => Some(*v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_stacks_scale_of_127_is_a_percentage() {
+        assert_eq!(percent_of(0), 0);
+        assert_eq!(percent_of(127), 100);
+        assert_eq!(percent_of(63), 50);
+        assert_eq!(percent_of(25), 20);
+        assert_eq!(percent_of(102), 80);
+        assert_eq!(percent_of(1000), 100, "past the scale is the top");
+        let mut last = 0;
+        for raw in 0..=127u16 {
+            let p = percent_of(raw);
+            assert!(p >= last && p <= 100, "{raw} -> {p}");
+            last = p;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connected_phones_player_and_volume_are_shown() {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        let none = serde_json::to_value(r.rt.get_state().await).unwrap();
+        assert!(none.get("remote").is_none(), "nothing yet: {none}");
+        r.bt.set_connected(PHONE, true);
+        settle().await;
+        let still = serde_json::to_value(r.rt.get_state().await).unwrap();
+        assert!(
+            still.get("remote").is_none(),
+            "a phone that says nothing shows nothing: {still}"
+        );
+        r.bt.set_remote(
+            PHONE,
+            remote(
+                Some(100),
+                PlayStatus::Playing,
+                track("Weathervane", "Hunter Metts", "Weathervane"),
+            ),
+        );
+        settle().await;
+        let j = serde_json::to_value(r.rt.get_state().await).unwrap();
+        let rem = &j["remote"];
+        assert_eq!(rem["device"]["address"], PHONE);
+        assert_eq!(rem["device"]["name"], "Test phone");
+        assert_eq!(rem["volume_percent"], 79);
+        assert_eq!(rem["player"]["status"], "playing");
+        assert_eq!(rem["player"]["position_ms"], 1500);
+        let t = &rem["player"]["track"];
+        assert_eq!(t["title"], "Weathervane");
+        assert_eq!(t["artist"], "Hunter Metts");
+        assert_eq!(t["album"], "Weathervane");
+        assert_eq!(t["duration_ms"], 224_173);
+        assert_eq!(t["track_number"], 3);
+        assert_eq!(t["track_count"], 12);
+        let published = r.ann.updates.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(published["remote"]["player"]["status"], "playing");
+        r.bt.set_connected(PHONE, false);
+        settle().await;
+        let gone = serde_json::to_value(r.rt.get_state().await).unwrap();
+        assert!(gone.get("remote").is_none(), "{gone}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_that_names_no_track_shows_its_status_alone() {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(None, PlayStatus::Paused, TrackInfo::default()),
+        );
+        settle().await;
+        let j = serde_json::to_value(r.rt.get_state().await).unwrap();
+        assert_eq!(j["remote"]["player"]["status"], "paused");
+        assert!(j["remote"]["player"].get("track").is_none(), "{j}");
+        assert!(j["remote"].get("volume_percent").is_none(), "{j}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabling_forgets_what_the_phone_said() {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(50), PlayStatus::Playing, track("a", "b", "c")),
+        );
+        settle().await;
+        assert!(r.rt.get_state().await.remote.is_some());
+        r.rt.disable().await.unwrap();
+        assert!(r.rt.get_state().await.remote.is_none());
+        r.rt.enable().await.unwrap();
+        assert!(r.rt.get_state().await.remote.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_track_the_phone_names_is_what_the_capture_shows() {
+        let (r, _link) = stream_rig().await;
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Playing, track("One", "Band", "LP")),
+        );
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let want = |t: &str, a: &str, al: &str| {
+            let (t, a, al) = (t.to_string(), a.to_string(), al.to_string());
+            move |calls: &[Call]| {
+                calls.iter().any(|c| {
+                    matches!(c,
+                    Call::Tags(x) if x.title.as_deref() == Some(&t)
+                        && x.artist.as_deref() == Some(&a)
+                        && x.album.as_deref() == Some(&al))
+                })
+            }
+        };
+        player_told(&r, want("One", "Band", "LP")).await;
+        // the next track
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Playing, track("Two", "Duo", "EP")),
+        );
+        player_told(&r, want("Two", "Duo", "EP")).await;
+        // a phone that stops naming a title is the device again
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Stopped, TrackInfo::default()),
+        );
+        player_told(&r, |calls| {
+            calls.iter().rev().take(3).any(|c| {
+                matches!(c, Call::Tags(x)
+                    if *x == crate::player::Tags::for_device("Test phone"))
+            })
+        })
+        .await;
+        // the title only: no artist or album the phone did not give
+        r.bt.set_remote(
+            PHONE,
+            remote(
+                Some(127),
+                PlayStatus::Playing,
+                TrackInfo {
+                    title: Some("Solo".into()),
+                    ..TrackInfo::default()
+                },
+            ),
+        );
+        player_told(&r, |calls| {
+            calls.iter().rev().take(3).any(|c| {
+                matches!(c, Call::Tags(x) if x.title.as_deref() == Some("Solo")
+                    && x.artist.is_none() && x.album.is_none())
+            })
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_of_the_phones_volume_moves_the_players() {
+        let (r, _link) = stream_rig().await;
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            volumes(&r).is_empty(),
+            "the volume a stream starts with is not a change: {:?}",
+            r.player.calls()
+        );
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(63), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        player_told(&r, |c| c.contains(&Call::Volume(50))).await;
+        // the same volume again, and a change of track, move nothing
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(63), PlayStatus::Playing, track("D", "E", "F")),
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(volumes(&r), [50]);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(0), PlayStatus::Playing, track("D", "E", "F")),
+        );
+        player_told(&r, |c| c.contains(&Call::Volume(0))).await;
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Playing, track("D", "E", "F")),
+        );
+        player_told(&r, |c| c.contains(&Call::Volume(100))).await;
+        assert_eq!(volumes(&r), [50, 0, 100]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_volume_the_phone_sets_while_nothing_of_its_is_playing_moves_nothing(
+    ) {
+        let (r, _link) = stream_rig().await;
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Paused, track("A", "B", "C")),
+        );
+        settle().await;
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(30), PlayStatus::Paused, track("A", "B", "C")),
+        );
+        settle().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(volumes(&r).is_empty(), "{:?}", r.player.calls());
+        // and a stream that starts later has the volume it finds as its own
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(volumes(&r).is_empty(), "{:?}", r.player.calls());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_that_ends_moves_nothing_until_the_next_one_has_started() {
+        let (r, link) = stream_rig().await;
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(63), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        player_told(&r, |c| c.contains(&Call::Volume(50))).await;
+        link.hang_up();
+        word_is(&r, "connected").await;
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(20), PlayStatus::Paused, track("A", "B", "C")),
+        );
+        settle().await;
+        assert_eq!(volumes(&r), [50], "nothing moved while it was not playing");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_phones_state_follows_it_while_streaming_and_is_published() {
+        let (r, _link) = stream_rig().await;
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        let j = serde_json::to_value(r.rt.get_state().await).unwrap();
+        assert_eq!(j["state"], "streaming");
+        assert_eq!(j["remote"]["player"]["track"]["title"], "A");
+        assert_eq!(j["remote"]["volume_percent"], 100);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Paused, track("A", "B", "C")),
+        );
+        for _ in 0..200 {
+            let j = serde_json::to_value(r.rt.get_state().await).unwrap();
+            if j["remote"]["player"]["status"] == "paused" {
+                let last = r.ann.updates.lock().unwrap().last().cloned();
+                assert_eq!(
+                    last.unwrap()["remote"]["player"]["status"],
+                    "paused",
+                    "the subject was told"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the paused status never showed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_sends_each_command_to_the_phones_player() {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(50), PlayStatus::Paused, track("A", "B", "C")),
+        );
+        settle().await;
+        for (word, want) in [
+            ("play", PlayerCommand::Play),
+            ("pause", PlayerCommand::Pause),
+            ("stop", PlayerCommand::Stop),
+            ("next", PlayerCommand::Next),
+            ("previous", PlayerCommand::Previous),
+        ] {
+            let body = format!(r#"{{"v":1,"action":"{word}"}}"#);
+            let out = r
+                .rt
+                .dispatch_verb("receiver.bluetooth.control", body.as_bytes())
+                .await
+                .unwrap();
+            let j: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(j["v"], 1);
+            assert_eq!(j["state"]["remote"]["device"]["address"], PHONE);
+            assert_eq!(
+                r.bt.commands().last(),
+                Some(&(PHONE.to_string(), want))
+            );
+        }
+        assert_eq!(r.bt.commands().len(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_is_refused_with_nobody_to_send_to_and_nothing_is_sent() {
+        let r = rig().await;
+        let say = |body: &'static str| {
+            let rt = r.rt.clone();
+            async move {
+                rt.dispatch_verb("receiver.bluetooth.control", body.as_bytes())
+                    .await
+            }
+        };
+        // not running
+        assert!(matches!(
+            say(r#"{"v":1,"action":"play"}"#).await,
+            Err(VerbError::Invalid(_))
+        ));
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        // not connected
+        assert!(matches!(
+            say(r#"{"v":1,"action":"play"}"#).await,
+            Err(VerbError::Invalid(_))
+        ));
+        // connected, with no player
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            RemoteInfo {
+                volume: Some(40),
+                player: None,
+            },
+        );
+        settle().await;
+        assert!(matches!(
+            say(r#"{"v":1,"action":"play"}"#).await,
+            Err(VerbError::Invalid(_))
+        ));
+        assert!(r.bt.commands().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_payloads_are_checked_and_never_echoed() {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(50), PlayStatus::Paused, track("A", "B", "C")),
+        );
+        settle().await;
+        for bad in [
+            &br#"{"v":1,"action":"rm -rf SECRETWORD"}"#[..],
+            br#"{"v":1}"#,
+            br#"{"v":2,"action":"play"}"#,
+            br#"{"v":1,"action":"PLAY"}"#,
+            b"not json SECRETWORD",
+            b"",
+        ] {
+            match r.rt.dispatch_verb("receiver.bluetooth.control", bad).await {
+                Err(VerbError::Invalid(text)) => {
+                    assert!(!text.contains("SECRETWORD"), "{text}")
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        assert!(r.bt.commands().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_that_does_not_take_the_command_is_a_retry_not_a_refusal() {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(50), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        settle().await;
+        r.bt.st.lock().unwrap().refuse_control =
+            Some(BtError::Refused("NotSupported".into()));
+        match r
+            .rt
+            .dispatch_verb(
+                "receiver.bluetooth.control",
+                br#"{"v":1,"action":"next"}"#,
+            )
+            .await
+        {
+            Err(VerbError::Remote(text)) => {
+                assert!(text.contains("did not take the command"), "{text}")
+            }
+            other => panic!("expected a retryable failure, got {other:?}"),
+        }
     }
 }

@@ -104,6 +104,9 @@ pub struct Stream {
     watch: JoinHandle<()>,
     writer: Option<std::thread::JoinHandle<()>>,
     stats: Arc<Mutex<PipelineStats>>,
+    /// What the capture is to show; the watcher states it to the player now
+    /// and again every tick.
+    tags: tokio::sync::watch::Sender<Tags>,
 }
 
 impl Stream {
@@ -241,9 +244,10 @@ impl Stream {
             })
         };
 
+        let (tags_tx, tags_rx) = tokio::sync::watch::channel(tags);
         let watch = tokio::spawn(watch_capture(
             audio.player.clone(),
-            tags,
+            tags_rx,
             watch_every,
             id,
             notes,
@@ -259,7 +263,19 @@ impl Stream {
             watch,
             writer: Some(writer),
             stats,
+            tags: tags_tx,
         })
+    }
+
+    /// Change what the capture shows. The player is told at once and then
+    /// at every tick, so a player that lost the tags gets them back.
+    pub fn set_tags(&self, tags: Tags) {
+        self.tags.send_replace(tags);
+    }
+
+    /// What the capture shows now.
+    pub fn tags(&self) -> Tags {
+        self.tags.borrow().clone()
     }
 
     /// This stream's number.
@@ -353,15 +369,24 @@ impl Drop for Stream {
 /// the tags (the player writes them only when they differ).
 async fn watch_capture(
     player: Arc<dyn Player>,
-    tags: Tags,
+    mut tags: tokio::sync::watch::Receiver<Tags>,
     every: Duration,
     id: u64,
     notes: UnboundedSender<Note>,
 ) {
     let mut misses = 0u32;
     loop {
-        tokio::time::sleep(every).await;
-        match player.set_capture_tags(&tags).await {
+        // a change is stated at once; otherwise at the next tick
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            changed = tags.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+        let now = tags.borrow_and_update().clone();
+        match player.set_capture_tags(&now).await {
             Ok(()) => misses = 0,
             Err(PlayerError::Absent) => {
                 tracing::info!(

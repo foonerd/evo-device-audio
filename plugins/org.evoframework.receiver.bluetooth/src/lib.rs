@@ -24,8 +24,10 @@
 //! has agreed: the Loopback device opens and the player takes the capture.
 //! The audio is decoded in process (SBC), a 48 kHz stream is converted to
 //! the player's 44.1 kHz, and it plays through the local player like any
-//! other queue item. Volume and track information from the phone (AVRCP)
-//! are not in this release.
+//! other queue item. What the phone says over AVRCP is carried across: its
+//! volume moves the player's, the track it names is what the capture shows,
+//! and the player's own controls (play, pause, next, previous) are sent back
+//! to the phone by the `control` verb.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -256,7 +258,16 @@ mod tests {
                 resp.verb_capabilities.get("receiver.bluetooth.get_state"),
                 Some(VerbCapability::None)
             ));
-            for verb in VERBS.iter().filter(|v| !v.ends_with("get_state")) {
+            assert!(
+                matches!(
+                    resp.verb_capabilities.get("receiver.bluetooth.control"),
+                    Some(VerbCapability::None)
+                ),
+                "control carries no scope, as the player's own transport verbs"
+            );
+            for verb in VERBS.iter().filter(|v| {
+                !v.ends_with("get_state") && !v.ends_with("control")
+            }) {
                 assert!(
                     matches!(
                         resp.verb_capabilities.get(*verb),

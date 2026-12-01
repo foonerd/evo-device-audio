@@ -4,6 +4,22 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Bluetooth sink 0.3.0: the phone's own controls (AVRCP) are carried across.
+  The sink reads what the host stack exposes of a connected phone: its volume
+  (the stack's 0 to 127 scale), and its media player (status, position and the
+  track's title, artist, album, duration and numbers). While the phone's stream
+  is the one being played, a change of the phone's volume sets the player's
+  volume (the volume a stream starts with is not applied, only changes after it),
+  and the track the phone names becomes what the capture shows (title, artist,
+  album; the device's own tags while the phone names no title). The state
+  envelope gains an optional `remote` object (`device`, `volume_percent`,
+  `player`), absent while no connected phone says anything. A new verb,
+  `receiver.bluetooth.control` (`{ v: 1, action }`, action one of `play`,
+  `pause`, `stop`, `next`, `previous`), sends the command to the phone's player;
+  it is refused when no connected phone has a player and is retryable when the
+  phone or the stack does not take it. Cover art is not carried: the host stack
+  fetches it only through its separate OBEX daemon, which this device does not
+  run.
 - Backup plugin 0.1.5: the package carries the import refusal text of the
   previous change (`backup version 2 unsupported; expected 1`). Crate and both
   manifests move together.

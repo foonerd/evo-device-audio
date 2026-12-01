@@ -106,6 +106,123 @@ pub fn device_of_transport(path: &str) -> Option<String> {
     crate::policy::is_address(&addr).then_some(addr)
 }
 
+/// What a phone says it is playing, as it reached the stack over AVRCP.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TrackInfo {
+    /// Track title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Track artist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    /// Album.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    /// Length of the track in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+    /// Number of the track on its album.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_number: Option<u32>,
+    /// Number of tracks on the album.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_count: Option<u32>,
+}
+
+impl TrackInfo {
+    /// Whether the phone said nothing about the track.
+    pub fn is_empty(&self) -> bool {
+        *self == TrackInfo::default()
+    }
+}
+
+/// The phone's own account of what its player is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayStatus {
+    /// Playing.
+    Playing,
+    /// Paused.
+    Paused,
+    /// Stopped.
+    Stopped,
+    /// Seeking forward.
+    SeekingForward,
+    /// Seeking back.
+    SeekingBack,
+    /// The phone's player reports an error.
+    Error,
+}
+
+impl PlayStatus {
+    /// The stack's word for a status; `None` for one it does not know.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "playing" => Some(PlayStatus::Playing),
+            "paused" => Some(PlayStatus::Paused),
+            "stopped" => Some(PlayStatus::Stopped),
+            "forward-seek" => Some(PlayStatus::SeekingForward),
+            "reverse-seek" => Some(PlayStatus::SeekingBack),
+            "error" => Some(PlayStatus::Error),
+            _ => None,
+        }
+    }
+}
+
+/// A phone's media player, as the stack exposes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlayerInfo {
+    /// What it is doing.
+    pub status: PlayStatus,
+    /// What it says it is playing (empty when it says nothing).
+    #[serde(skip_serializing_if = "TrackInfo::is_empty")]
+    pub track: TrackInfo,
+    /// Where it is in the track, in milliseconds, when it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<u32>,
+}
+
+/// What the stack knows of a connected phone's controls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteInfo {
+    /// The volume the phone set, on the stack's own scale of 0 to 127.
+    pub volume: Option<u16>,
+    /// The phone's player, when it has one.
+    pub player: Option<PlayerInfo>,
+}
+
+/// The most the stack's volume scale holds.
+pub const VOLUME_MAX: u16 = 127;
+
+/// A command for the phone's player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerCommand {
+    /// Start or resume.
+    Play,
+    /// Pause.
+    Pause,
+    /// Stop.
+    Stop,
+    /// The next track.
+    Next,
+    /// The previous track.
+    Previous,
+}
+
+impl PlayerCommand {
+    /// The command a caller named, in the words of the verb.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "play" => Some(PlayerCommand::Play),
+            "pause" => Some(PlayerCommand::Pause),
+            "stop" => Some(PlayerCommand::Stop),
+            "next" => Some(PlayerCommand::Next),
+            "previous" => Some(PlayerCommand::Previous),
+            _ => None,
+        }
+    }
+}
+
 /// A taken stream: packets off the link.
 #[async_trait]
 pub trait Transport: Send {
@@ -128,6 +245,9 @@ pub enum Event {
     Changed,
     /// A device finished pairing (address).
     Paired(String),
+    /// A connected device's player or volume changed (address): read them
+    /// again.
+    Remote(String),
     /// The stack went away.
     Gone,
     /// The stack came back.
@@ -184,6 +304,17 @@ pub trait Bluez: Send + Sync {
     ) -> Result<Box<dyn Transport>, BtError>;
     /// Give the transport back. Best effort; safe to call when none is held.
     async fn release_transport(&self, path: &str);
+    /// What the stack knows of a device's player and volume. A device with
+    /// neither answers an empty [`RemoteInfo`]; an unknown device is
+    /// [`BtError::NotFound`].
+    async fn remote(&self, address: &str) -> Result<RemoteInfo, BtError>;
+    /// Send a command to a device's player. [`BtError::NotFound`] when the
+    /// device has none.
+    async fn control(
+        &self,
+        address: &str,
+        command: PlayerCommand,
+    ) -> Result<(), BtError>;
     /// Be told of changes.
     fn events(&self) -> broadcast::Receiver<Event>;
 }
@@ -209,6 +340,40 @@ mod tests {
             TransportState::parse("something new"),
             TransportState::Idle
         );
+    }
+
+    #[test]
+    fn the_stacks_words_for_a_phones_player() {
+        assert_eq!(PlayStatus::parse("playing"), Some(PlayStatus::Playing));
+        assert_eq!(PlayStatus::parse("paused"), Some(PlayStatus::Paused));
+        assert_eq!(PlayStatus::parse("stopped"), Some(PlayStatus::Stopped));
+        assert_eq!(
+            PlayStatus::parse("forward-seek"),
+            Some(PlayStatus::SeekingForward)
+        );
+        assert_eq!(
+            PlayStatus::parse("reverse-seek"),
+            Some(PlayStatus::SeekingBack)
+        );
+        assert_eq!(PlayStatus::parse("error"), Some(PlayStatus::Error));
+        assert_eq!(PlayStatus::parse("Playing"), None);
+        assert_eq!(PlayStatus::parse(""), None);
+    }
+
+    #[test]
+    fn the_verbs_words_for_a_command() {
+        for (word, cmd) in [
+            ("play", PlayerCommand::Play),
+            ("pause", PlayerCommand::Pause),
+            ("stop", PlayerCommand::Stop),
+            ("next", PlayerCommand::Next),
+            ("previous", PlayerCommand::Previous),
+        ] {
+            assert_eq!(PlayerCommand::parse(word), Some(cmd));
+        }
+        for bad in ["", "Play", "rewind", "fast_forward", "skip"] {
+            assert_eq!(PlayerCommand::parse(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -262,6 +427,12 @@ pub(crate) mod fake {
         /// Transports taken and given back, in order.
         pub(crate) acquired: Vec<String>,
         pub(crate) released: Vec<String>,
+        /// What each device's player and volume read.
+        pub(crate) remotes: std::collections::HashMap<String, RemoteInfo>,
+        /// Every command sent to a player, in order.
+        pub(crate) commands: Vec<(String, PlayerCommand)>,
+        /// Sending a command fails with this.
+        pub(crate) refuse_control: Option<BtError>,
         /// The packet queue of each transport a test has set up.
         pub(crate) links: std::collections::HashMap<
             String,
@@ -337,6 +508,9 @@ pub(crate) mod fake {
                     refuse_acquire: false,
                     acquired: Vec::new(),
                     released: Vec::new(),
+                    remotes: std::collections::HashMap::new(),
+                    commands: Vec::new(),
+                    refuse_control: None,
                     links: std::collections::HashMap::new(),
                 }),
                 tx,
@@ -408,6 +582,21 @@ pub(crate) mod fake {
                 path: path.to_string(),
                 state,
             });
+        }
+
+        /// The phone's player and volume now read `info`, and the stack says so.
+        pub(crate) fn set_remote(&self, address: &str, info: RemoteInfo) {
+            self.st
+                .lock()
+                .unwrap()
+                .remotes
+                .insert(address.to_string(), info);
+            self.send(Event::Remote(address.to_string()));
+        }
+
+        /// The commands sent to players so far.
+        pub(crate) fn commands(&self) -> Vec<(String, PlayerCommand)> {
+            self.st.lock().unwrap().commands.clone()
         }
 
         pub(crate) fn add_paired(&self, address: &str, name: &str) {
@@ -550,6 +739,30 @@ pub(crate) mod fake {
         }
         async fn release_transport(&self, path: &str) {
             self.st.lock().unwrap().released.push(path.to_string());
+        }
+        async fn remote(&self, address: &str) -> Result<RemoteInfo, BtError> {
+            let s = self.st.lock().unwrap();
+            if !s.devices.iter().any(|d| d.address == address) {
+                return Err(BtError::NotFound);
+            }
+            Ok(s.remotes.get(address).cloned().unwrap_or_default())
+        }
+        async fn control(
+            &self,
+            address: &str,
+            command: PlayerCommand,
+        ) -> Result<(), BtError> {
+            let mut s = self.st.lock().unwrap();
+            if let Some(e) = s.refuse_control.clone() {
+                return Err(e);
+            }
+            let has_player =
+                s.remotes.get(address).is_some_and(|r| r.player.is_some());
+            if !has_player {
+                return Err(BtError::NotFound);
+            }
+            s.commands.push((address.to_string(), command));
+            Ok(())
         }
         fn events(&self) -> broadcast::Receiver<Event> {
             self.tx.subscribe()

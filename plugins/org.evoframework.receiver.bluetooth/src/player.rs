@@ -31,15 +31,17 @@ pub const TAG_CHARS: usize = 256;
 /// How long one player call may take before the player is called unavailable.
 pub const CALL_BUDGET: Duration = Duration::from_secs(5);
 
-/// What the capture is called on the glass. There is no metadata from the
-/// phone in this release (that is AVRCP), so the title is the source and the
-/// artist is the device that is playing.
+/// What the capture is called on the glass. Until the phone says what it is
+/// playing the title is the source and the artist is the device that is
+/// playing; once it does, they are the phone's own words.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tags {
     /// Track title.
     pub title: Option<String>,
     /// Track artist.
     pub artist: Option<String>,
+    /// Album.
+    pub album: Option<String>,
 }
 
 impl Tags {
@@ -48,12 +50,30 @@ impl Tags {
         Tags {
             title: Some("Bluetooth".to_string()),
             artist: tidy(device),
+            album: None,
+        }
+    }
+
+    /// The tags for what the phone says it is playing; the device's own
+    /// tags while it says no title.
+    pub fn for_track(track: &crate::bluez::TrackInfo, device: &str) -> Tags {
+        match track.title.as_deref().and_then(tidy) {
+            Some(title) => Tags {
+                title: Some(title),
+                artist: track.artist.as_deref().and_then(tidy),
+                album: track.album.as_deref().and_then(tidy),
+            },
+            None => Tags::for_device(device),
         }
     }
 
     fn payload(&self) -> Value {
         let mut body = json!({ "v": 1, "capture": CAPTURE });
-        for (key, value) in [("title", &self.title), ("artist", &self.artist)] {
+        for (key, value) in [
+            ("title", &self.title),
+            ("artist", &self.artist),
+            ("album", &self.album),
+        ] {
             if let Some(value) = value {
                 body[key] = Value::String(value.clone());
             }
@@ -103,6 +123,8 @@ pub trait Player: Send + Sync {
     async fn set_capture_tags(&self, tags: &Tags) -> Result<(), PlayerError>;
     /// Take the capture out of the queue. Succeeds when it is not there.
     async fn end_capture(&self) -> Result<(), PlayerError>;
+    /// Set the player's volume, 0 to 100.
+    async fn set_volume(&self, percent: u8) -> Result<(), PlayerError>;
 }
 
 /// The player when none is wired: every call is `Unavailable`, so a stream is
@@ -122,6 +144,9 @@ impl Player for NoPlayer {
         Err(none())
     }
     async fn end_capture(&self) -> Result<(), PlayerError> {
+        Err(none())
+    }
+    async fn set_volume(&self, _: u8) -> Result<(), PlayerError> {
         Err(none())
     }
 }
@@ -205,6 +230,10 @@ impl Player for PeerPlayer {
         self.call("end_capture", json!({ "v": 1, "capture": CAPTURE }))
             .await
     }
+    async fn set_volume(&self, percent: u8) -> Result<(), PlayerError> {
+        self.call("set_volume", json!({ "v": 1, "volume": percent.min(100) }))
+            .await
+    }
 }
 
 /// A recording player for the sink's tests.
@@ -219,6 +248,7 @@ pub(crate) mod fake {
         Play(Tags),
         Tags(Tags),
         End,
+        Volume(u8),
     }
 
     /// Records every call; each verb can be told to fail.
@@ -293,6 +323,10 @@ pub(crate) mod fake {
                 None => Ok(()),
             }
         }
+        async fn set_volume(&self, percent: u8) -> Result<(), PlayerError> {
+            self.record(Call::Volume(percent));
+            Ok(())
+        }
     }
 }
 
@@ -343,6 +377,75 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[test]
+    fn a_track_the_phone_names_is_its_own_words_and_none_of_ours() {
+        use crate::bluez::TrackInfo;
+        let t = TrackInfo {
+            title: Some("  Song \u{7} ".into()),
+            artist: Some("Band".into()),
+            album: Some("LP".into()),
+            ..TrackInfo::default()
+        };
+        assert_eq!(
+            Tags::for_track(&t, "My phone"),
+            Tags {
+                title: Some("Song".into()),
+                artist: Some("Band".into()),
+                album: Some("LP".into()),
+            }
+        );
+        // no title: the device's own tags, whatever else it said
+        let t = TrackInfo {
+            artist: Some("Band".into()),
+            ..TrackInfo::default()
+        };
+        assert_eq!(
+            Tags::for_track(&t, "My phone"),
+            Tags::for_device("My phone")
+        );
+        assert_eq!(
+            Tags::for_track(&TrackInfo::default(), "My phone"),
+            Tags::for_device("My phone")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_volume_goes_to_the_player_as_a_percentage_and_no_more() {
+        let rec = Recorder::new();
+        let player = PeerPlayer::new(rec.clone());
+        player.set_volume(50).await.unwrap();
+        player.set_volume(250).await.unwrap();
+        let sent = rec.sent.lock().unwrap().clone();
+        assert_eq!(sent[0].0, "audio.playback");
+        assert_eq!(sent[0].1, "set_volume");
+        assert_eq!(sent[0].2, json!({ "v": 1, "volume": 50 }));
+        assert_eq!(sent[1].2, json!({ "v": 1, "volume": 100 }));
+    }
+
+    #[tokio::test]
+    async fn the_album_goes_to_the_player_only_when_there_is_one() {
+        let rec = Recorder::new();
+        let player = PeerPlayer::new(rec.clone());
+        player
+            .set_capture_tags(&Tags {
+                title: Some("T".into()),
+                artist: None,
+                album: Some("A".into()),
+            })
+            .await
+            .unwrap();
+        player
+            .set_capture_tags(&Tags::for_device("Phone"))
+            .await
+            .unwrap();
+        let sent = rec.sent.lock().unwrap().clone();
+        assert_eq!(
+            sent[0].2,
+            json!({ "v": 1, "capture": "bluetooth", "title": "T", "album": "A" })
+        );
+        assert!(sent[1].2.get("album").is_none(), "{}", sent[1].2);
     }
 
     #[tokio::test]

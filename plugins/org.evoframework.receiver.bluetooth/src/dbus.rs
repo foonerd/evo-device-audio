@@ -31,8 +31,9 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, Connection, MatchRule, MessageStream};
 
 use crate::bluez::{
-    AdapterInfo, Bluez, BtError, Connector, DeviceInfo, Event, Transport,
-    TransportState, SBC_CAPABILITIES, SINK_UUID,
+    device_of_transport, AdapterInfo, Bluez, BtError, Connector, DeviceInfo,
+    Event, PlayStatus, PlayerCommand, PlayerInfo, RemoteInfo, TrackInfo,
+    Transport, TransportState, SBC_CAPABILITIES, SINK_UUID, VOLUME_MAX,
 };
 use crate::policy::{allow_pairing, allow_service, PairingGate};
 
@@ -40,6 +41,7 @@ const BLUEZ: &str = "org.bluez";
 const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
 const TRANSPORT_IFACE: &str = "org.bluez.MediaTransport1";
+const PLAYER_IFACE: &str = "org.bluez.MediaPlayer1";
 const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 const AGENT_PATH: &str = "/org/evoframework/bluetooth/agent";
 const ENDPOINT_PATH: &str = "/org/evoframework/bluetooth/endpoint";
@@ -140,6 +142,106 @@ fn device_from(m: &HashMap<String, OwnedValue>) -> Option<DeviceInfo> {
         paired: bool_prop(m, "Paired").unwrap_or(false),
         connected: bool_prop(m, "Connected").unwrap_or(false),
     })
+}
+
+/// A number the stack sent as a 32-bit unsigned integer.
+fn track_u32(m: &HashMap<String, OwnedValue>, k: &str) -> Option<u32> {
+    u32_prop(m, k)
+}
+
+/// A phone's track, from the stack's dictionary. A field the phone did not
+/// send is absent; a text with no characters in it counts as absent.
+pub(crate) fn track_from(m: &HashMap<String, OwnedValue>) -> TrackInfo {
+    let text = |k: &str| {
+        string_prop(m, k)
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    };
+    TrackInfo {
+        title: text("Title"),
+        artist: text("Artist"),
+        album: text("Album"),
+        duration_ms: track_u32(m, "Duration"),
+        track_number: track_u32(m, "TrackNumber"),
+        track_count: track_u32(m, "NumberOfTracks"),
+    }
+}
+
+/// A phone's player, from the stack's properties of it. A status the stack
+/// does not name is not a player the sink can describe: `None`.
+pub(crate) fn player_from(
+    m: &HashMap<String, OwnedValue>,
+) -> Option<PlayerInfo> {
+    let status = PlayStatus::parse(&string_prop(m, "Status")?)?;
+    let track = m
+        .get("Track")
+        .and_then(|v| {
+            <HashMap<String, OwnedValue>>::try_from(v.try_clone().ok()?).ok()
+        })
+        .map(|t| track_from(&t))
+        .unwrap_or_default();
+    Some(PlayerInfo {
+        status,
+        track,
+        position_ms: u32_prop(m, "Position"),
+    })
+}
+
+/// A device's player and volume out of the stack's objects. `dev` is the
+/// device's object path. With several players the one that is playing wins,
+/// then the first by path; with several transports the one carrying a
+/// volume, an active one first.
+pub(crate) fn remote_from(managed: &Managed, dev: &str) -> RemoteInfo {
+    let under = |p: &OwnedObjectPath| {
+        p.as_str()
+            .strip_prefix(dev)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let mut players: Vec<(&str, PlayerInfo)> = managed
+        .iter()
+        .filter(|(p, _)| under(p))
+        .filter_map(|(p, i)| {
+            player_from(i.get(PLAYER_IFACE)?).map(|pl| (p.as_str(), pl))
+        })
+        .collect();
+    players.sort_by(|a, b| {
+        (a.1.status != PlayStatus::Playing, a.0)
+            .cmp(&(b.1.status != PlayStatus::Playing, b.0))
+    });
+    let mut volumes: Vec<(bool, &str, u16)> = managed
+        .iter()
+        .filter(|(p, _)| under(p))
+        .filter_map(|(p, i)| {
+            let t = i.get(TRANSPORT_IFACE)?;
+            let v = t.get("Volume")?.downcast_ref::<u16>().ok()?;
+            let active = string_prop(t, "State").as_deref() != Some("active");
+            Some((active, p.as_str(), v.min(VOLUME_MAX)))
+        })
+        .collect();
+    volumes.sort();
+    RemoteInfo {
+        volume: volumes.first().map(|v| v.2),
+        player: players.into_iter().next().map(|p| p.1),
+    }
+}
+
+/// The path of a device's player: the one that is playing, else the first by
+/// path.
+pub(crate) fn player_path(managed: &Managed, dev: &str) -> Option<String> {
+    let mut found: Vec<(bool, &str)> = managed
+        .iter()
+        .filter(|(p, _)| {
+            p.as_str()
+                .strip_prefix(dev)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .filter_map(|(p, i)| {
+            let pl = player_from(i.get(PLAYER_IFACE)?)?;
+            Some((pl.status != PlayStatus::Playing, p.as_str()))
+        })
+        .collect();
+    found.sort();
+    found.first().map(|f| f.1.to_string())
 }
 
 // ----- the objects the stack calls back -----
@@ -490,6 +592,17 @@ impl SystemBluez {
                                     state: TransportState::parse(&state),
                                 });
                             }
+                            if changed.contains_key("Volume") {
+                                if let Some(a) = device_of_transport(&path) {
+                                    let _ = tx.send(Event::Remote(a));
+                                }
+                            }
+                            continue;
+                        }
+                        if iface == PLAYER_IFACE {
+                            if let Some(a) = device_of_transport(&path) {
+                                let _ = tx.send(Event::Remote(a));
+                            }
                             continue;
                         }
                         if iface == DEVICE_IFACE && bool_prop(&changed, "Paired") == Some(true) {
@@ -512,6 +625,12 @@ impl SystemBluez {
                                 let _ = tx.send(Event::Transport { path: path.as_str().to_string(), state });
                                 continue;
                             }
+                            if ifaces.contains_key(PLAYER_IFACE) {
+                                if let Some(a) = device_of_transport(path.as_str()) {
+                                    let _ = tx.send(Event::Remote(a));
+                                    continue;
+                                }
+                            }
                         }
                         let _ = tx.send(Event::Changed);
                     }
@@ -520,6 +639,12 @@ impl SystemBluez {
                             if ifaces.iter().any(|i| i == TRANSPORT_IFACE) {
                                 let _ = tx.send(Event::Transport { path: path.as_str().to_string(), state: TransportState::Idle });
                                 continue;
+                            }
+                            if ifaces.iter().any(|i| i == PLAYER_IFACE) {
+                                if let Some(a) = device_of_transport(path.as_str()) {
+                                    let _ = tx.send(Event::Remote(a));
+                                    continue;
+                                }
                             }
                         }
                         let _ = tx.send(Event::Changed);
@@ -834,6 +959,51 @@ impl Bluez for SystemBluez {
             .await;
     }
 
+    async fn remote(&self, address: &str) -> Result<RemoteInfo, BtError> {
+        let adapter = self.adapter_path().await?;
+        let dev = format!(
+            "{adapter}/dev_{}",
+            address.replace(':', "_").to_ascii_uppercase()
+        );
+        let managed = self.managed().await?;
+        if !managed.keys().any(|p| p.as_str() == dev) {
+            return Err(BtError::NotFound);
+        }
+        Ok(remote_from(&managed, &dev))
+    }
+
+    async fn control(
+        &self,
+        address: &str,
+        command: PlayerCommand,
+    ) -> Result<(), BtError> {
+        let adapter = self.adapter_path().await?;
+        let dev = format!(
+            "{adapter}/dev_{}",
+            address.replace(':', "_").to_ascii_uppercase()
+        );
+        let managed = self.managed().await?;
+        let path = player_path(&managed, &dev).ok_or(BtError::NotFound)?;
+        let method = match command {
+            PlayerCommand::Play => "Play",
+            PlayerCommand::Pause => "Pause",
+            PlayerCommand::Stop => "Stop",
+            PlayerCommand::Next => "Next",
+            PlayerCommand::Previous => "Previous",
+        };
+        self.conn
+            .call_method(
+                Some(BLUEZ),
+                path.as_str(),
+                Some(PLAYER_IFACE),
+                method,
+                &(),
+            )
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
     fn events(&self) -> broadcast::Receiver<Event> {
         self.tx.subscribe()
     }
@@ -1044,5 +1214,174 @@ mod tests {
         assert_eq!(b1 & 0x0c, 0x0c, "4 and 8 subbands");
         assert_eq!(b1 & 0x03, 0x03, "loudness and SNR");
         assert_eq!((lo, hi), (2, 53));
+    }
+
+    // ----- what a phone's player looks like to the stack -----
+
+    fn ov(v: impl Into<Value<'static>>) -> OwnedValue {
+        OwnedValue::try_from(v.into()).unwrap()
+    }
+
+    fn track_dict(pairs: Vec<(&str, Value<'static>)>) -> OwnedValue {
+        let m: HashMap<String, Value<'static>> =
+            pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        OwnedValue::try_from(Value::from(zbus::zvariant::Dict::from(m)))
+            .unwrap()
+    }
+
+    fn player_props(
+        status: &str,
+        track: OwnedValue,
+        position: Option<u32>,
+    ) -> HashMap<String, OwnedValue> {
+        let mut m = HashMap::new();
+        m.insert("Status".to_string(), ov(status.to_string()));
+        m.insert("Track".to_string(), track);
+        if let Some(p) = position {
+            m.insert("Position".to_string(), ov(p));
+        }
+        m
+    }
+
+    #[test]
+    fn a_players_track_is_read_as_the_phone_gave_it() {
+        let t = track_dict(vec![
+            ("Title", Value::from("Weathervane".to_string())),
+            ("Artist", Value::from("Hunter Metts".to_string())),
+            ("Album", Value::from("Weathervane".to_string())),
+            ("Duration", Value::from(224_173u32)),
+            ("TrackNumber", Value::from(3u32)),
+            ("NumberOfTracks", Value::from(12u32)),
+        ]);
+        let p = player_from(&player_props("playing", t, Some(1500)))
+            .expect("a player");
+        assert_eq!(p.status, PlayStatus::Playing);
+        assert_eq!(p.position_ms, Some(1500));
+        assert_eq!(p.track.title.as_deref(), Some("Weathervane"));
+        assert_eq!(p.track.artist.as_deref(), Some("Hunter Metts"));
+        assert_eq!(p.track.album.as_deref(), Some("Weathervane"));
+        assert_eq!(p.track.duration_ms, Some(224_173));
+        assert_eq!(p.track.track_number, Some(3));
+        assert_eq!(p.track.track_count, Some(12));
+    }
+
+    #[test]
+    fn a_track_the_phone_left_out_or_left_blank_is_absent() {
+        let t = track_dict(vec![
+            ("Title", Value::from("  ".to_string())),
+            ("Artist", Value::from("Someone".to_string())),
+        ]);
+        let p = player_from(&player_props("paused", t, None)).unwrap();
+        assert_eq!(p.status, PlayStatus::Paused);
+        assert_eq!(p.track.title, None);
+        assert_eq!(p.track.artist.as_deref(), Some("Someone"));
+        assert_eq!(p.track.duration_ms, None);
+        assert_eq!(p.position_ms, None);
+        let mut no_track = HashMap::new();
+        no_track.insert("Status".to_string(), ov("stopped".to_string()));
+        let p = player_from(&no_track).unwrap();
+        assert!(p.track.is_empty());
+    }
+
+    #[test]
+    fn a_player_with_no_status_the_sink_knows_is_not_described() {
+        let t = track_dict(vec![]);
+        assert!(player_from(&player_props("warp-speed", t, None)).is_none());
+        assert!(player_from(&HashMap::new()).is_none());
+    }
+
+    type Props = HashMap<String, OwnedValue>;
+
+    fn managed_with(objects: Vec<(&str, Vec<(&str, Props)>)>) -> Managed {
+        objects
+            .into_iter()
+            .map(|(p, ifaces)| {
+                (
+                    OwnedObjectPath::try_from(p.to_string()).unwrap(),
+                    ifaces
+                        .into_iter()
+                        .map(|(i, m)| (i.to_string(), m))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn transport_props(
+        state: &str,
+        volume: u16,
+    ) -> HashMap<String, OwnedValue> {
+        let mut m = HashMap::new();
+        m.insert("State".to_string(), ov(state.to_string()));
+        m.insert("Volume".to_string(), ov(volume));
+        m
+    }
+
+    #[test]
+    fn a_devices_remote_is_its_playing_player_and_its_active_transports_volume()
+    {
+        const DEV: &str = "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72";
+        const OTHER: &str = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
+        let idle = player_props("paused", track_dict(vec![]), None);
+        let live = player_props(
+            "playing",
+            track_dict(vec![("Title", Value::from("Live".to_string()))]),
+            None,
+        );
+        let m = managed_with(vec![
+            (DEV, vec![]),
+            (
+                "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/player0",
+                vec![(PLAYER_IFACE, idle.clone())],
+            ),
+            (
+                "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/player1",
+                vec![(PLAYER_IFACE, live)],
+            ),
+            (
+                "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/fd0",
+                vec![(TRANSPORT_IFACE, transport_props("idle", 10))],
+            ),
+            (
+                "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/fd1",
+                vec![(TRANSPORT_IFACE, transport_props("active", 99))],
+            ),
+            // another device's player and volume are not this one's
+            (
+                "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/player0",
+                vec![(PLAYER_IFACE, idle)],
+            ),
+            (
+                "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/fd0",
+                vec![(TRANSPORT_IFACE, transport_props("active", 7))],
+            ),
+            (OTHER, vec![]),
+        ]);
+        let r = remote_from(&m, DEV);
+        assert_eq!(r.volume, Some(99));
+        let p = r.player.expect("a player");
+        assert_eq!(p.status, PlayStatus::Playing);
+        assert_eq!(p.track.title.as_deref(), Some("Live"));
+        assert_eq!(
+            player_path(&m, DEV).as_deref(),
+            Some("/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/player1"),
+            "the player that is playing is the one commands go to"
+        );
+        let none = remote_from(&m, "/org/bluez/hci0/dev_11_22_33_44_55_66");
+        assert_eq!(none, RemoteInfo::default());
+        assert_eq!(
+            player_path(&m, "/org/bluez/hci0/dev_11_22_33_44_55_66"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_volume_past_the_stacks_scale_is_the_top_of_it() {
+        const DEV: &str = "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72";
+        let m = managed_with(vec![(
+            "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/fd0",
+            vec![(TRANSPORT_IFACE, transport_props("active", 4000))],
+        )]);
+        assert_eq!(remote_from(&m, DEV).volume, Some(VOLUME_MAX));
     }
 }
