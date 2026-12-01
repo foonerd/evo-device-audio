@@ -960,6 +960,41 @@ async fn a_foreign_or_broken_backup_is_refused_before_any_write() {
     }
 }
 
+/// The refusal for a backup of another version says the number it
+/// found, in words, not the debug form of an `Option` (`Some(2)`). A
+/// backup with no whole-number version says it is missing.
+#[tokio::test]
+async fn the_version_refusal_names_the_version_in_words() {
+    let (backup, _) = export_from(Owners::set_up()).await;
+    let mut v2 = backup.clone();
+    v2["v"] = json!(2);
+    let mut unversioned = backup.clone();
+    unversioned.as_object_mut().unwrap().remove("v");
+    let mut textual = backup.clone();
+    textual["v"] = json!("1");
+    for (bad, want) in [
+        (
+            v2,
+            "import_backup: backup version 2 unsupported; expected 1",
+        ),
+        (
+            unversioned,
+            "import_backup: backup version missing; expected 1",
+        ),
+        (textual, "import_backup: backup version missing; expected 1"),
+    ] {
+        let stub = Stub::new(Owners::empty());
+        match import_into(&stub, bad).await {
+            Err(PluginError::Permanent(msg)) => {
+                assert_eq!(msg, want);
+                assert!(!msg.contains("Some("), "{msg}");
+                assert!(!msg.contains("None"), "{msg}");
+            }
+            other => panic!("expected Permanent, got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn without_the_dispatcher_both_verbs_refuse() {
     let mut p = BackupPlugin::new();

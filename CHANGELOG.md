@@ -4,6 +4,12 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Backup import: a backup of another version is refused with
+  `backup version 2 unsupported; expected 1`, and one with no whole-number
+  version with `backup version missing; expected 1`. The text used to carry the
+  debug form of an option (`Some(2)`). Only the reason string changes; the
+  refusal, its class (permanent) and the point it is raised (before any owner is
+  called) are as before. A test pins the three texts.
 - Bluetooth sink: the link transport reads the stack's packet socket through a
   tokio `UnixStream` (the descriptor is taken as an owned one and wrapped; reads
   are `readable` plus `try_read`, the same `read` on the same socket) instead of

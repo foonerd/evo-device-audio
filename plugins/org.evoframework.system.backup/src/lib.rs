@@ -330,8 +330,12 @@ impl BackupPlugin {
         let d = self.dispatcher()?;
         let backup_v = payload.backup.get("v").and_then(Value::as_u64);
         if backup_v != Some(u64::from(PAYLOAD_VERSION)) {
+            let found = backup_v.map_or_else(
+                || "missing".to_string(),
+                |n| format!("{n} unsupported"),
+            );
             return Err(PluginError::Permanent(format!(
-                "{VERB_IMPORT}: backup version {backup_v:?} unsupported; \
+                "{VERB_IMPORT}: backup version {found}; \
                  expected {PAYLOAD_VERSION}"
             )));
         }
