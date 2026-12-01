@@ -47,7 +47,7 @@ webp = { workspace = true }
 # caches. Bounds the working set (~5000 keys) so a large
 # library cannot exhaust the plugin's memory, and evicts the
 # oldest entry on insert. Small (~15 KB), zero transitive deps.
-lru = "0.12"
+lru = "0.18.2"
 # Parallel-race semantics on the Tier 1 cover-art cascade:
 # FuturesUnordered gives first-completed-wins across CAA +
 # iTunes + Deezer without waiting for the slowest to finish.

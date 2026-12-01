@@ -4,6 +4,16 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Dependency lock: the workspace follows the framework's advisory-clearing lock
+  (the sibling `evo-core-eng` checkout at `74eddf3`): h2 0.4.21, quinn 0.11.12
+  and quinn-proto 0.11.19, quinn-udp 0.5.16, rustls 0.23.46 with aws-lc-rs
+  1.19.0, aws-lc-sys 0.47.0, rustls-webpki 0.103.17, webpki-roots and
+  webpki-root-certs 1.0.12, url 2.5.9 with form_urlencoded 1.2.3, anyhow
+  1.0.105 and rustix 1.1.6, and `lru` moves from 0.12.5 to 0.18.5 (the
+  artwork cache; RUSTSEC-2026-0253 is patched from 0.18.2). tokio stays at
+  1.53.1: every release patched against RUSTSEC-2026-0386 deprecates
+  `AsyncFd::new`, which the Bluetooth link transport uses, and its
+  replacement is an `unsafe` function this workspace forbids.
 - Privileges records, second pass: the capability-intent texts on `network`,
   `network.shares`, `network.smb-server` and `storage.usb` now say what the code
   returns. Several named `PluginError::Permanent` where the code returns
