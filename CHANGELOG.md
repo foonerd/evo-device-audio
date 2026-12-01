@@ -4,6 +4,16 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Redeploy: the readiness line at the end of `dist/scripts/deploy-distribution.sh`
+  no longer warns on a healthy steward. It counted info-level lines ("evo
+  ready", "fast path listening") in the last 30 seconds of the journal, and a
+  steward at its default warn level writes none, so every deploy warned. It
+  now reads the steward's own client socket in the table of listening sockets
+  (waiting up to 30 seconds for it to bind) and still accepts the lines where
+  the steward writes them; only an active steward that shows neither warns.
+  The journal is read from this start of the steward. The decision is in
+  `dist/scripts/lib/steward-ready-verdict.sh`, driven by
+  `deploy-ready-check.test.sh`.
 - Redeploy: `dist/scripts/deploy-distribution.sh` runs the installer's package
   step on the target before it builds or stops anything, so a missing host
   package is installed or the deploy stops naming it. It enabled the units the

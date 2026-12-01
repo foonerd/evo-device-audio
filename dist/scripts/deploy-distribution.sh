@@ -800,26 +800,27 @@ if [[ "${ACTIVE_STATE}" != "active" ]]; then
 fi
 echo "  [ok]  evo.service active"
 
-# `grep -c` returns 1 when it counts zero matches. Under
-# `set -euo pipefail`, that exit status propagates out of the
-# ssh command and out of the command substitution, and Bash 5
-# treats the failure as a `set -e` trigger even for
-# assignment-form command substitutions. `|| true` on the
-# remote side coerces "no matches" to a clean exit 0; grep -c
-# has already printed its zero count to stdout before exiting,
-# so PLUGIN_HITS captures the count either way. `|| echo 0`
-# would double-print (grep prints 0, then echo prints 0),
-# yielding "0\n0" and breaking the numeric comparison below.
-READY_HITS="$(ssh "${SSH_TARGET}" \
-    'sudo -n journalctl -u evo --since "30 seconds ago" --no-pager 2>&1 \
-        | grep -cE "evo [a-z0-9-]+ listener ready|runtime: ready|OOP (plugin|warden\+respondent) server bound|evo ready|server listening|fast path listening" \
-        || true')"
-if [[ "${READY_HITS}" -ge 1 ]]; then
-    echo "  [ok]  steward emitted ready / listening signals (${READY_HITS} matching lines)"
-else
-    echo "  [WARN] no ready / listening signal in the last 30 s of evo journal"
-    echo "         (check 'journalctl -u evo --no-pager -n 80' on the target)"
-fi
+# Ready. A steward at its default warn level writes none of the
+# info lines ("evo ready", "fast path listening") this check used to
+# count, so a healthy start warned every time. The witness is now the
+# steward's own client socket, evo.sock, listening (what those lines
+# report) or, where the steward logs at info, the lines themselves.
+# Only an active steward that shows neither warns. The decision is in
+# lib/ so the regression suite can drive it without a box.
+# shellcheck source=lib/steward-ready-verdict.sh
+source "${REPO_ROOT}/dist/scripts/lib/steward-ready-verdict.sh"
+STEWARD_LISTENING=""
+for _ in $(seq 1 30); do
+    STEWARD_LISTENING="$(ssh "${SSH_TARGET}" 'ss -lxn 2>/dev/null' || true)"
+    if [[ -n "$(steward_listening_sockets "${STEWARD_LISTENING}")" ]]; then
+        break
+    fi
+    sleep 1
+done
+# shellcheck disable=SC2029
+READY_JOURNAL="$(ssh "${SSH_TARGET}" \
+    "sudo -n journalctl -u evo --since '${STEWARD_STARTED_AT}' --no-pager -o cat 2>&1" || true)"
+steward_ready_verdict "${READY_JOURNAL}" "${STEWARD_LISTENING}" || true
 
 # Verify every OOP plugin this deploy shipped admitted on this
 # start. A plugin the framework refused (`skipping plugin <name>:
