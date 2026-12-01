@@ -295,13 +295,13 @@ shape = 1
 description = """
 Host link-layer respondent. Single claimant: \
 `org.evoframework.network` (NetworkManager + nmcli + iw \
-virtual `ap0` + rfkill — not classic hostapd/dhcpcd). \
+virtual `ap0` — not classic hostapd/dhcpcd). \
 Operator verbs: status / scan / intent.get|set|apply / \
 captive.* / security.* / flight_mode.get|set / radio.* / \
 supervisor.status / wifi_devices / refresh_connectivity. \
 Intent covers DHCP|static eth+STA, hotspot, hidden SSID, \
 regdomain country/bands. Bootstrap installs \
-`/etc/sudoers.d/evo-network-nm` for nmcli+iw+rfkill.
+`/etc/sudoers.d/evo-network-nm` for nmcli+iw.
 """
 
 [[racks.shelves]]

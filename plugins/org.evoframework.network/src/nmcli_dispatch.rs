@@ -4,11 +4,12 @@
 //! Privilege-strategy abstraction for the network plugin's
 //! external-binary invocations.
 //!
-//! The network plane reaches the host through four privileged
-//! tools: `nmcli` (NetworkManager state), `iw` (PHY capability
-//! detection + virtual AP vif lifecycle), `rfkill` (hardware /
-//! software radio block toggle), and `curl` (connectivity +
-//! captive-portal probes). Under root the plugin can exec these
+//! The network plane reaches the host through the privileged
+//! tools `nmcli` (NetworkManager state) and `iw` (PHY capability
+//! detection + virtual AP vif lifecycle), and runs `curl`
+//! (connectivity + captive-portal probes) unprivileged. Radio
+//! block state is read from `/sys/class/rfkill`; the plugin runs
+//! no `rfkill` command. Under root the plugin can exec these
 //! directly; under a non-root service identity it must dispatch
 //! via `sudo -n <bin> ...` against narrow NOPASSWD drop-ins
 //! shipped by the distribution's bootstrap. This module isolates
@@ -58,11 +59,6 @@ pub const INTENT_NMCLI_INVOCATION: &str = "nmcli_invocation";
 /// vif lifecycle).
 pub const INTENT_IW_INVOCATION: &str = "iw_invocation";
 
-/// Capability-intent id for `rfkill` reachability — used to
-/// toggle hardware / software radio block from the runtime
-/// supervisor + flight-mode plumbing.
-pub const INTENT_RFKILL_INVOCATION: &str = "rfkill_invocation";
-
 // `INTENT_CURL_INVOCATION` retired per the connectivity-check redesign: routine
 // connectivity probes are read-only GETs that need no elevation
 // and run via direct exec. A future captive-portal
@@ -84,7 +80,7 @@ pub type DispatchFuture<'a> =
 /// to a mock script without rebuilding the dispatcher.
 pub trait PrivilegedExec: Send + Sync + Debug {
     /// Dispatch `bin args...`. `bin` is the resolved binary path
-    /// (e.g. `PluginConfig.nmcli_path` / `iw_path` / `rfkill_path`
+    /// (e.g. `PluginConfig.nmcli_path` / `iw_path`
     /// / `curl_path`); the dispatcher chooses the invocation
     /// shape.
     fn dispatch<'a>(
@@ -496,6 +492,68 @@ async fn run_with_timeout(
 mod tests {
     use super::*;
 
+    /// The `failure_mode` text of one capability intent in this
+    /// plugin's privileges record.
+    fn intent_failure_mode(id: &str) -> String {
+        let record = include_str!("../privileges.yaml");
+        let head = format!("  - id: {id}\n");
+        let start = record
+            .find(&head)
+            .unwrap_or_else(|| panic!("no capability intent {id}"));
+        record[start..]
+            .lines()
+            .skip(1)
+            .take_while(|l| l.starts_with("    "))
+            .find_map(|l| l.trim_start().strip_prefix("failure_mode: "))
+            .unwrap_or_else(|| panic!("intent {id} has no failure_mode"))
+            .to_string()
+    }
+
+    /// The error classes a failure_mode text names, as
+    /// `PluginError::<class>`.
+    fn claimed_classes(text: &str) -> Vec<&'static str> {
+        ["Permanent", "Transient"]
+            .into_iter()
+            .filter(|c| text.contains(&format!("PluginError::{c}")))
+            .collect()
+    }
+
+    /// A program that cannot be started comes back Transient, and the
+    /// privileges record says so for the two privileged programs; the
+    /// one Permanent it names for nmcli is the PhyExclusive refusal,
+    /// which comes from nmcli's stderr, not from a failed spawn.
+    #[tokio::test]
+    async fn a_program_that_cannot_be_started_is_transient_as_the_record_says()
+    {
+        let d = DirectExec::new();
+        let err = d
+            .dispatch(
+                "/nonexistent/evo-test-program",
+                &[],
+                Duration::from_millis(2000),
+            )
+            .await
+            .expect_err("a missing program cannot be started");
+        assert!(matches!(err, PluginError::Transient(_)), "{err:?}");
+        for id in ["nmcli_invocation", "iw_invocation"] {
+            let text = intent_failure_mode(id);
+            assert!(
+                claimed_classes(&text).contains(&"Transient"),
+                "{id} must say Transient: {text}"
+            );
+        }
+        let nm = intent_failure_mode("nmcli_invocation");
+        assert!(
+            !nm.contains("PluginError::Permanent")
+                && (!nm.contains("Permanent") || nm.contains("PhyExclusive")),
+            "nmcli_invocation names Permanent beyond PhyExclusive: {nm}"
+        );
+        assert!(
+            !intent_failure_mode("iw_invocation").contains("Permanent"),
+            "iw_invocation names a Permanent the code does not return"
+        );
+    }
+
     fn always_root() -> bool {
         false
     }
@@ -684,10 +742,6 @@ mod tests {
         let iw = AutoPrivilegedExec::resolve(INTENT_IW_INVOCATION, &map);
         assert_eq!(iw.intent_id(), "iw_invocation");
         assert!(iw.rationale().contains("iw_invocation"));
-
-        let rfkill =
-            AutoPrivilegedExec::resolve(INTENT_RFKILL_INVOCATION, &map);
-        assert_eq!(rfkill.intent_id(), "rfkill_invocation");
     }
 
     #[tokio::test]

@@ -40,7 +40,7 @@ declared program is missing from the host.
 | delivery.alsa | alsa-utils | |
 | hardware.audio-config | alsa-utils, coreutils, sudo | |
 | identity.locale | systemd, sudo | |
-| network | network-manager, iw, rfkill, curl, sudo | NetworkManager |
+| network | network-manager, iw, curl, sudo | NetworkManager |
 | network.shares | cifs-utils, nfs-common, smbclient, avahi-utils, avahi-daemon, mpc, psmisc, systemd | avahi-daemon |
 | network.smb-server | samba, samba-common-bin, avahi-daemon, systemd, sudo | smbd, nmbd, avahi-daemon |
 | playback.mpd | mpd, systemd, sudo | mpd |

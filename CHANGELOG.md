@@ -4,6 +4,24 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Privileges records, second pass: the capability-intent texts on `network`,
+  `network.shares`, `network.smb-server` and `storage.usb` now say what the code
+  returns. Several named `PluginError::Permanent` where the code returns
+  `Transient` (mount helpers, `testparm`, the smbd restart, the user-sync
+  wrapper), and several promised shelf states, events and operator remedy
+  strings that nothing sets. The wrapper refusals on `storage.usb` stay
+  `Permanent`. A unit test in each plugin calls the plugin's own error mapping
+  and fails when the record names a class the code does not return.
+- Unused declarations removed. The network plugin never runs `rfkill` (radio
+  block state is read from `/sys/class/rfkill`, the radio is switched through
+  `nmcli`), and nothing runs `blockdev` (volume size comes from `lsblk`). The
+  `rfkill_invocation` intent, the `rfkill` and `blockdev` required binaries, the
+  `rfkill` sudoers grant, the plugin's unused `rfkill` dispatcher, probe entry
+  and its two config keys (`rfkill_path`, `rfkill_timeout_ms`, which were read
+  and never used) are gone, and the network and USB documents no longer say the
+  plugin runs them. A host with no `rfkill` or `blockdev` is no longer refused.
+  `privileges-admission-honesty.test.sh` fails if either declaration or grant
+  returns.
 - Ed25519: the workspace signs and verifies with `ed25519-dalek` 3, and
   `Cargo.lock` resolves `curve25519-dalek` 5.1.0 (was 4.1.3, which
   RUSTSEC-2026-0620 names: on its AVX-512 backend scalar multiplication with an

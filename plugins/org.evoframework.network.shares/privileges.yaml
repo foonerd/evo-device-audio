@@ -21,11 +21,11 @@ capability_intent:
   - id: cifs_mount
     need: invoke `mount.cifs` to mount an SMB / CIFS share under `/var/lib/evo/music/NAS/<alias>`. Called from the `network.share.mount` verb after credential negotiation; called again on service restart to re-establish previously-persisted mounts. Runs as root because Linux mount() is a privileged syscall regardless of the target filesystem; a non-root service identity dispatches via `sudo -n mount.cifs` against a narrow NOPASSWD drop-in shipped by the distribution's bootstrap. Failure surfaces as a structured `MountFailed { code, stderr }` on the share subject; the steward keeps running.
     access_path: sudoers/command
-    failure_mode: The `network.share.mount` returns PluginError::Permanent naming the mount helper; the share stays in the discovered state; the operator UI's remedy string names the missing binary.
+    failure_mode: "If the mount helper cannot be started, or the mount fails, network.share.mount returns PluginError::Transient carrying the mount's own error; the share is marked failed with that reason and the remount pass retries it. A missing stored password is the permission-denied subclass `credential_missing`. The steward keeps running."
   - id: nfs_mount
     need: invoke `mount.nfs` to mount an NFS share under `/var/lib/evo/music/NAS/<alias>`. Same dispatch shape as `cifs_mount` (root direct, sudo -n against a distribution drop-in when service identity is non-root). NFSv3 and NFSv4 share the same helper.
     access_path: sudoers/command
-    failure_mode: The `network.share.mount` on an NFS-typed share returns PluginError::Permanent naming the missing helper; the share stays discovered; SMB shares continue to work if `mount.cifs` is present.
+    failure_mode: "If the mount helper cannot be started, or the NFS mount fails, network.share.mount returns PluginError::Transient carrying the mount's own error; the share is marked failed and retried by the remount pass; SMB shares are unaffected."
   - id: smbclient_probe
     need: invoke `smbclient -L <host>` for share enumeration during discovery and `smbclient -N -L <ip> -m SMB3_11 --debuglevel=4` for dialect negotiation on the discovery path. Read-only against the target NAS; no elevation required (runs unprivileged by design).
     access_path: direct exec
@@ -33,7 +33,7 @@ capability_intent:
   - id: avahi_browse
     need: invoke `avahi-browse -atrkp _smb._tcp` for mDNS discovery of SMB-advertising NAS devices on the LAN. Read-only against the local mDNS daemon; no elevation required.
     access_path: direct exec
-    failure_mode: absent avahi-browse means mDNS-driven discovery is unavailable; the plugin degrades to explicit-config paths only; the operator UI's discovery panel reports "mDNS discovery unavailable — configure shares by hand" and names the missing binary.
+    failure_mode: "If avahi-browse cannot run, the network.discovery.refresh verb returns PluginError::Transient with the browse error; the background sweep logs a warning and keeps the previous list; NFS hosts are skipped; shares added by hand keep working."
 
 required_binaries:
   - name: mount.cifs

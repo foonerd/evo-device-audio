@@ -23,15 +23,15 @@ capability_intent:
   - id: smbd_config_validate
     need: invoke `testparm -s --suppress-prompt` against the plugin's rendered `smb.conf` fragment to validate syntax and reject a bad config before `smbd` reloads. Read-only; no elevation required.
     access_path: direct exec
-    failure_mode: absent testparm makes the plugin refuse the apply verb before writing the fragment; the plugin remains healthy but every apply returns `PluginError::Permanent` naming the missing binary.
+    failure_mode: "If testparm cannot be started or rejects the rendered config, the apply returns PluginError::Transient with the spawn error or testparm's exit code and stderr. The candidate stays under /var/tmp, /etc/samba/smb.conf is not touched, smbd is not restarted and no state is saved; the plugin stays healthy."
   - id: smbd_restart
     need: invoke `systemctl restart smbd` after a config apply so `smbd` re-reads the rendered fragment. Runs as root because systemctl unit control is a privileged action; a non-root service identity dispatches via `sudo -n /usr/bin/systemctl restart smbd` against a narrow NOPASSWD drop-in shipped by the distribution's bootstrap.
     access_path: sudoers/command
-    failure_mode: absent smbd-restart privilege leaves the newly-rendered fragment on disk but not in effect; the apply verb returns `PluginError::Transient` naming the sudo strategy + the underlying stderr; the operator UI's remedy string names the missing sudoers entry.
+    failure_mode: "If the restart cannot run (no sudoers grant, or systemctl absent), the apply has already installed the validated smb.conf and returns PluginError::Transient (`smbd restart failed: exit=..., stderr=...`), saves no state and republishes nothing; smbd keeps running the configuration it had."
   - id: smb_user_provision
     need: invoke `/usr/local/bin/evo-smb-user-sync add <user>` (create non-login NSS account + Samba passdb) and `… delete <user>` (remove passdb + provisioned NSS entry) for the plugin's user_add / user_revoke verbs. Runs as root because account create/delete and smbpasswd TDB write require root; non-root service identity dispatches via `sudo -n /usr/local/bin/evo-smb-user-sync` against a narrow NOPASSWD drop-in. The steward MUST NOT be granted raw useradd / userdel / smbpasswd.
     access_path: sudoers/command
-    failure_mode: absent evo-smb-user-sync or its sudoers surface makes user_add / user_revoke return `PluginError::Permanent` naming the missing binary or privilege; existing users remain functional; smbd continues to serve.
+    failure_mode: "If evo-smb-user-sync or its sudoers grant is missing, user_add rolls back its state row and returns PluginError::Transient, and user_revoke returns PluginError::Transient leaving the state row and stored credential in place; existing users stay functional and smbd continues to serve."
 
 required_binaries:
   - name: smbd

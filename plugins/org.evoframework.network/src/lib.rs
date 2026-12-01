@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use crate::nmcli_dispatch::{
     AutoPrivilegedExec, DirectExec, PrivilegedExec, INTENT_IW_INVOCATION,
-    INTENT_NMCLI_INVOCATION, INTENT_RFKILL_INVOCATION,
+    INTENT_NMCLI_INVOCATION,
 };
 
 use base64::Engine;
@@ -203,10 +203,6 @@ struct PluginConfig {
     /// AP vif lifecycle. Overridable via `EVO_NETWORK_IW`.
     /// Default `/usr/sbin/iw`.
     iw_path: String,
-    /// `rfkill` binary path for hardware / software radio
-    /// block toggle. Overridable via `EVO_NETWORK_RFKILL`.
-    /// Default `/usr/sbin/rfkill`.
-    rfkill_path: String,
     /// `curl` binary path for the reachability supervisor's
     /// whole-system connectivity probe (unbound; whichever
     /// interface the routing table picks). Overridable via
@@ -230,9 +226,6 @@ struct PluginConfig {
     /// Timeout applied to single `iw` invocations. Default
     /// 5000 ms; tunable via `EVO_NETWORK_IW_TIMEOUT_MS`.
     iw_timeout_ms: u64,
-    /// Timeout applied to single `rfkill` invocations. Default
-    /// 2000 ms; tunable via `EVO_NETWORK_RFKILL_TIMEOUT_MS`.
-    rfkill_timeout_ms: u64,
     curl_timeout_ms: u64,
     scan_cache_ttl_ms: u64,
     /// Where an imaging tool may have left Wi-Fi credentials on the
@@ -293,11 +286,6 @@ impl PluginConfig {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "/usr/sbin/iw".to_string());
-        let rfkill_path = std::env::var("EVO_NETWORK_RFKILL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "/usr/sbin/rfkill".to_string());
         let curl_path = std::env::var("EVO_NETWORK_CURL")
             .ok()
             .map(|v| v.trim().to_string())
@@ -313,11 +301,6 @@ impl PluginConfig {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v >= 100)
             .unwrap_or(5000);
-        let rfkill_timeout_ms = std::env::var("EVO_NETWORK_RFKILL_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|v| *v >= 100)
-            .unwrap_or(2000);
         // An explicitly empty override turns the file source off,
         // which is distinct from an absent override falling back to
         // the shipped locations.
@@ -337,7 +320,6 @@ impl PluginConfig {
         Self {
             nmcli_path: "/usr/bin/nmcli".to_string(),
             iw_path,
-            rfkill_path,
             curl_path,
             captive_probe_path,
             default_wifi_iface: "wlan0".to_string(),
@@ -346,7 +328,6 @@ impl PluginConfig {
             require_encrypted_secrets,
             nmcli_timeout_ms: 8000,
             iw_timeout_ms,
-            rfkill_timeout_ms,
             curl_timeout_ms: 30000,
             scan_cache_ttl_ms: 3000,
             boot_wifi_conf_paths,
@@ -366,7 +347,6 @@ impl PluginConfig {
         }
         for (key, slot) in [
             ("iw_path", &mut out.iw_path),
-            ("rfkill_path", &mut out.rfkill_path),
             ("curl_path", &mut out.curl_path),
             ("captive_probe_path", &mut out.captive_probe_path),
         ] {
@@ -380,10 +360,7 @@ impl PluginConfig {
                 *slot = t.to_string();
             }
         }
-        for (key, slot) in [
-            ("iw_timeout_ms", &mut out.iw_timeout_ms),
-            ("rfkill_timeout_ms", &mut out.rfkill_timeout_ms),
-        ] {
+        for (key, slot) in [("iw_timeout_ms", &mut out.iw_timeout_ms)] {
             if let Some(v) = table.get(key).and_then(|v| v.as_integer()) {
                 if v < 100 {
                     return Err(PluginError::Permanent(format!(
@@ -2086,8 +2063,6 @@ pub struct NmInner {
     pub(crate) auto_dispatcher: Option<Arc<AutoPrivilegedExec>>,
     /// Privilege dispatcher for every `iw` invocation.
     pub(crate) iw_exec: Option<Arc<AutoPrivilegedExec>>,
-    /// Privilege dispatcher for every `rfkill` invocation.
-    pub(crate) rfkill_exec: Option<Arc<AutoPrivilegedExec>>,
     // `curl_exec` field retired per the connectivity-check redesign: routine connectivity
     // probes are GETs on public endpoints that need no elevation. A
     // future captive-portal credential-submission flow will declare
@@ -2181,7 +2156,6 @@ impl NmInner {
             dispatcher: Arc::new(DirectExec::new()),
             auto_dispatcher: None,
             iw_exec: None,
-            rfkill_exec: None,
             subject_announcer: None,
             require_encrypted_secrets,
             loaded: std::sync::atomic::AtomicBool::new(false),
@@ -2242,7 +2216,6 @@ impl NetworkPlugin {
         &mut self,
         nmcli_auto: Arc<AutoPrivilegedExec>,
         iw_auto: Arc<AutoPrivilegedExec>,
-        rfkill_auto: Arc<AutoPrivilegedExec>,
         mut rx: tokio::sync::watch::Receiver<
             Arc<evo_plugin_sdk::privileges::CapabilityResolutionMap>,
         >,
@@ -2264,11 +2237,7 @@ impl NetworkPlugin {
                             break;
                         }
                         let new_map = rx.borrow_and_update().clone();
-                        for auto in [
-                            nmcli_auto.as_ref(),
-                            iw_auto.as_ref(),
-                            rfkill_auto.as_ref(),
-                        ] {
+                        for auto in [nmcli_auto.as_ref(), iw_auto.as_ref()] {
                             auto.re_resolve(&new_map);
                             tracing::info!(
                                 plugin = PLUGIN_NAME,
@@ -3976,17 +3945,6 @@ impl NmInner {
     /// (they will exec `iw` directly without sudo).
     fn effective_iw_exec(&self) -> Arc<dyn PrivilegedExec> {
         if let Some(auto) = self.iw_exec.as_ref() {
-            auto.clone() as Arc<dyn PrivilegedExec>
-        } else {
-            Arc::new(DirectExec::new())
-        }
-    }
-
-    /// Active `rfkill` privilege dispatcher. Same fallback shape
-    /// as [`Self::effective_iw_exec`].
-    #[allow(dead_code)]
-    fn effective_rfkill_exec(&self) -> Arc<dyn PrivilegedExec> {
-        if let Some(auto) = self.rfkill_exec.as_ref() {
             auto.clone() as Arc<dyn PrivilegedExec>
         } else {
             Arc::new(DirectExec::new())
@@ -8441,7 +8399,7 @@ impl Plugin for NetworkPlugin {
         // so the probe checks the sudoers entry directly. Same
         // EUID floor as playback.mpd's probe-plan shape.
         let needs_sudo = nmcli_dispatch::process_needs_sudo();
-        let entries: [(&str, String, &str); 3] = [
+        let entries: [(&str, String, &str); 2] = [
             (
                 INTENT_NMCLI_INVOCATION,
                 self.config.nmcli_path.clone(),
@@ -8451,11 +8409,6 @@ impl Plugin for NetworkPlugin {
                 INTENT_IW_INVOCATION,
                 self.config.iw_path.clone(),
                 "`iw` (PHY capability detection + virtual AP vif lifecycle)",
-            ),
-            (
-                INTENT_RFKILL_INVOCATION,
-                self.config.rfkill_path.clone(),
-                "`rfkill` (kernel-level radio block toggle)",
             ),
             // `curl_invocation` probe-plan retired per the connectivity-check redesign:
             // the routine connectivity probe runs unprivileged via
@@ -8552,7 +8505,7 @@ impl Plugin for NetworkPlugin {
             // Resolve a privilege-dispatch strategy per tool from
             // the framework's preflight result. AutoPrivilegedExec
             // inspects the capability-resolution map for the
-            // matching intent (nmcli / iw / rfkill / curl) and
+            // matching intent (nmcli / iw) and
             // installs the right concrete strategy (Direct /
             // Sudo); when the framework's runner has not yet
             // populated the map it falls back to
@@ -8568,15 +8521,9 @@ impl Plugin for NetworkPlugin {
                 INTENT_IW_INVOCATION,
                 &ctx.capabilities,
             ));
-            let rfkill_auto = Arc::new(AutoPrivilegedExec::resolve(
-                INTENT_RFKILL_INVOCATION,
-                &ctx.capabilities,
-            ));
             // `curl_auto` retired per the connectivity-check redesign — direct exec, no PPAG
             // strategy resolution for routine connectivity probes.
-            for auto in
-                [nmcli_auto.as_ref(), iw_auto.as_ref(), rfkill_auto.as_ref()]
-            {
+            for auto in [nmcli_auto.as_ref(), iw_auto.as_ref()] {
                 tracing::info!(
                     plugin = PLUGIN_NAME,
                     intent = auto.intent_id(),
@@ -8599,7 +8546,6 @@ impl Plugin for NetworkPlugin {
                 dispatcher: nmcli_auto.clone() as Arc<dyn PrivilegedExec>,
                 auto_dispatcher: Some(nmcli_auto.clone()),
                 iw_exec: Some(iw_auto.clone()),
-                rfkill_exec: Some(rfkill_auto.clone()),
                 subject_announcer: Some(Arc::clone(&ctx.subject_announcer)),
                 require_encrypted_secrets,
                 happening_emitter: Some(ctx.happening_emitter.clone()),
@@ -8623,12 +8569,7 @@ impl Plugin for NetworkPlugin {
             // drop-in removed mid-operation flips the inner
             // strategy without re-admission.
             if let Some(rx) = ctx.capabilities_watch.clone() {
-                self.spawn_capabilities_watcher(
-                    nmcli_auto,
-                    iw_auto,
-                    rfkill_auto,
-                    rx,
-                );
+                self.spawn_capabilities_watcher(nmcli_auto, iw_auto, rx);
             }
 
             // Take ownership of a network the operator configured

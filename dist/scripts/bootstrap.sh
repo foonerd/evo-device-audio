@@ -777,15 +777,15 @@ if [[ "${EVO_INSTALL_STORAGE_USB:-1}" != "0" ]]; then
     # Union of Debian packages required per USB-STORAGE.md §2
     # (Package column). Union-install idempotent: apt-get is a
     # no-op when packages are already present at the correct
-    # version. `util-linux` supplies blockdev (--getsize64 for
-    # the >2 TiB FAT32 refuse per §2). `eject` supplies the
+    # version. `util-linux` supplies lsblk and findmnt (volume
+    # size for the >2 TiB FAT32 refuse per §2). `eject` supplies the
     # SCSI eject utility used by safe-remove (§9).
     STORAGE_USB_PKGS=(
         dosfstools    # fsck.vfat (§2 vfat repair)
         exfatprogs    # fsck.exfat (§2 exfat repair)
         ntfs-3g       # ntfsfix (§2 ntfs repair)
         e2fsprogs     # e2fsck + dumpe2fs (§2 ext repair + dirty check)
-        util-linux    # blockdev (§2 volume-size query)
+        util-linux    # lsblk, findmnt (§2 volume-size query)
         eject         # eject (§9 safe-remove SCSI eject)
     )
     if command -v apt-get >/dev/null 2>&1; then

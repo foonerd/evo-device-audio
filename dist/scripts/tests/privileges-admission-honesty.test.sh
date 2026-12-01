@@ -19,7 +19,15 @@
 #   2. says admission "does not refuse" or may "degrade" instead of refusing;
 #   3. gives a required_binaries entry on network, network.shares,
 #      network.smb-server or storage.usb a failure_mode that does not begin
-#      with the refusal, which is what the gate does.
+#      with the refusal, which is what the gate does;
+#   4. declares or grants a program no code runs: `rfkill` (the network plugin
+#      reads /sys/class/rfkill and runs no rfkill command) as a capability
+#      intent, a required binary or a sudoers grant, or `blockdev` (volume
+#      size comes from lsblk) as a required binary of storage.usb.
+#
+# The error class each capability intent names (Permanent or Transient) is
+# pinned where the code lives: each of the four plugins has a unit test that
+# calls its own error mapping and compares it with the record.
 #
 # REPO_UNDER_TEST points it at another tree, which is how a base commit is
 # shown RED. Needs python3 with PyYAML.
@@ -77,6 +85,26 @@ for f in files:
                 problems.append(
                     f"{plugin}: required binary {e.get('name')} failure_mode does not begin "
                     f"with the refusal the gate gives: {fm[:60]!r}")
+# 4. Programs nothing runs stay out of the records and the sudoers grant.
+UNUSED = {
+    "org.evoframework.network": ("rfkill",),
+    "org.evoframework.storage.usb": ("blockdev",),
+}
+for plugin, names in UNUSED.items():
+    f = os.path.join(root, "plugins", plugin, "privileges.yaml")
+    rec = yaml.safe_load(open(f, encoding="utf-8"))
+    declared = {str(e.get("name")) for e in rec.get("required_binaries") or []}
+    intents = {str(c.get("id")) for c in rec.get("capability_intent") or []}
+    for n in names:
+        if n in declared:
+            problems.append(f"{plugin}: required binary {n} is declared but no code runs it")
+        if f"{n}_invocation" in intents:
+            problems.append(f"{plugin}: capability intent {n}_invocation is declared but no code runs {n}")
+sud = os.path.join(root, "dist", "sudoers.d", "evo-network-nm.in")
+if os.path.exists(sud):
+    for i, line in enumerate(open(sud, encoding="utf-8").read().splitlines(), 1):
+        if re.search(r"/rfkill\b|EVO_RFKILL", line) and not line.lstrip().startswith("#"):
+            problems.append(f"evo-network-nm.in line {i} grants rfkill, which nothing runs")
 print(f"CHECKED {len(files)}")
 for p in problems:
     print("PROBLEM " + p)
@@ -96,6 +124,7 @@ problems="$(grep '^PROBLEM ' <<<"$out" | sed 's/^PROBLEM //' || true)"
 if [[ -z "$problems" ]]; then
     ok "no record promises a warning, a degraded state or a reason code at admission"
     ok "every required binary of network, network.shares, network.smb-server and storage.usb begins with the refusal"
+    ok "no record or sudoers grant declares rfkill or blockdev, which no code runs"
 else
     while IFS= read -r line; do
         bad "$line"

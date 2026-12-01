@@ -65,16 +65,16 @@ target host.
   installs at `/etc/sudoers.d/evo-mpd-restart` after
   validating syntax via `visudo -c`.
 - `sudoers.d/evo-network-nm.in` — NOPASSWD sudoers template
-  for `org.evoframework.network` (`nmcli` + full `iw` +
-  `rfkill`). The `EVO_NM_POLL` `Cmnd_Alias` groups the
+  for `org.evoframework.network` (`nmcli` + full `iw`). The
+  `EVO_NM_POLL` `Cmnd_Alias` groups the
   read-side polling argv patterns (NetworkManager
   connectivity probe, Wi-Fi device enumeration, per-interface
   link state) and suppresses PAM session + sudo invocation
   journald logging for those argvs via
   `Defaults!EVO_NM_POLL !pam_session, !syslog`. Broader
-  grants cover state-changing `nmcli`, `iw` (including
-  `ap0` vif lifecycle + `iw reg set`), and `rfkill`
-  (flight-mode multi-family block).
+  grants cover state-changing `nmcli` and `iw` (including
+  `ap0` vif lifecycle + `iw reg set`). There is no `rfkill`
+  grant: the plugin reads radio block state from sysfs.
 - `scripts/bootstrap.sh` — idempotent installer that lays
   down all of the above artefacts, resolves the appliance-
   class service user, chowns `/etc/evo/mpd.conf` to that
