@@ -1065,3 +1065,55 @@ async fn a_malformed_read_payload_is_refused() {
         }
     }
 }
+
+/// The `failure_mode` text of one capability intent in this plugin's
+/// privileges record.
+fn intent_failure_mode(id: &str) -> String {
+    let record = include_str!("../privileges.yaml");
+    let head = format!("  - id: {id}\n");
+    let start = record
+        .find(&head)
+        .unwrap_or_else(|| panic!("no capability intent {id}"));
+    let tail = &record[start..];
+    let at = tail
+        .find("    failure_mode: ")
+        .unwrap_or_else(|| panic!("intent {id} has no failure_mode"));
+    tail[at + "    failure_mode: ".len()..]
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The error classes a failure_mode text names, as
+/// `PluginError::<class>`.
+fn claimed_classes(text: &str) -> Vec<&'static str> {
+    ["Permanent", "Transient"]
+        .into_iter()
+        .filter(|c| text.contains(&format!("PluginError::{c}")))
+        .collect()
+}
+
+/// The privileges record names the classes the code returns. A failed
+/// read, a failed apply and a refused reschedule are Transient, and a
+/// zone set with no shelf dispatcher is Permanent; each is pinned by the
+/// behaviour tests above (`a_failed_apply_is_not_clean_and_names_the_zone_in_force`,
+/// `a_refused_reschedule_is_not_clean_and_names_the_zone_in_force`,
+/// `a_list_that_cannot_be_read_is_not_clean`,
+/// `without_a_dispatcher_nothing_is_applied`). This test ties the record
+/// to them: a text that names another class fails here.
+#[test]
+fn the_privileges_record_names_the_class_the_code_returns() {
+    assert_eq!(
+        claimed_classes(&intent_failure_mode("timezone_read")),
+        vec!["Transient"]
+    );
+    assert_eq!(
+        claimed_classes(&intent_failure_mode("set_timezone_invocation")),
+        vec!["Transient"]
+    );
+    assert_eq!(
+        claimed_classes(&intent_failure_mode("alarm_reschedule_dispatch")),
+        vec!["Permanent", "Transient"]
+    );
+}

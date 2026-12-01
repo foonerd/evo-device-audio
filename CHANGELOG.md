@@ -10,7 +10,14 @@ All notable changes to evo-device-audio are recorded here.
   `Transient` (mount helpers, `testparm`, the smbd restart, the user-sync
   wrapper), and several promised shelf states, events and operator remedy
   strings that nothing sets. The wrapper refusals on `storage.usb` stay
-  `Permanent`. A unit test in each plugin calls the plugin's own error mapping
+  `Permanent`. The same pass covers `alarm`, `identity.locale`,
+  `playback.options`, `source.dlna`, `system.kiosk` and `system.power`: for
+  example `system.power` said every reboot call answers `Transient` (a call
+  that succeeds answers Ok), `identity.locale` said a zone set with no shelf
+  dispatcher is `Transient` (it is `Permanent`), and `playback.options` said
+  the plugin admits and answers defaults when its state cannot be read (a
+  state file that cannot be read fails the load). A unit test in each of the
+  ten plugins calls the plugin's own error mapping, or runs the failing call,
   and fails when the record names a class the code does not return.
 - Unused declarations removed. The network plugin never runs `rfkill` (radio
   block state is read from `/sys/class/rfkill`, the radio is switched through

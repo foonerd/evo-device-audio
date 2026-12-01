@@ -16,7 +16,7 @@ capability_intent:
   - id: appointment_ledger
     need: 'create and cancel the one appointment `alarm` on the framework appointment ledger (`capabilities.appointments = true`). The appointment is weekly on the weekdays the operator names, at a local HH:MM, with must_wake_device true; its action is `queue.load_playlist_to_queue` on `audio.queue` with `{ v: 1, playlist_name, start_position: 0 }`.'
     access_path: framework/appointments
-    failure_mode: plugin admits; alarm.set, alarm.clear, and alarm.reschedule with an alarm stored refuse with PluginError::Permanent naming the missing ledger handle; no alarm is scheduled.
+    failure_mode: "The plugin admits without a ledger handle (it logs a warning). alarm.set and alarm.clear then return PluginError::Permanent (`no ledger handle was provided at load`) and schedule nothing; alarm.reschedule returns the same Permanent when an alarm is stored and answers ok when none is; alarm.get is unaffected. A ledger call the ledger refuses returns PluginError::Transient, except an invalid appointment, which is Permanent."
   - id: state_directory_read_write
     need: read and write `alarm.toml` in the plugin's own state directory (/var/lib/evo/plugins/org.evoframework.alarm/state/), holding `{ weekdays, time, playlist_name }` of the alarm last set. Written after a successful alarm.set, through a temporary file and a rename; removed by alarm.clear; read by alarm.reschedule to schedule the alarm again and by alarm.get to answer it; not read at load.
     access_path: filesystem/state

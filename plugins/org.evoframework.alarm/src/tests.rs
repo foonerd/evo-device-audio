@@ -916,3 +916,52 @@ async fn the_alarm_reaches_only_the_ledger() {
         "the crate depends on the steward crate"
     );
 }
+
+/// The `failure_mode` text of one capability intent in this plugin's
+/// privileges record.
+fn intent_failure_mode(id: &str) -> String {
+    let record = include_str!("../privileges.yaml");
+    let head = format!("  - id: {id}\n");
+    let start = record
+        .find(&head)
+        .unwrap_or_else(|| panic!("no capability intent {id}"));
+    let tail = &record[start..];
+    let at = tail
+        .find("    failure_mode: ")
+        .unwrap_or_else(|| panic!("intent {id} has no failure_mode"));
+    tail[at + "    failure_mode: ".len()..]
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The error classes a failure_mode text names, as
+/// `PluginError::<class>`.
+fn claimed_classes(text: &str) -> Vec<&'static str> {
+    ["Permanent", "Transient"]
+        .into_iter()
+        .filter(|c| text.contains(&format!("PluginError::{c}")))
+        .collect()
+}
+
+/// The privileges record names the classes the code returns: with no
+/// ledger handle the verbs refuse Permanent (pinned by
+/// `without_the_ledger_both_verbs_refuse` and its neighbours), a ledger
+/// that refuses an appointment as invalid is Permanent, and any other
+/// refusal is Transient.
+#[test]
+fn the_privileges_record_names_the_class_the_code_returns() {
+    assert!(matches!(
+        ledger_refused("alarm.set", ReportError::Invalid("x".to_string())),
+        PluginError::Permanent(_)
+    ));
+    assert!(matches!(
+        ledger_refused("alarm.set", ReportError::RateLimited),
+        PluginError::Transient(_)
+    ));
+    assert_eq!(
+        claimed_classes(&intent_failure_mode("appointment_ledger")),
+        vec!["Permanent", "Transient"]
+    );
+}

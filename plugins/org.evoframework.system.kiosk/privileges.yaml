@@ -50,13 +50,10 @@ capability_intent:
       filesystem). The framework runtime user owns the state
       directory tree; no elevation is required.
     access_path: filesystem/write
-    failure_mode: >-
-      the verb responds with PluginError::Transient carrying the
-      underlying I/O error; the steward keeps running; the
-      operator sees the structured error and can retry.
+    failure_mode: "A failed overlay write (create, write, sync or rename) returns PluginError::Transient carrying the I/O error, from set_display_rotation, set_touch_calibration, derive_touch_calibration_from_corners and the other verbs that write an overlay; set_enabled and set_cursor also return Transient when `sudo systemctl` cannot be started or exits non-zero, after putting the overlay back. A value out of range or not recognised is PluginError::Permanent. The steward keeps running; a Transient can be retried."
   - id: kiosk_calibration_trigger_write
     need: >-
-      atomic write to /var/lib/evo/settings/kiosk/calibrate_trigger
+      write to /var/lib/evo/settings/kiosk/calibrate_trigger
       as the operator-visible signal that a remote paired
       browser has requested the on-glass calibration wizard.
       Contents are a wall-clock millisecond token for
@@ -64,9 +61,7 @@ capability_intent:
       changes and dispatches an in-page CustomEvent to the local
       UI. Same access path as the overlay writes; no elevation.
     access_path: filesystem/write
-    failure_mode: >-
-      the verb responds with PluginError::Transient carrying the
-      underlying I/O error; on-glass behaviour is unchanged.
+    failure_mode: "launch_touch_calibration returns PluginError::Transient carrying the I/O error when the directory cannot be made or the file cannot be written; on-glass behaviour is unchanged. The file is written directly, not through a temporary file and rename, so a failed write can leave it partly written."
 
 required_binaries:
   - name: sudo

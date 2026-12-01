@@ -879,6 +879,71 @@ async fn browse_metadata_uri(
 mod tests {
     use super::*;
 
+    /// The `failure_mode` text of one capability intent in this
+    /// plugin's privileges record.
+    fn intent_failure_mode(id: &str) -> String {
+        let record = include_str!("../privileges.yaml");
+        let head = format!("  - id: {id}\n");
+        let start = record
+            .find(&head)
+            .unwrap_or_else(|| panic!("no capability intent {id}"));
+        let tail = &record[start..];
+        let at = tail
+            .find("    failure_mode: ")
+            .unwrap_or_else(|| panic!("intent {id} has no failure_mode"));
+        tail[at + "    failure_mode: ".len()..]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The error classes a failure_mode text names, as
+    /// `PluginError::<class>`.
+    fn claimed_classes(text: &str) -> Vec<&'static str> {
+        ["Permanent", "Transient"]
+            .into_iter()
+            .filter(|c| text.contains(&format!("PluginError::{c}")))
+            .collect()
+    }
+
+    /// The privileges record names the classes the code returns: a
+    /// device that cannot be reached is Transient, a service the plugin
+    /// has not discovered is Permanent.
+    #[tokio::test]
+    async fn the_privileges_record_names_the_class_the_code_returns() {
+        let servers = RwLock::new(vec![DiscoveredServer {
+            service_id: "s1".to_string(),
+            friendly_name: "x".to_string(),
+            control_url: "http://127.0.0.1:1/control".to_string(),
+            base_url: "http://127.0.0.1:1/".to_string(),
+            location: "http://127.0.0.1:1/desc.xml".to_string(),
+            last_seen_ms: 0,
+        }]);
+        let body = |id: &str| BrowseBody {
+            v: 1,
+            service_id: id.to_string(),
+            object_id: "0".to_string(),
+            page: None,
+            page_size: None,
+        };
+        let unreachable = handle_browse(&servers, body("s1"))
+            .await
+            .expect_err("nothing listens on port 1");
+        assert!(
+            matches!(unreachable, PluginError::Transient(_)),
+            "{unreachable:?}"
+        );
+        let unknown = handle_browse(&servers, body("nope"))
+            .await
+            .expect_err("an undiscovered service");
+        assert!(matches!(unknown, PluginError::Permanent(_)), "{unknown:?}");
+        assert_eq!(
+            claimed_classes(&intent_failure_mode("contentdirectory_http")),
+            vec!["Permanent", "Transient"]
+        );
+    }
+
     #[test]
     fn a_refused_handoff_keeps_its_name_and_is_not_retried() {
         match shelf_err_to_plugin(ShelfDispatchError::Refused {

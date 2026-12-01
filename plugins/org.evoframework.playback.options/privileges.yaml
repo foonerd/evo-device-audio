@@ -14,7 +14,7 @@ capability_intent:
   - id: state_directory_read_write
     need: read + write the plugin's per-plugin state file at /var/lib/evo/org.evoframework.playback.options/state.toml. Holds the operator's audiophile-grade settings (resampling / mixer_type / DOP / output_device / volume_normalization) across steward restarts.
     access_path: filesystem/state
-    failure_mode: plugin admits; get_settings returns defaults; set_* verbs fail with PluginError::Permanent naming the IO error; the plugin remembers the in-memory settings for the steward's lifetime so the operator can re-try once filesystem state is recovered.
+    failure_mode: "A missing state file gives the defaults. A state file that cannot be read for another reason, or does not parse, fails load (PluginError::Permanent) and the plugin is not admitted. A directory that cannot be written is found only when a setter persists: the setter returns PluginError::Permanent naming the IO error, the new value stays in memory (get_settings answers it, subscribers are not told, and the next successful persist writes it), except set_mixer_type, which restores the previous settings; set_sleep_timer is not persisted."
   - id: emit_settings_changed_happenings
     need: emit Happening::PluginEvent events on every settings change so the delivery.alsa plugin (and future UI / multi-room peer / analytics surfaces) can react. Event type `audio.options.changed` carries the field that changed + the new value.
     access_path: framework/happenings

@@ -3621,6 +3621,55 @@ fn map_json_err(e: serde_json::Error) -> PluginError {
 mod tests {
     use super::*;
 
+    /// The `failure_mode` text of one capability intent in this
+    /// plugin's privileges record.
+    fn intent_failure_mode(id: &str) -> String {
+        let record = include_str!("../privileges.yaml");
+        let head = format!("  - id: {id}\n");
+        let start = record
+            .find(&head)
+            .unwrap_or_else(|| panic!("no capability intent {id}"));
+        let tail = &record[start..];
+        let at = tail
+            .find("    failure_mode: ")
+            .unwrap_or_else(|| panic!("intent {id} has no failure_mode"));
+        tail[at + "    failure_mode: ".len()..]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The error classes a failure_mode text names, as
+    /// `PluginError::<class>`.
+    fn claimed_classes(text: &str) -> Vec<&'static str> {
+        ["Permanent", "Transient"]
+            .into_iter()
+            .filter(|c| text.contains(&format!("PluginError::{c}")))
+            .collect()
+    }
+
+    /// The privileges record names the class the code returns when the
+    /// state cannot be persisted: Permanent, with the IO error in the
+    /// message, and the setter's new value stays in memory.
+    #[tokio::test]
+    async fn the_privileges_record_names_the_class_the_code_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        std::fs::write(&blocker, b"x").unwrap();
+        let p = PlaybackOptionsPlugin::new()
+            .with_state_path(blocker.join("state.toml"));
+        let err = p
+            .persist_settings()
+            .await
+            .expect_err("a state path under a file cannot be written");
+        assert!(matches!(err, PluginError::Permanent(_)), "{err:?}");
+        assert_eq!(
+            claimed_classes(&intent_failure_mode("state_directory_read_write")),
+            vec!["Permanent"]
+        );
+    }
+
     use std::sync::Mutex;
 
     use evo_plugin_sdk::contract::{HealthStatus, ReportError};
