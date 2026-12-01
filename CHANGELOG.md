@@ -4,6 +4,9 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Backup plugin 0.1.5: the package carries the import refusal text of the
+  previous change (`backup version 2 unsupported; expected 1`). Crate and both
+  manifests move together.
 - Backup import: a backup of another version is refused with
   `backup version 2 unsupported; expected 1`, and one with no whole-number
   version with `backup version missing; expected 1`. The text used to carry the
