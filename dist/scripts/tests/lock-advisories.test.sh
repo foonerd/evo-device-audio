@@ -12,9 +12,10 @@
 # version of a listed crate on that line is older, which is how a base commit
 # is shown RED (REPO_UNDER_TEST points at another tree).
 #
-# tokio is not listed: every release patched against its advisory deprecates
-# `AsyncFd::new`, whose replacement is `unsafe`, and the workspace forbids
-# unsafe code; see CHANGELOG.md.
+# tokio is listed from 1.53.3 (RUSTSEC-2026-0386). Every release patched
+# against it deprecates `AsyncFd::new`, whose replacement is `unsafe` and the
+# workspace forbids unsafe code, so nothing here may use `AsyncFd`: the
+# Bluetooth link transport reads through a `UnixStream` instead.
 #
 # Needs python3.
 
@@ -53,6 +54,7 @@ FLOOR = [
     ("webpki-roots",     "1.0.12",  "1.",   "RUSTSEC-2026-0381"),
     ("webpki-root-certs", "1.0.12", "1.",   "RUSTSEC-2026-0383"),
     ("url",              "2.5.9",   "2.5",  "RUSTSEC-2026-0592"),
+    ("tokio",            "1.53.3",  "1.",   "RUSTSEC-2026-0386"),
     ("rustix",           "1.1.6",   "1.",   "RUSTSEC-2026-0486"),
 ]
 pk = {}

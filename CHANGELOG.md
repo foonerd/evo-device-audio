@@ -4,16 +4,23 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Bluetooth sink: the link transport reads the stack's packet socket through a
+  tokio `UnixStream` (the descriptor is taken as an owned one and wrapped; reads
+  are `readable` plus `try_read`, the same `read` on the same socket) instead of
+  `AsyncFd`. Every tokio release patched against RUSTSEC-2026-0386 deprecates
+  `AsyncFd::new` and offers only an `unsafe` replacement, which this workspace
+  forbids, so tokio moves from 1.53.1 to 1.54.1 with this change. Tests drive
+  the transport over a datagram pair (packet boundaries and order kept, a read
+  waits for the reactor and wakes on a packet) and a stream pair (a closed or
+  shut-down link ends the stream cleanly).
 - Dependency lock: the workspace follows the framework's advisory-clearing lock
   (the sibling `evo-core-eng` checkout at `74eddf3`): h2 0.4.21, quinn 0.11.12
   and quinn-proto 0.11.19, quinn-udp 0.5.16, rustls 0.23.46 with aws-lc-rs
   1.19.0, aws-lc-sys 0.47.0, rustls-webpki 0.103.17, webpki-roots and
   webpki-root-certs 1.0.12, url 2.5.9 with form_urlencoded 1.2.3, anyhow
   1.0.105 and rustix 1.1.6, and `lru` moves from 0.12.5 to 0.18.5 (the
-  artwork cache; RUSTSEC-2026-0253 is patched from 0.18.2). tokio stays at
-  1.53.1: every release patched against RUSTSEC-2026-0386 deprecates
-  `AsyncFd::new`, which the Bluetooth link transport uses, and its
-  replacement is an `unsafe` function this workspace forbids.
+  artwork cache; RUSTSEC-2026-0253 is patched from 0.18.2). tokio follows in
+  the Bluetooth entry below.
 - Privileges records, second pass: the capability-intent texts on `network`,
   `network.shares`, `network.smb-server` and `storage.usb` now say what the code
   returns. Several named `PluginError::Permanent` where the code returns

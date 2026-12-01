@@ -815,15 +815,10 @@ impl Bluez for SystemBluez {
             .body()
             .deserialize::<(zbus::zvariant::OwnedFd, u16, u16)>()
             .map_err(|e| BtError::Refused(e.to_string()))?;
-        let file = std::fs::File::from(std::os::fd::OwnedFd::from(fd));
-        // The stack hands the stream over non-blocking: reads wait on the
-        // reactor, never on a thread.
-        let io = tokio::io::unix::AsyncFd::new(file)
-            .map_err(|e| BtError::Refused(e.to_string()))?;
-        Ok(Box::new(LinkTransport {
-            io,
-            buf: vec![0u8; usize::from(read_mtu).clamp(64, 65_535)],
-        }))
+        let link =
+            LinkTransport::take(std::os::fd::OwnedFd::from(fd), read_mtu)
+                .map_err(|e| BtError::Refused(e.to_string()))?;
+        Ok(Box::new(link))
     }
 
     async fn release_transport(&self, path: &str) {
@@ -845,38 +840,55 @@ impl Bluez for SystemBluez {
 }
 
 /// A stream taken from the stack: a non-blocking socket of packets.
+///
+/// The descriptor is wrapped as a tokio `UnixStream`, which is only a way to
+/// have the reactor watch a socket and read it: the calls made on it are
+/// `read` and readiness polling, so it serves the stack's packet socket as it
+/// served the plain file before. Wrapping an owned descriptor is safe code;
+/// the constructor that took a raw one is `unsafe` and the workspace forbids
+/// unsafe code.
 struct LinkTransport {
-    io: tokio::io::unix::AsyncFd<std::fs::File>,
+    io: tokio::net::UnixStream,
     buf: Vec<u8>,
+}
+
+impl LinkTransport {
+    /// Take the descriptor the stack handed over. Must run inside the
+    /// runtime, as the reactor registration needs it.
+    fn take(fd: std::os::fd::OwnedFd, read_mtu: u16) -> std::io::Result<Self> {
+        let stream = std::os::unix::net::UnixStream::from(fd);
+        // The stack hands the stream over non-blocking; make sure, as
+        // `from_std` requires it.
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            io: tokio::net::UnixStream::from_std(stream)?,
+            buf: vec![0u8; usize::from(read_mtu).clamp(64, 65_535)],
+        })
+    }
 }
 
 #[async_trait]
 impl Transport for LinkTransport {
     async fn recv(&mut self) -> Result<Option<Vec<u8>>, BtError> {
-        use std::io::Read;
         loop {
-            let mut ready = self
-                .io
+            // Reads wait on the reactor, never on a thread.
+            self.io
                 .readable()
                 .await
                 .map_err(|e| BtError::Unavailable(e.to_string()))?;
-            match ready.try_io(|io| {
-                let mut file = io.get_ref();
-                file.read(&mut self.buf)
-            }) {
-                Ok(Ok(0)) => return Ok(None),
-                Ok(Ok(n)) => return Ok(Some(self.buf[..n].to_vec())),
-                Ok(Err(e)) => {
+            match self.io.try_read(&mut self.buf) {
+                Ok(0) => return Ok(None),
+                Ok(n) => return Ok(Some(self.buf[..n].to_vec())),
+                Err(e) => {
                     use std::io::ErrorKind::*;
-                    return match e.kind() {
+                    match e.kind() {
+                        WouldBlock | Interrupted => continue,
                         // the link went: that is the end of the stream, not a fault
                         ConnectionReset | ConnectionAborted | BrokenPipe
-                        | NotConnected | UnexpectedEof => Ok(None),
-                        Interrupted => continue,
-                        _ => Err(BtError::Unavailable(e.to_string())),
-                    };
+                        | NotConnected | UnexpectedEof => return Ok(None),
+                        _ => return Err(BtError::Unavailable(e.to_string())),
+                    }
                 }
-                Err(_would_block) => continue,
             }
         }
     }
@@ -885,6 +897,71 @@ impl Transport for LinkTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The descriptor the stack hands over, as a packet socket: a datagram
+    /// pair keeps packet boundaries the way the stack's socket does.
+    fn packet_pair() -> (std::os::unix::net::UnixDatagram, LinkTransport) {
+        let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let link = LinkTransport::take(std::os::fd::OwnedFd::from(theirs), 672)
+            .unwrap();
+        (ours, link)
+    }
+
+    #[tokio::test]
+    async fn each_packet_comes_whole_and_in_order() {
+        let (peer, mut link) = packet_pair();
+        let sent: Vec<Vec<u8>> =
+            vec![vec![1; 5], vec![2], vec![3; 200], vec![4; 672]];
+        for p in &sent {
+            peer.send(p).unwrap();
+        }
+        for want in &sent {
+            let got = link.recv().await.unwrap().expect("a packet");
+            assert_eq!(&got, want, "a packet must keep its boundary");
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_waits_for_the_reactor_and_wakes_on_a_packet() {
+        let (peer, mut link) = packet_pair();
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            peer.send(&[9, 8, 7]).unwrap();
+            peer
+        });
+        let started = std::time::Instant::now();
+        let got = link.recv().await.unwrap().expect("a packet");
+        assert_eq!(got, vec![9, 8, 7]);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(100),
+            "recv returned before anything was sent"
+        );
+        drop(sender.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_link_closing_ends_the_stream_cleanly() {
+        use std::io::Write;
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut link =
+            LinkTransport::take(std::os::fd::OwnedFd::from(theirs), 672)
+                .unwrap();
+        (&ours).write_all(&[5, 5, 5]).unwrap();
+        drop(ours);
+        assert_eq!(link.recv().await.unwrap(), Some(vec![5, 5, 5]));
+        assert_eq!(link.recv().await.unwrap(), None, "the end is not a fault");
+    }
+
+    #[tokio::test]
+    async fn a_link_the_peer_shut_down_is_the_end_of_the_stream() {
+        // the peer shutting the socket down reads as end of stream
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut link =
+            LinkTransport::take(std::os::fd::OwnedFd::from(theirs), 64)
+                .unwrap();
+        ours.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(link.recv().await.unwrap(), None);
+    }
 
     #[test]
     fn a_device_path_gives_its_address() {
