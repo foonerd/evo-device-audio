@@ -82,6 +82,25 @@ async fn main() -> std::io::Result<()> {
     step("SETUP 1", &sender.setup_event().await?)?;
     let key = [0x5au8; 32];
     let realtime = flag("--realtime");
+    let progress = value("--progress").and_then(|v| {
+        let (a, b) = v.split_once('/')?;
+        Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+    });
+    if let (true, Some((elapsed, total))) = (realtime, progress) {
+        // a realtime sender says where the track starts and ends, on the
+        // timeline its packets will carry, and then sets the stream up
+        let first = evo_airplay::sender::REALTIME_FIRST_TIMESTAMP;
+        step(
+            "progress",
+            &sender
+                .set_progress(
+                    first,
+                    first + elapsed * 44_100,
+                    first + total * 44_100,
+                )
+                .await?,
+        )?;
+    }
     let (reply, ports) = if realtime {
         sender.setup_realtime(&key).await?
     } else {
@@ -113,10 +132,7 @@ async fn main() -> std::io::Result<()> {
             &sender.set_metadata(title, artist, album).await?,
         )?;
     }
-    if let Some((elapsed, total)) = value("--progress").and_then(|v| {
-        let (a, b) = v.split_once('/')?;
-        Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
-    }) {
+    if let (false, Some((elapsed, total))) = (realtime, progress) {
         step(
             "progress",
             &sender

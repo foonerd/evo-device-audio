@@ -515,6 +515,7 @@ impl Session {
         // from an earlier stream on this connection would silently discard
         // the new stream's audio (measured at ~47 s in one session).
         self.flush_until_seq.store(0, Ordering::Relaxed);
+        let replacing = self.session_active;
         self.session_active = true;
         self.send_event(Event::SessionStarted {
             rate,
@@ -535,10 +536,16 @@ impl Session {
         for event in latched.into_iter().flatten() {
             self.send_event(event);
         }
-        // A new stream is a new track timeline: drop any extent the previous
-        // one left behind, so no position is reported until the sender says
-        // where this track starts.
-        *self.track.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        // A stream set up over one that is still running is a new track
+        // timeline: drop the extent the running one had, so no position is
+        // reported until the sender says where this track starts. An extent
+        // that arrived before this stream was set up is this stream's own —
+        // the sender names where the track starts and ends, then sets the
+        // stream up — and is kept; the extent of a stream that ended went
+        // with it (see `close_stream`).
+        if replacing {
+            *self.track.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
         let position =
             Position::new(rate, self.events.clone(), self.track.clone());
         let player = Player::spawn(sink, Some(position));
@@ -881,6 +888,9 @@ impl Session {
         self.report_realtime();
         self.realtime = Arc::new(RealtimeStats::default());
         self.end_session();
+        // the track that stream played is over: its extent is not the next
+        // one's
+        *self.track.lock().unwrap_or_else(PoisonError::into_inner) = None;
         for task in self.stream_tasks.drain(..) {
             task.abort();
         }
@@ -1726,6 +1736,142 @@ mod tests {
         assert_eq!(c.played + c.shed, c.received, "{c:?}");
         assert_eq!(c.undecryptable + c.undecodable, 0);
         release.store(true, Ordering::Release);
+    }
+
+    /// The sender's `progress:` line for a track of `seconds` that starts at
+    /// RTP timestamp `start`, with the sender at its beginning.
+    fn progress_line(start: u32, seconds: u32) -> Vec<u8> {
+        format!("progress: {start}/{start}/{}\r\n", start + seconds * 44_100)
+            .into_bytes()
+    }
+
+    /// Set a realtime stream up in `session` and send it `count` packets of
+    /// the fixture, the first with sequence number `first` (its RTP
+    /// timestamp is `first * 352`).
+    async fn play_realtime(session: &mut Session, first: u16, count: usize) {
+        let body = stream_setup(
+            96,
+            Some(0x40000),
+            Some(352),
+            Some(REALTIME_KEY.to_vec()),
+        );
+        // the gate is released a moment after a stream ends
+        let mut answer = session.handle_setup(&body).await;
+        for _ in 0..100 {
+            if answer.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            answer = session.handle_setup(&body).await;
+        }
+        let (_, data, _, _) = answered_ports(&answer.unwrap());
+        let frames = include_bytes!("../tests/data/tone_lr_alac.frames");
+        let packets = crate::sender::parse_frames(frames);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (i, packet) in packets.iter().take(count).enumerate() {
+            let datagram = realtime_datagram(first + i as u16, packet);
+            socket
+                .send_to(&datagram, ("127.0.0.1", data as u16))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    }
+
+    /// The durations of the `Progress` events that arrive within `wait`.
+    async fn progress_lengths(
+        events: &mut UnboundedReceiver<Event>,
+        wait: Duration,
+    ) -> Vec<Duration> {
+        tokio::time::sleep(wait).await;
+        let mut lengths = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Event::Progress { duration, .. } = event {
+                lengths.push(duration);
+            }
+        }
+        lengths
+    }
+
+    #[tokio::test]
+    async fn a_track_extent_sent_before_the_stream_starts_is_kept_and_its_length_reported(
+    ) {
+        let (mut session, mut events, _pcm) = session_capturing();
+        // the sender says where the track starts and ends, a track of 200 s,
+        // and only then sets the stream up
+        session.set_parameter(Some("text/parameters"), &progress_line(0, 200));
+        play_realtime(&mut session, 100, 8).await;
+        let lengths =
+            progress_lengths(&mut events, Duration::from_millis(400)).await;
+        assert!(
+            lengths.contains(&Duration::from_secs(200)),
+            "the length of the track is reported as the audio plays: {lengths:?}"
+        );
+        assert!(
+            lengths.iter().all(|l| *l == Duration::from_secs(200)),
+            "{lengths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_sender_gave_no_extent_has_no_length() {
+        let (mut session, mut events, _pcm) = session_capturing();
+        play_realtime(&mut session, 100, 8).await;
+        let lengths =
+            progress_lengths(&mut events, Duration::from_millis(400)).await;
+        assert!(lengths.is_empty(), "no length is invented: {lengths:?}");
+    }
+
+    #[tokio::test]
+    async fn the_extent_of_a_stream_that_ended_does_not_carry_over_to_the_next()
+    {
+        let (mut session, mut events, _pcm) = session_capturing();
+        session.set_parameter(Some("text/parameters"), &progress_line(0, 200));
+        play_realtime(&mut session, 100, 8).await;
+        assert!(!progress_lengths(&mut events, Duration::from_millis(300))
+            .await
+            .is_empty());
+        session.teardown();
+        // the next stream, on the same connection, is given no extent
+        play_realtime(&mut session, 100, 8).await;
+        let lengths =
+            progress_lengths(&mut events, Duration::from_millis(400)).await;
+        assert!(
+            lengths.is_empty(),
+            "the last track's length is not this one's: {lengths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_extent_sent_between_two_streams_is_the_second_ones() {
+        let (mut session, mut events, _pcm) = session_capturing();
+        play_realtime(&mut session, 100, 4).await;
+        session.teardown();
+        let _ = progress_lengths(&mut events, Duration::from_millis(100)).await;
+        // the next track's extent arrives before its stream is set up
+        session.set_parameter(Some("text/parameters"), &progress_line(0, 90));
+        play_realtime(&mut session, 100, 8).await;
+        let lengths =
+            progress_lengths(&mut events, Duration::from_millis(400)).await;
+        assert!(lengths.contains(&Duration::from_secs(90)), "{lengths:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stream_set_up_over_a_running_one_does_not_inherit_its_extent() {
+        let (mut session, mut events, _pcm) = session_capturing();
+        session.set_parameter(Some("text/parameters"), &progress_line(0, 200));
+        play_realtime(&mut session, 100, 4).await;
+        assert!(!progress_lengths(&mut events, Duration::from_millis(300))
+            .await
+            .is_empty());
+        // a new stream while the first still runs: a new track timeline
+        play_realtime(&mut session, 100, 8).await;
+        let lengths =
+            progress_lengths(&mut events, Duration::from_millis(400)).await;
+        assert!(
+            lengths.is_empty(),
+            "a new stream starts with no extent: {lengths:?}"
+        );
     }
 
     #[tokio::test]

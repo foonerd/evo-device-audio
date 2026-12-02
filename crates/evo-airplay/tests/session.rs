@@ -1169,3 +1169,45 @@ async fn a_plain_flush_keeps_the_audio_from_its_timestamp_on() {
     assert_eq!(heard[heard.len() - kept.len()..], kept[..]);
     assert!(sender.teardown().await.expect("teardown").is_ok());
 }
+
+#[tokio::test]
+async fn a_realtime_stream_reports_the_length_the_sender_named_before_it_began()
+{
+    // What a sender does: it says where the track starts and ends, a track of
+    // 200 seconds, and only then sets the stream up. The length is on the
+    // events from the first second of audio.
+    let frames = include_bytes!("data/tone_lr_alac.frames");
+    let frames = parse_frames(frames);
+    let (factory, _pcm) = capture();
+    let mut h = start(factory, CountingGate::new(false)).await;
+    let mut sender = Sender::connect(h.addr, "3939").await.expect("pair");
+    sender.fp_setup().await.expect("fp-setup");
+    assert!(sender.setup_event().await.expect("setup 1").is_ok());
+    let first = evo_airplay::sender::REALTIME_FIRST_TIMESTAMP;
+    let progress = sender
+        .set_progress(first, first, first + 200 * 44_100)
+        .await
+        .expect("progress");
+    assert!(progress.is_ok(), "{}", progress.status);
+    let (reply, ports) = sender.setup_realtime(&KEY).await.expect("setup 2");
+    assert!(reply.is_ok(), "{}", reply.status);
+    assert!(sender.record().await.expect("record").is_ok());
+    let mut channel = sender
+        .open_realtime(ports.expect("ports"), &KEY)
+        .await
+        .expect("open");
+    for frame in &frames[..200] {
+        channel.send_frame(frame).await.expect("send");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let reported = wait_event(&mut h.events, |e| {
+        matches!(e, Event::Progress { duration, .. }
+            if *duration == Duration::from_secs(200))
+    })
+    .await;
+    let Event::Progress { elapsed, .. } = reported else {
+        unreachable!()
+    };
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert!(sender.teardown().await.expect("teardown").is_ok());
+}

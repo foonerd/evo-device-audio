@@ -4,6 +4,18 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- AirPlay receiver 0.3.2: the length of a track is no longer lost when the
+  stream starts. A sender says where its track starts and ends (`progress:`)
+  and then sets the stream up; the receiver kept that extent, and then
+  dropped it as the stream began, so the position was reported with no length
+  (a realtime stream from Spotify showed `0:52/0:00`). The extent that arrived
+  for a stream is now kept, and the length is reported as the audio plays. The
+  extent a stream had is still dropped when it ends, and when a new stream is
+  set up over one that is still running, so a track never inherits the last
+  one's length; a stream whose sender names no extent has no length. The
+  `airplay_sender` example sends `--progress` before a realtime stream is set
+  up.
+
 - AirPlay receiver 0.3.1: a plain RTSP `FLUSH` on a realtime stream is
   answered `200 OK` instead of `501 Not Implemented`. It discards the audio
   already queued for the stream that comes before the RTP timestamp the

@@ -598,7 +598,7 @@ impl DataChannel {
 
 /// The RTP timestamp of a realtime stream's first packet; each packet adds its
 /// 352 frames.
-const REALTIME_FIRST_TIMESTAMP: u32 = 1_000_000;
+pub const REALTIME_FIRST_TIMESTAMP: u32 = 1_000_000;
 
 /// The realtime audio data channel of one stream: one UDP datagram per
 /// packet.
