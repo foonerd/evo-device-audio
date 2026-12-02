@@ -26,6 +26,11 @@ pub enum Event {
         /// (`::ffff:192.168.1.42`); hosts that display it may want
         /// [`std::net::Ipv6Addr::to_ipv4_mapped`].
         peer: IpAddr,
+        /// The interface `peer` is on when it is an IPv6 link-local
+        /// address (`fe80::/10`), which does not say which link it is on;
+        /// `0` for every other address. A host that calls the sender back
+        /// must use it, or it may reach another host on another link.
+        peer_scope: u32,
     },
     /// `SET_PARAMETER volume`, in AirPlay dB (0 = full, −144 = mute). The
     /// library does not apply gain — the host maps this onto its own volume

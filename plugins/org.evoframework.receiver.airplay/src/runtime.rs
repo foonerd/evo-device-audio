@@ -213,7 +213,7 @@ pub struct RemoteBrief {
 
 /// What a streaming sender has said of itself.
 struct RemoteState {
-    peer: IpAddr,
+    peer: dacp::Peer,
     identity: Option<dacp::Identity>,
     paused: bool,
     /// The title, artist and album the sender last stated, and the cover.
@@ -439,7 +439,7 @@ fn cover_hash(data: &[u8]) -> String {
 
 /// The streaming sender, its remote control, and the track length when known.
 struct Target {
-    peer: IpAddr,
+    peer: dacp::Peer,
     identity: dacp::Identity,
     duration_ms: Option<u64>,
 }
@@ -567,7 +567,7 @@ impl ReceiverRuntime {
             },
             remote: g.remote.as_ref().map(|r| RemoteBrief {
                 device: DeviceBrief {
-                    address: canonical(r.peer),
+                    address: canonical(r.peer.ip()),
                 },
                 player: PlayerBrief {
                     status: if r.paused { "paused" } else { "playing" },
@@ -1046,7 +1046,9 @@ impl ReceiverRuntime {
                 return;
             }
             match event {
-                Event::SessionStarted { peer, .. } => {
+                Event::SessionStarted {
+                    peer, peer_scope, ..
+                } => {
                     if let Some(control) =
                         g.running.as_ref().map(|r| r.control.clone())
                     {
@@ -1058,7 +1060,7 @@ impl ReceiverRuntime {
                     }
                     g.after_session = None;
                     g.remote = Some(RemoteState {
-                        peer,
+                        peer: dacp::Peer::new(peer, peer_scope),
                         identity: None,
                         paused: false,
                         tags: Tags::default(),
@@ -1460,6 +1462,14 @@ mod tests {
         fn asked(&self) -> Vec<String> {
             self.asked.lock().unwrap().clone()
         }
+        /// How a sender is named in what was asked: its address, and the
+        /// interface when it has one (`fe80::1%3`).
+        fn named(peer: dacp::Peer) -> String {
+            match peer.scope() {
+                0 => canonical(peer.ip()),
+                scope => format!("{}%{scope}", canonical(peer.ip())),
+            }
+        }
         fn answer(&self, what: String) -> Result<(), DacpError> {
             self.asked.lock().unwrap().push(what);
             match self.fail.lock().unwrap().clone() {
@@ -1473,26 +1483,26 @@ mod tests {
     impl Dacp for FakeDacp {
         async fn command(
             &self,
-            peer: IpAddr,
+            peer: dacp::Peer,
             identity: &dacp::Identity,
             command: dacp::Command,
         ) -> Result<(), DacpError> {
             self.answer(format!(
                 "{command:?} {} {}/{}",
-                canonical(peer),
+                FakeDacp::named(peer),
                 identity.dacp_id,
                 identity.active_remote
             ))
         }
         async fn seek(
             &self,
-            peer: IpAddr,
+            peer: dacp::Peer,
             identity: &dacp::Identity,
             position_ms: u64,
         ) -> Result<(), DacpError> {
             self.answer(format!(
                 "seek {position_ms} {} {}/{}",
-                canonical(peer),
+                FakeDacp::named(peer),
                 identity.dacp_id,
                 identity.active_remote
             ))
@@ -2298,6 +2308,7 @@ mod tests {
             rate: 44_100,
             channels: 2,
             peer: "::ffff:192.168.1.10".parse().unwrap(),
+            peer_scope: 0,
         })
         .await;
         let e = r.rt.get_state().await;
@@ -2915,6 +2926,43 @@ mod tests {
         }
         assert_eq!(r.dacp.asked().len(), 5);
         s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sender_on_a_link_local_address_is_called_on_its_interface() {
+        let r = rig();
+        r.rt.enable(None).await.unwrap();
+        r.rt.on_event(Event::SessionStarted {
+            rate: 44_100,
+            channels: 2,
+            peer: "fe80::8b1:66a7:b769:b7ef".parse().unwrap(),
+            peer_scope: 3,
+        })
+        .await;
+        r.rt.on_event(Event::Remote {
+            dacp_id: DACP_ID.into(),
+            active_remote: ACTIVE_REMOTE.into(),
+        })
+        .await;
+        let j = call(
+            &r,
+            "receiver.airplay.control",
+            r#"{"v":1,"action":"pause"}"#,
+        )
+        .await
+        .unwrap();
+        // the envelope names the sender by its address, as it always did
+        assert_eq!(
+            j["state"]["remote"]["device"]["address"],
+            "fe80::8b1:66a7:b769:b7ef"
+        );
+        // and the remote control is called with the interface as well
+        assert_eq!(
+            r.dacp.asked(),
+            vec![format!(
+                "Pause fe80::8b1:66a7:b769:b7ef%3 {DACP_ID}/{ACTIVE_REMOTE}"
+            )]
+        );
     }
 
     #[tokio::test]

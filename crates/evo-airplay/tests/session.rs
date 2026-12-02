@@ -13,7 +13,7 @@
 //! sine=frequency=880:duration=3 -filter_complex amerge=inputs=2 -c:a aac
 //! -profile:a aac_low -ar 44100 -f adts`, with each ADTS header removed.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -138,7 +138,17 @@ async fn start_custom(
     password: Option<&str>,
     limiter: PairingLimiter,
 ) -> Harness {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    start_bound("127.0.0.1:0", factory, gate, password, limiter).await
+}
+
+async fn start_bound(
+    bind: &str,
+    factory: SinkFactory,
+    gate: Arc<CountingGate>,
+    password: Option<&str>,
+    limiter: PairingLimiter,
+) -> Harness {
+    let listener = TcpListener::bind(bind).await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
     let control = SessionControl::new();
@@ -710,4 +720,103 @@ async fn cancelling_the_receiver_closes_the_listener_and_every_connection() {
         gate.releases() == 1
     })
     .await;
+}
+
+/// The IPv6 link-local addresses of this host with the index of the interface
+/// each is on, as the kernel lists them (Linux only; empty elsewhere).
+fn link_local_addresses() -> Vec<(Ipv6Addr, u32)> {
+    let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let mut f = line.split_whitespace();
+            let (addr, index, _prefix, scope) =
+                (f.next()?, f.next()?, f.next()?, f.next()?);
+            if u32::from_str_radix(scope, 16).ok()? != 0x20 {
+                return None;
+            }
+            let bits = u128::from_str_radix(addr, 16).ok()?;
+            Some((Ipv6Addr::from(bits), u32::from_str_radix(index, 16).ok()?))
+        })
+        .collect()
+}
+
+/// An address of this host that a sender on the local link would use, with
+/// the receiver's port, if the host has one that can be connected to.
+async fn link_local_target(port: u16) -> Option<SocketAddrV6> {
+    for (ip, scope) in link_local_addresses() {
+        let addr = SocketAddrV6::new(ip, port, 0, scope);
+        if tokio::net::TcpStream::connect(SocketAddr::V6(addr))
+            .await
+            .is_ok()
+        {
+            return Some(addr);
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn a_sender_on_the_ipv6_link_local_address_gets_its_stream_set_up() {
+    // An Apple sender on a home network reaches the receiver by the
+    // receiver's link-local IPv6 address. Every channel the receiver opens
+    // for the session must be bound on that address *and its interface*: a
+    // link-local bind with no interface is refused by the kernel (EINVAL)
+    // and the sender is told 503.
+    let (factory, pcm) = capture();
+    let mut h = start_bound(
+        "[::]:0",
+        factory,
+        CountingGate::new(false),
+        None,
+        PairingLimiter::default(),
+    )
+    .await;
+    let Some(target) = link_local_target(h.addr.port()).await else {
+        eprintln!(
+            "SKIPPED: this host has no connectable IPv6 link-local address"
+        );
+        return;
+    };
+    let mut sender = Sender::connect(SocketAddr::V6(target), "3939")
+        .await
+        .expect("pair");
+    sender.fp_setup().await.expect("fp-setup");
+    let timing = sender.setup_event().await.expect("setup 1");
+    assert!(timing.is_ok(), "SETUP 1 over {target}: {}", timing.code());
+    // The address the sender is told its peer is on is the address it
+    // reached the receiver by, as that address is written: the interface
+    // is in the connection, not in the name.
+    let said = target.ip().to_string();
+    assert!(
+        timing
+            .body
+            .windows(said.len())
+            .any(|w| w == said.as_bytes()),
+        "the answer names {said}"
+    );
+    assert!(!timing.body.contains(&b'%'), "no interface in the address");
+    let (reply, ports) = sender.setup_stream(103, &KEY).await.expect("setup 2");
+    assert!(reply.is_ok(), "SETUP 2 over {target}: {}", reply.code());
+    let ports = ports.expect("the stream's ports were announced");
+    // the audio flows on the channels the receiver opened on that link
+    send_all(&sender, ports).await;
+    eventually("the audio is played", || {
+        pcm.lock().expect("pcm lock").len() >= THREE_SECONDS
+    })
+    .await;
+    // and the host is told which link the sender is on
+    let started = wait_event(&mut h.events, |e| {
+        matches!(e, Event::SessionStarted { .. })
+    })
+    .await;
+    let Event::SessionStarted {
+        peer, peer_scope, ..
+    } = started
+    else {
+        unreachable!()
+    };
+    assert_eq!(peer, IpAddr::V6(*target.ip()));
+    assert_eq!(peer_scope, target.scope_id());
 }

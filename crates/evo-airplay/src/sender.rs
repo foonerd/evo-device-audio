@@ -442,9 +442,11 @@ impl Sender {
         ports: StreamPorts,
         key: &[u8; 32],
     ) -> io::Result<DataChannel> {
-        let stream =
-            TcpStream::connect(SocketAddr::new(self.addr.ip(), ports.data))
-                .await?;
+        // the receiver's own address, interface included: a link-local
+        // address names no host without it
+        let mut addr = self.addr;
+        addr.set_port(ports.data);
+        let stream = TcpStream::connect(addr).await?;
         Ok(DataChannel {
             stream,
             cipher: ChaCha20Poly1305::new(Key::from_slice(key)),

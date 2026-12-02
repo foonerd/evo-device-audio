@@ -17,7 +17,7 @@
 //! Only the five fixed commands and the absolute seek below are ever sent; no
 //! part of a path comes from the network.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -83,6 +83,72 @@ impl Command {
     }
 }
 
+/// Where a sender is: its address and, for an IPv6 link-local address
+/// (`fe80::/10`), the interface it is on. A link-local address names a host
+/// only together with its interface: the same address on another link is
+/// another host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer {
+    ip: IpAddr,
+    scope: u32,
+}
+
+fn is_link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+}
+
+impl Peer {
+    /// A sender at `ip`, on interface `scope` (`0` when not known, and
+    /// ignored for an address that is not link-local). A v4-mapped address
+    /// is the IPv4 address it carries.
+    pub fn new(ip: IpAddr, scope: u32) -> Self {
+        let ip = ip.to_canonical();
+        Self {
+            ip,
+            scope: if is_link_local(ip) { scope } else { 0 },
+        }
+    }
+
+    /// The sender's address, without its interface.
+    pub fn ip(&self) -> IpAddr {
+        self.ip
+    }
+
+    /// The interface a link-local sender is on; `0` for any other.
+    pub fn scope(&self) -> u32 {
+        self.scope
+    }
+
+    /// A sender at an address that is not link-local.
+    pub fn at(ip: IpAddr) -> Self {
+        Self::new(ip, 0)
+    }
+
+    /// The sender's address as a service's address: with its interface, so
+    /// that the same address on another link is not taken for it.
+    fn of(addr: &SocketAddr) -> Self {
+        match addr {
+            SocketAddr::V6(a) => Self::new(IpAddr::V6(*a.ip()), a.scope_id()),
+            SocketAddr::V4(a) => Self::at(IpAddr::V4(*a.ip())),
+        }
+    }
+
+    /// Whether `addr` is this sender's own address: the same address, and
+    /// for a link-local address on the same interface. A link-local address
+    /// whose interface is not known on either side is nobody's.
+    pub fn is(&self, addr: &SocketAddr) -> bool {
+        let other = Self::of(addr);
+        self.ip == other.ip
+            && (!is_link_local(self.ip)
+                || (self.scope != 0 && self.scope == other.scope))
+    }
+
+    /// The interface to ask the mDNS daemon on, for a link-local sender.
+    fn interface(&self) -> Option<u32> {
+        (self.scope != 0).then_some(self.scope)
+    }
+}
+
 /// Why a command did not reach the sender, or was not taken.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DacpError {
@@ -105,8 +171,14 @@ pub enum DacpError {
 #[async_trait]
 pub trait Resolver: Send + Sync {
     /// The address and port of the DACP service of the sender with this
-    /// `DACP-ID`.
-    async fn resolve(&self, dacp_id: &str) -> Result<SocketAddr, DacpError>;
+    /// `DACP-ID`, near `peer`: the address of a link-local sender is only
+    /// meaningful on its own interface, so that is where the answer is
+    /// asked for. An IPv6 link-local answer carries its interface.
+    async fn resolve(
+        &self,
+        dacp_id: &str,
+        peer: Peer,
+    ) -> Result<SocketAddr, DacpError>;
 }
 
 /// The sender's remote control, as the receiver uses it.
@@ -115,14 +187,14 @@ pub trait Dacp: Send + Sync {
     /// Send a command to the player of the sender at `peer`.
     async fn command(
         &self,
-        peer: IpAddr,
+        peer: Peer,
         identity: &Identity,
         command: Command,
     ) -> Result<(), DacpError>;
     /// Move the sender's playback to `position_ms` into the track.
     async fn seek(
         &self,
-        peer: IpAddr,
+        peer: Peer,
         identity: &Identity,
         position_ms: u64,
     ) -> Result<(), DacpError>;
@@ -135,7 +207,7 @@ pub struct NoDacp;
 impl Dacp for NoDacp {
     async fn command(
         &self,
-        _: IpAddr,
+        _: Peer,
         _: &Identity,
         _: Command,
     ) -> Result<(), DacpError> {
@@ -143,7 +215,7 @@ impl Dacp for NoDacp {
     }
     async fn seek(
         &self,
-        _: IpAddr,
+        _: Peer,
         _: &Identity,
         _: u64,
     ) -> Result<(), DacpError> {
@@ -177,7 +249,7 @@ impl HttpDacp {
 
     async fn address(
         &self,
-        peer: IpAddr,
+        peer: Peer,
         identity: &Identity,
     ) -> Result<SocketAddr, DacpError> {
         let cached = self
@@ -190,13 +262,13 @@ impl HttpDacp {
         let addr = match cached {
             Some(a) => a,
             None => {
-                let a = self.resolver.resolve(&identity.dacp_id).await?;
+                let a = self.resolver.resolve(&identity.dacp_id, peer).await?;
                 *self.found.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some((identity.dacp_id.clone(), a));
                 a
             }
         };
-        if addr.ip().to_canonical() != peer.to_canonical() {
+        if !peer.is(&addr) {
             self.forget();
             return Err(DacpError::WrongHost);
         }
@@ -209,7 +281,7 @@ impl HttpDacp {
 
     async fn get(
         &self,
-        peer: IpAddr,
+        peer: Peer,
         identity: &Identity,
         target: &str,
     ) -> Result<(), DacpError> {
@@ -232,7 +304,7 @@ impl HttpDacp {
 impl Dacp for HttpDacp {
     async fn command(
         &self,
-        peer: IpAddr,
+        peer: Peer,
         identity: &Identity,
         command: Command,
     ) -> Result<(), DacpError> {
@@ -241,7 +313,7 @@ impl Dacp for HttpDacp {
 
     async fn seek(
         &self,
-        peer: IpAddr,
+        peer: Peer,
         identity: &Identity,
         position_ms: u64,
     ) -> Result<(), DacpError> {
@@ -263,8 +335,15 @@ async fn request(
             .await
             .map_err(|_| DacpError::Unreachable("connect timed out".into()))?
             .map_err(unreachable)?;
+    let host = match addr.ip() {
+        IpAddr::V4(ip) => format!("{ip}:{}", addr.port()),
+        // no zone in a Host header (RFC 6874): the interface is in the
+        // connection, not in the name
+        IpAddr::V6(ip) => format!("[{ip}]:{}", addr.port()),
+    };
     let head = format!(
-        "GET {target} HTTP/1.1\r\nHost: {addr}\r\nActive-Remote: {active_remote}\r\nConnection: close\r\n\r\n"
+        "GET {target} HTTP/1.1\r\nHost: {}\r\nActive-Remote: {active_remote}\r\nConnection: close\r\n\r\n",
+        host
     );
     stream
         .write_all(head.as_bytes())
@@ -325,21 +404,38 @@ impl AvahiResolver {
         }
     }
 
-    async fn resolve_name(&self, name: &str) -> Result<SocketAddr, DacpError> {
+    async fn resolve_name(
+        &self,
+        name: &str,
+        peer: Peer,
+    ) -> Result<SocketAddr, DacpError> {
         let conn = self
             .conn
             .get_or_try_init(|| async { zbus::Connection::system().await })
             .await
             .map_err(|_| DacpError::NotFound)?;
-        // interface and protocol unspecified (-1), `local`, any address
-        // protocol, no flags
+        // `local`, no flags. A link-local sender is asked for on its own
+        // interface and as an IPv6 address; any other sender on any
+        // interface, in either address protocol.
+        let (interface, aprotocol) = match peer.interface() {
+            Some(i) => (i32::try_from(i).unwrap_or(-1), 1i32),
+            None => (-1i32, -1i32),
+        };
         let reply = conn
             .call_method(
                 Some("org.freedesktop.Avahi"),
                 "/",
                 Some("org.freedesktop.Avahi.Server"),
                 "ResolveService",
-                &(-1i32, -1i32, name, "_dacp._tcp", "local", -1i32, 0u32),
+                &(
+                    interface,
+                    -1i32,
+                    name,
+                    "_dacp._tcp",
+                    "local",
+                    aprotocol,
+                    0u32,
+                ),
             )
             .await
             .map_err(|_| DacpError::NotFound)?;
@@ -347,9 +443,21 @@ impl AvahiResolver {
             .body()
             .deserialize()
             .map_err(|_| DacpError::NotFound)?;
-        let (address, port) = (resolved.7, resolved.8);
+        let (found_on, address, port) = (resolved.0, resolved.7, resolved.8);
         let ip: IpAddr = address.parse().map_err(|_| DacpError::NotFound)?;
-        Ok(SocketAddr::new(ip, port))
+        Ok(match ip {
+            // the answer names the interface it came from: a link-local
+            // address is not an address without it
+            IpAddr::V6(v6) if v6.is_unicast_link_local() => {
+                SocketAddr::V6(SocketAddrV6::new(
+                    v6,
+                    port,
+                    0,
+                    u32::try_from(found_on).unwrap_or(0),
+                ))
+            }
+            other => SocketAddr::new(other, port),
+        })
     }
 }
 
@@ -361,7 +469,11 @@ impl Default for AvahiResolver {
 
 #[async_trait]
 impl Resolver for AvahiResolver {
-    async fn resolve(&self, dacp_id: &str) -> Result<SocketAddr, DacpError> {
+    async fn resolve(
+        &self,
+        dacp_id: &str,
+        peer: Peer,
+    ) -> Result<SocketAddr, DacpError> {
         let mut names = vec![format!("iTunes_Ctrl_{dacp_id}")];
         // the sender's own spelling first, then the usual capitals
         let upper = format!("iTunes_Ctrl_{}", dacp_id.to_ascii_uppercase());
@@ -370,8 +482,11 @@ impl Resolver for AvahiResolver {
         }
         let mut last = DacpError::NotFound;
         for name in names {
-            match tokio::time::timeout(RESOLVE_BUDGET, self.resolve_name(&name))
-                .await
+            match tokio::time::timeout(
+                RESOLVE_BUDGET,
+                self.resolve_name(&name, peer),
+            )
+            .await
             {
                 Ok(Ok(a)) => return Ok(a),
                 Ok(Err(e)) => last = e,
@@ -392,6 +507,8 @@ pub(crate) mod fake {
     pub struct FixedResolver {
         pub answer: StdMutex<Result<SocketAddr, DacpError>>,
         pub asked: StdMutex<Vec<String>>,
+        /// The sender each question was asked near.
+        pub near: StdMutex<Vec<Peer>>,
     }
 
     impl FixedResolver {
@@ -399,6 +516,7 @@ pub(crate) mod fake {
             Self {
                 answer: StdMutex::new(answer),
                 asked: StdMutex::new(Vec::new()),
+                near: StdMutex::new(Vec::new()),
             }
         }
     }
@@ -408,8 +526,10 @@ pub(crate) mod fake {
         async fn resolve(
             &self,
             dacp_id: &str,
+            peer: Peer,
         ) -> Result<SocketAddr, DacpError> {
             self.asked.lock().unwrap().push(dacp_id.to_string());
+            self.near.lock().unwrap().push(peer);
             self.answer.lock().unwrap().clone()
         }
     }
@@ -446,9 +566,36 @@ pub(crate) mod fake {
             Self::start_with(204, true).await
         }
 
+        /// A service on an IPv6 link-local address of this host, on its
+        /// interface, if the host has one that can be connected to.
+        pub async fn on_link_local() -> Option<Self> {
+            let text = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
+            for line in text.lines() {
+                let mut f = line.split_whitespace();
+                let (addr, index, _prefix, scope) =
+                    (f.next()?, f.next()?, f.next()?, f.next()?);
+                if u32::from_str_radix(scope, 16).ok()? != 0x20 {
+                    continue;
+                }
+                let ip = std::net::Ipv6Addr::from(
+                    u128::from_str_radix(addr, 16).ok()?,
+                );
+                let index = u32::from_str_radix(index, 16).ok()?;
+                let bind = SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, index));
+                let service = Self::start_at(bind, 204, false).await;
+                if tokio::net::TcpStream::connect(service.addr).await.is_ok() {
+                    return Some(service);
+                }
+            }
+            None
+        }
+
         async fn start_with(status: u16, silent: bool) -> Self {
-            let listener =
-                tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            Self::start_at("127.0.0.1:0".parse().unwrap(), status, silent).await
+        }
+
+        async fn start_at(bind: SocketAddr, status: u16, silent: bool) -> Self {
+            let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
             let addr = listener.local_addr().unwrap();
             let asked = std::sync::Arc::new(StdMutex::new(Vec::new()));
             let log = asked.clone();
@@ -516,8 +663,8 @@ mod tests {
         }
     }
 
-    fn peer() -> IpAddr {
-        "127.0.0.1".parse().unwrap()
+    fn peer() -> Peer {
+        Peer::at("127.0.0.1".parse().unwrap())
     }
 
     fn dacp_for(service: &Service) -> (HttpDacp, Arc<FixedResolver>) {
@@ -601,7 +748,7 @@ mod tests {
     async fn a_service_on_any_other_address_than_the_senders_is_not_called() {
         let service = Service::start(204).await;
         let (dacp, resolver) = dacp_for(&service);
-        let stranger: IpAddr = "192.0.2.77".parse().unwrap();
+        let stranger = Peer::at("192.0.2.77".parse().unwrap());
         let err = dacp
             .command(stranger, &id(), Command::Pause)
             .await
@@ -612,7 +759,7 @@ mod tests {
         dacp.command(peer(), &id(), Command::Pause).await.unwrap();
         assert_eq!(resolver.asked.lock().unwrap().len(), 2);
         // a v4-mapped sender address is the same address
-        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        let mapped = Peer::at("::ffff:127.0.0.1".parse().unwrap());
         dacp.command(mapped, &id(), Command::Pause).await.unwrap();
     }
 
@@ -673,5 +820,79 @@ mod tests {
             dacp.command(peer(), &id(), Command::Pause).await,
             Err(DacpError::Unreachable(_))
         ));
+    }
+    #[test]
+    fn a_link_local_address_is_the_senders_only_on_the_senders_interface() {
+        let ll: std::net::Ipv6Addr =
+            "fe80::8b1:66a7:b769:b7ef".parse().unwrap();
+        let service =
+            |scope| SocketAddr::V6(SocketAddrV6::new(ll, 49152, 0, scope));
+        let sender = Peer::new(IpAddr::V6(ll), 3);
+        assert!(sender.is(&service(3)), "the same address on the same link");
+        assert!(
+            !sender.is(&service(4)),
+            "the same address on another link is another host"
+        );
+        assert!(
+            !sender.is(&service(0)),
+            "an answer that names no link is not the sender's"
+        );
+        let other: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+        assert!(!sender.is(&SocketAddr::V6(SocketAddrV6::new(other, 1, 0, 3))));
+        // a sender whose link is not known has no address to be matched by
+        let unknown = Peer::new(IpAddr::V6(ll), 0);
+        assert!(!unknown.is(&service(3)));
+        assert!(!unknown.is(&service(0)));
+        // any other address needs no link, and has none to compare
+        let global: std::net::Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let g = Peer::new(IpAddr::V6(global), 3);
+        assert!(g.is(&SocketAddr::V6(SocketAddrV6::new(global, 1, 0, 0))));
+        let v4 = Peer::at("192.168.1.10".parse().unwrap());
+        assert!(v4.is(&"192.168.1.10:80".parse().unwrap()));
+        assert!(!v4.is(&service(3)));
+    }
+
+    #[tokio::test]
+    async fn a_service_on_the_senders_address_but_another_interface_is_not_called(
+    ) {
+        let ll: std::net::Ipv6Addr =
+            "fe80::8b1:66a7:b769:b7ef".parse().unwrap();
+        let answer = SocketAddr::V6(SocketAddrV6::new(ll, 49152, 0, 9));
+        let resolver = Arc::new(FixedResolver::new(Ok(answer)));
+        let dacp = HttpDacp::new(Box::new(resolver.clone()));
+        let sender = Peer::new(IpAddr::V6(ll), 3);
+        assert_eq!(
+            dacp.command(sender, &id(), Command::Pause).await,
+            Err(DacpError::WrongHost)
+        );
+        // the daemon was asked near the sender, on the sender's interface
+        assert_eq!(*resolver.near.lock().unwrap(), vec![sender]);
+    }
+
+    #[tokio::test]
+    async fn a_sender_on_a_link_local_address_is_called_on_its_own_interface() {
+        let Some(service) = Service::on_link_local().await else {
+            eprintln!(
+                "SKIPPED: this host has no connectable IPv6 link-local address"
+            );
+            return;
+        };
+        let (dacp, _resolver) = dacp_for(&service);
+        let sender = {
+            let SocketAddr::V6(a) = service.addr else {
+                panic!("IPv6")
+            };
+            Peer::new(IpAddr::V6(*a.ip()), a.scope_id())
+        };
+        dacp.command(sender, &id(), Command::Pause).await.unwrap();
+        let asked = service.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].target, "/ctrl-int/1/pause");
+        // the same address with no interface is not the sender
+        let blind = Peer::new(sender.ip, 0);
+        assert_eq!(
+            dacp.command(blind, &id(), Command::Pause).await,
+            Err(DacpError::WrongHost)
+        );
     }
 }

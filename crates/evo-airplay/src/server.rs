@@ -39,7 +39,7 @@ use crate::info::info_plist;
 use crate::limiter::PairingLimiter;
 use crate::pairing::{Outcome, PairSetup};
 use crate::policy::{SessionControl, SessionGate, SingleSession};
-use crate::session::{Session, SetupError};
+use crate::session::{scope_of, Session, SetupError};
 use crate::sink::SinkFactory;
 use crate::tlv::{ty, Tlv};
 use crate::Config;
@@ -139,17 +139,20 @@ async fn handle_connection(
     context: Arc<Context>,
 ) -> io::Result<()> {
     stream.set_nodelay(true).ok();
-    let local_ip = stream.local_addr()?.ip();
+    let local = stream.local_addr()?;
     let (read_half, write_half) = stream.into_split();
     let mut conn = ControlConnection::new(read_half, write_half);
     let mut pair = PairSetup::new(context.config.password.as_deref());
+    // A link-local address is only an address on one link: the interface
+    // comes with it, and every socket the session binds is bound there.
     let mut session = Session::new(
-        local_ip,
+        local.ip(),
         peer.ip(),
         context.sink_factory.clone(),
         context.gate.clone(),
         context.events.clone(),
-    );
+    )
+    .with_scopes(scope_of(&local), scope_of(&peer));
     // Set once a stream is running; fires when the host ends the session.
     let mut host_end: Option<tokio::sync::oneshot::Receiver<()>> = None;
 

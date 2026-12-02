@@ -7,7 +7,7 @@
 //! milestones reported as [`Event`]s.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -75,9 +75,17 @@ pub struct Session {
     /// The address the control connection arrived on — what we bind to and
     /// report back so the sender can reach our channels.
     local_ip: IpAddr,
+    /// The interface that address is on, when it is an IPv6 link-local
+    /// address (`0` otherwise). Every socket bound on `local_ip` must carry
+    /// it: the kernel refuses a link-local bind that names no interface.
+    local_scope: u32,
     /// The address the sender connected *from*, reported to the host with
-    /// `SessionStarted` (a display shows it; nothing else uses it).
+    /// `SessionStarted` (a display shows it, and the host's call back to the
+    /// sender uses it).
     peer_ip: IpAddr,
+    /// The interface the sender's link-local address is on (`0` otherwise),
+    /// reported with it.
+    peer_scope: u32,
     tasks: Vec<JoinHandle<()>>,
     /// Captured at SETUP phase 2, for audio decrypt/decode.
     stream_key: Option<Vec<u8>>,
@@ -135,6 +143,29 @@ fn valid_active_remote(text: &str) -> bool {
     (1..=20).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The interface an address is on, when it is an IPv6 link-local address
+/// (`fe80::/10`): the address alone does not say which link it is on, so a
+/// connection's `SocketAddr` carries the interface index with it. `0` for
+/// every other address, which needs none.
+pub fn scope_of(addr: &SocketAddr) -> u32 {
+    match addr {
+        SocketAddr::V6(a) if a.ip().is_unicast_link_local() => a.scope_id(),
+        _ => 0,
+    }
+}
+
+/// `ip` and `port` as a socket address, on the interface `scope` when `ip` is
+/// an IPv6 link-local address. Binding to or connecting to such an address
+/// without its interface is refused by the kernel.
+pub fn scoped(ip: IpAddr, port: u16, scope: u32) -> SocketAddr {
+    match ip {
+        IpAddr::V6(v6) if v6.is_unicast_link_local() => {
+            SocketAddr::V6(SocketAddrV6::new(v6, port, 0, scope))
+        }
+        other => SocketAddr::new(other, port),
+    }
+}
+
 impl Session {
     pub fn new(
         local_ip: IpAddr,
@@ -145,7 +176,9 @@ impl Session {
     ) -> Session {
         Session {
             local_ip,
+            local_scope: 0,
             peer_ip,
+            peer_scope: 0,
             tasks: Vec::new(),
             stream_key: None,
             audio_format: None,
@@ -165,6 +198,20 @@ impl Session {
             flush_until_seq: Arc::new(AtomicU64::new(0)),
             track: TrackAnchor::default(),
         }
+    }
+
+    /// The interfaces the two addresses are on, for an IPv6 link-local pair
+    /// (a connection's own addresses carry them: see [`scope_of`]).
+    pub fn with_scopes(mut self, local: u32, peer: u32) -> Session {
+        self.local_scope = local;
+        self.peer_scope = peer;
+        self
+    }
+
+    /// Where a socket for this session is bound: the address the control
+    /// connection arrived on, on the interface it arrived on, any port.
+    fn bind_addr(&self) -> SocketAddr {
+        scoped(self.local_ip, 0, self.local_scope)
     }
 
     /// Report a session milestone; a host that dropped its receiver is fine.
@@ -207,8 +254,7 @@ impl Session {
             .unwrap_or("(none)");
         debug!("SETUP phase 1: timingProtocol={timing}");
 
-        let listener =
-            TcpListener::bind(SocketAddr::new(self.local_ip, 0)).await?;
+        let listener = TcpListener::bind(self.bind_addr()).await?;
         let event_port = listener.local_addr()?.port();
         debug!("SETUP phase 1: event port {event_port}");
         self.tasks.push(tokio::spawn(event_channel(listener)));
@@ -339,8 +385,7 @@ impl Session {
     /// Bind the control channel and start the buffered pipeline. Returns the
     /// data and control ports.
     async fn open_stream(&mut self) -> Result<(u16, u16), SetupError> {
-        let control =
-            UdpSocket::bind(SocketAddr::new(self.local_ip, 0)).await?;
+        let control = UdpSocket::bind(self.bind_addr()).await?;
         let control_port = control.local_addr()?.port();
         let data_port = self.start_buffered_audio().await?;
         self.stream_tasks
@@ -393,8 +438,7 @@ impl Session {
             SetupError::Unavailable(format!("AAC decoder: {e}"))
         })?;
         let sink = self.acquire_sink(rate, channels).await?;
-        let listener =
-            TcpListener::bind(SocketAddr::new(self.local_ip, 0)).await?;
+        let listener = TcpListener::bind(self.bind_addr()).await?;
         let port = listener.local_addr()?.port();
 
         // A new stream is a fresh sequence-number epoch: a boundary left over
@@ -406,6 +450,7 @@ impl Session {
             rate,
             channels,
             peer: self.peer_ip,
+            peer_scope: self.peer_scope,
         });
         // Replay metadata/artwork that arrived before the session started, so
         // they land inside it.
@@ -929,6 +974,51 @@ mod tests {
         IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))
     }
 
+    #[test]
+    fn a_link_local_address_keeps_its_interface_and_no_other_address_gets_one()
+    {
+        let ll: std::net::Ipv6Addr =
+            "fe80::8b1:66a7:b769:b7ef".parse().unwrap();
+        // what a connection's own address says about its interface
+        let on_link = SocketAddr::V6(SocketAddrV6::new(ll, 7000, 0, 3));
+        assert_eq!(scope_of(&on_link), 3);
+        let global: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let g = SocketAddr::V6(SocketAddrV6::new(global, 7000, 0, 3));
+        assert_eq!(scope_of(&g), 0, "only a link-local address needs one");
+        let v4: SocketAddr = "192.168.1.24:7000".parse().unwrap();
+        assert_eq!(scope_of(&v4), 0);
+        // what a socket is bound to
+        let bound = scoped(IpAddr::V6(ll), 0, 3);
+        let SocketAddr::V6(bound) = bound else {
+            panic!("an IPv6 address stays IPv6")
+        };
+        assert_eq!((*bound.ip(), bound.port(), bound.scope_id()), (ll, 0, 3));
+        assert_eq!(
+            scoped(IpAddr::V6(global), 0, 3),
+            SocketAddr::new(IpAddr::V6(global), 0)
+        );
+        let mapped: IpAddr = "::ffff:192.168.1.24".parse().unwrap();
+        assert_eq!(scoped(mapped, 0, 0), SocketAddr::new(mapped, 0));
+        assert_eq!(
+            scoped(v4.ip(), 9, 0),
+            SocketAddr::new(v4.ip(), 9),
+            "an IPv4 address is as it was"
+        );
+    }
+
+    #[test]
+    fn the_session_binds_on_the_interface_the_connection_arrived_on() {
+        let ll: std::net::Ipv6Addr = "fe80::1".parse().unwrap();
+        let (mut session, _events) = session();
+        session.local_ip = IpAddr::V6(ll);
+        let session = session.with_scopes(5, 6);
+        let SocketAddr::V6(addr) = session.bind_addr() else {
+            panic!("IPv6")
+        };
+        assert_eq!((addr.scope_id(), addr.port()), (5, 0));
+        assert_eq!(session.peer_scope, 6);
+    }
+
     struct TestSink;
 
     impl AudioSink for TestSink {
@@ -1002,6 +1092,7 @@ mod tests {
                 rate: 44100,
                 channels: 2,
                 peer: peer(),
+                peer_scope: 0,
             })
         );
 

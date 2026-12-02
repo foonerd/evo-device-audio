@@ -4,6 +4,22 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- AirPlay receiver 0.2.1: a sender that reaches the receiver by its IPv6
+  link-local address (`fe80::/10`, which is how an Apple device on a home
+  network commonly does) can now set a stream up. The receiver took the
+  address the control connection arrived on but not the interface it arrived
+  on, so binding the session's event, control and audio sockets on it was
+  refused by the kernel ("Invalid argument") and the sender was answered
+  `503 Service Unavailable` at its first `SETUP`. Every socket of the session
+  is now bound on that address and interface. The address told to the sender
+  for its event channel is unchanged. The remote control of such a sender is
+  asked for on its interface and is called only on the same address on the same
+  interface; the same address on another link, or a link-local address whose
+  interface is not known, is refused as another host. `evo-airplay`:
+  `Event::SessionStarted` gains `peer_scope` (the interface of a link-local
+  `peer`, `0` otherwise), and the synthetic sender's data channel connects on
+  the receiver's interface.
+
 - AirPlay receiver 0.2.0 and player 0.1.7: the Apple device is operated from the
   player. The receiver notes the sender's remote control from its requests
   (`DACP-ID` and `Active-Remote`, checked: hexadecimal and decimal digits only)
