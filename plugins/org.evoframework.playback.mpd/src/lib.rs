@@ -111,6 +111,7 @@ mod artwork_hash;
 mod asound_watcher;
 mod availability;
 mod capture;
+mod capture_art;
 mod capture_progress;
 mod config;
 mod disposition_emitter;
@@ -4201,6 +4202,10 @@ struct CapturePayload {
     artist: Option<String>,
     #[serde(default)]
     album: Option<String>,
+    /// The content hash of a cover the sender supplied, already in the asset
+    /// cache.
+    #[serde(default)]
+    artwork_hash: Option<String>,
 }
 
 impl HasPayloadVersion for CapturePayload {
@@ -4222,6 +4227,7 @@ impl CapturePayload {
         })?;
         let tags =
             capture::CaptureTags::checked(self.title, self.artist, self.album)
+                .and_then(|t| t.with_artwork_hash(self.artwork_hash))
                 .map_err(|why| {
                     PluginError::Permanent(format!("{verb:?}: {why}"))
                 })?;
@@ -7374,6 +7380,7 @@ mod tests {
         ) -> Self {
             let serial = crate::capture_progress::TEST_LOCK.lock().await;
             crate::capture_progress::clear();
+            crate::capture_art::clear();
             let model = FakeMpd::new(queue);
             let (mut plugin, mock) = loaded_plugin_with_mock(vec![
                 F4Conn::Model(model.clone()),
@@ -8082,6 +8089,180 @@ mod tests {
         assert!(
             err.to_string().contains("a live capture cannot be seeked"),
             "{err:?}"
+        );
+        rig.release().await;
+    }
+
+    // ----- the cover a live capture's sender supplied -----
+
+    const HASH: &str =
+        "4a73e517c9590079d6266ead9ccde3dacd93dc7fbf905aa5bb95cfa0f30f7d60";
+    const HASH2: &str =
+        "0000000000000000000000000000000000000000000000000000000000000001";
+
+    #[tokio::test]
+    async fn a_cover_the_sender_supplied_is_the_current_captures_artwork() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["airplay"])).await;
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        // no cover yet: the lookup by artist and album, as ever
+        let before = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        let lookup =
+            before["track"]["artwork_url"].as_str().unwrap().to_string();
+        assert!(lookup.contains("scheme=mpd-album"), "{lookup}");
+        // the receiver names the cover it put in the cache
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        let shown = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            shown["track"]["artwork_url"],
+            format!("/api/v1/audio/artwork/{HASH}")
+        );
+        assert_eq!(shown["track"]["title"], "T", "the tags are unchanged");
+        // another cover replaces it
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B", "artwork_hash": HASH2 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.call("get_now_playing", json!({ "v": 1 }))
+                .await
+                .unwrap()["track"]["artwork_url"],
+            format!("/api/v1/audio/artwork/{HASH2}")
+        );
+        // a statement without one takes it away
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.call("get_now_playing", json!({ "v": 1 }))
+                .await
+                .unwrap()["track"]["artwork_url"],
+            lookup
+        );
+        // ended and played again, it starts without
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        rig.call("end_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        let again = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert!(
+            !again["track"]["artwork_url"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(HASH),
+            "{again}"
+        );
+        // a capture played with a cover has it at once
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.call("get_now_playing", json!({ "v": 1 }))
+                .await
+                .unwrap()["track"]["artwork_url"],
+            format!("/api/v1/audio/artwork/{HASH}")
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_cover_is_a_content_hash_and_nothing_else() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["airplay"])).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        for bad in [
+            "",
+            "abc",
+            &HASH.to_uppercase(),
+            &format!("{HASH}00"),
+            &format!("../../{}", &HASH[6..]),
+            "http://evil/x.jpg",
+            &format!("{}/x", &HASH[..62]),
+        ] {
+            let err = rig
+                .call(
+                    "set_capture_tags",
+                    json!({ "v": 1, "capture": "airplay",
+                            "artwork_hash": bad }),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PluginError::Permanent(_)), "{bad:?}");
+            assert!(!err.to_string().contains("evil"), "{err}");
+        }
+        let shown = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert!(!shown["track"]["artwork_url"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("/artwork/"));
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_cover_is_for_its_own_capture_and_for_no_other_song() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["airplay"])).await;
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        {
+            let mut m = rig.model.lock().unwrap();
+            m.current = Some(0);
+        }
+        let shown = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert!(
+            !shown["track"]["artwork_url"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(HASH),
+            "{shown}"
         );
         rig.release().await;
     }

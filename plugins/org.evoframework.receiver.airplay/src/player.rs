@@ -42,6 +42,10 @@ pub struct Tags {
     pub artist: Option<String>,
     /// Track album.
     pub album: Option<String>,
+    /// The content hash (64 lowercase hexadecimal digits) of the cover the
+    /// sender supplied, once it is in the framework's asset cache; the
+    /// player shows that image for the capture.
+    pub artwork: Option<String>,
 }
 
 impl Tags {
@@ -57,7 +61,14 @@ impl Tags {
             title: tidy(title),
             artist: tidy(artist),
             album: tidy(album),
+            artwork: None,
         }
+    }
+
+    /// These tags with `artwork` as the cover.
+    pub fn with_artwork(mut self, artwork: Option<String>) -> Tags {
+        self.artwork = artwork;
+        self
     }
 
     fn payload(&self) -> Value {
@@ -70,6 +81,9 @@ impl Tags {
             if let Some(value) = value {
                 body[key] = Value::String(value.clone());
             }
+        }
+        if let Some(hash) = &self.artwork {
+            body["artwork_hash"] = Value::String(hash.clone());
         }
         body
     }
@@ -119,6 +133,15 @@ pub trait Player: Send + Sync {
     async fn set_volume(&self, volume: u8) -> Result<(), PlayerError>;
     /// Mute or unmute the device.
     async fn set_mute(&self, muted: bool) -> Result<(), PlayerError>;
+    /// Tell the player how far into its track the sender's playback is and
+    /// how long the track is, both in milliseconds, so the capture shows
+    /// them. Refused with [`PlayerError::Absent`] when the capture is no
+    /// longer in the queue.
+    async fn set_capture_progress(
+        &self,
+        elapsed_ms: u64,
+        duration_ms: u64,
+    ) -> Result<(), PlayerError>;
 }
 
 /// The player when none is wired: every call is `Unavailable`, so a stream
@@ -144,6 +167,13 @@ impl Player for NoPlayer {
         Err(none())
     }
     async fn set_mute(&self, _: bool) -> Result<(), PlayerError> {
+        Err(none())
+    }
+    async fn set_capture_progress(
+        &self,
+        _: u64,
+        _: u64,
+    ) -> Result<(), PlayerError> {
         Err(none())
     }
 }
@@ -235,6 +265,22 @@ impl Player for PeerPlayer {
         self.call("set_mute", json!({ "v": 1, "enabled": muted }))
             .await
     }
+    async fn set_capture_progress(
+        &self,
+        elapsed_ms: u64,
+        duration_ms: u64,
+    ) -> Result<(), PlayerError> {
+        self.call(
+            "set_capture_progress",
+            json!({
+                "v": 1,
+                "capture": CAPTURE,
+                "elapsed_ms": elapsed_ms,
+                "duration_ms": duration_ms,
+            }),
+        )
+        .await
+    }
 }
 
 /// A recording player for the receiver's tests.
@@ -251,6 +297,7 @@ pub(crate) mod fake {
         End,
         Volume(u8),
         Mute(bool),
+        Progress(u64, u64),
     }
 
     /// Records every call; each verb can be told to fail.
@@ -318,6 +365,14 @@ pub(crate) mod fake {
         }
         async fn set_mute(&self, muted: bool) -> Result<(), PlayerError> {
             self.record(Call::Mute(muted));
+            Ok(())
+        }
+        async fn set_capture_progress(
+            &self,
+            elapsed_ms: u64,
+            duration_ms: u64,
+        ) -> Result<(), PlayerError> {
+            self.record(Call::Progress(elapsed_ms, duration_ms));
             Ok(())
         }
     }

@@ -8,7 +8,8 @@
 //! ```text
 //! airplay_sender HOST PORT FRAMES [--password PW] [--pause] [--seek]
 //!     [--loop N] [--meta "TITLE|ARTIST|ALBUM"] [--volume DB] [--hold SECS]
-//!     [--no-teardown]
+//!     [--no-teardown] [--dacp DACP-ID/ACTIVE-REMOTE]
+//!     [--progress ELAPSED_S/TOTAL_S] [--artwork FILE]
 //! ```
 //!
 //! `--pause` pauses two seconds in for three seconds, then resumes; `--seek`
@@ -16,7 +17,10 @@
 //! frames N times over, for a stream that lasts; `--meta` and `--volume` say
 //! what the sender's display would; `--hold SECS` keeps the session open that
 //! long and reports (exit code 3) if the receiver closes the connection
-//! first; `--no-teardown` leaves without saying goodbye.
+//! first; `--no-teardown` leaves without saying goodbye. `--dacp` puts
+//! `DACP-ID` and `Active-Remote` on every request, as a sender with a remote
+//! control does; `--progress` says how far into a track of that length the
+//! sender is; `--artwork` sends a JPEG or PNG cover.
 
 use std::net::ToSocketAddrs;
 use std::time::Duration;
@@ -64,6 +68,11 @@ async fn main() -> std::io::Result<()> {
 
     let mut sender = Sender::connect(addr, password).await?;
     println!("{:<28} paired", "pair-setup");
+    if let Some((id, remote)) = value("--dacp").and_then(|v| v.split_once('/'))
+    {
+        sender.set_remote(id, remote);
+        println!("{:<28} {id}/{remote}", "remote control");
+    }
     sender.fp_setup().await?;
     step("SETUP 1", &sender.setup_event().await?)?;
     let key = [0x5au8; 32];
@@ -86,6 +95,26 @@ async fn main() -> std::io::Result<()> {
             "metadata",
             &sender.set_metadata(title, artist, album).await?,
         )?;
+    }
+    if let Some((elapsed, total)) = value("--progress").and_then(|v| {
+        let (a, b) = v.split_once('/')?;
+        Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))
+    }) {
+        step(
+            "progress",
+            &sender
+                .set_progress(0, elapsed * 44_100, total * 44_100)
+                .await?,
+        )?;
+    }
+    if let Some(file) = value("--artwork") {
+        let image = std::fs::read(file)?;
+        let kind = if file.ends_with(".png") {
+            "image/png"
+        } else {
+            "image/jpeg"
+        };
+        step("artwork", &sender.set_artwork(kind, &image).await?)?;
     }
     let mut data = sender.open_data(ports, &key).await?;
     for _ in 0..loops {

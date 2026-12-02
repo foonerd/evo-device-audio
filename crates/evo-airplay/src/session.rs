@@ -101,6 +101,10 @@ pub struct Session {
     /// `SessionStarted`, so the host only ever sees them inside a session.
     pending_metadata: Option<Event>,
     pending_artwork: Option<Event>,
+    /// The sender's remote control, from its request headers: `(DACP-ID,
+    /// Active-Remote)`. Kept for the connection and told to the host at the
+    /// start of each session on it.
+    remote: Option<(String, String)>,
     /// The tasks of the running stream (its control channel and its audio
     /// reader), ended with the stream. The event channel is not among them:
     /// it belongs to the connection, and a sender may stream again on it.
@@ -118,6 +122,17 @@ pub struct Session {
     /// `progress:` line. Shared with the playback thread, which turns it into
     /// a position that follows the audio.
     track: TrackAnchor,
+}
+
+/// A DACP identifier: one to 32 hexadecimal digits.
+fn valid_dacp_id(text: &str) -> bool {
+    (1..=32).contains(&text.len())
+        && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// An `Active-Remote` value: one to 20 decimal digits.
+fn valid_active_remote(text: &str) -> bool {
+    (1..=20).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl Session {
@@ -143,6 +158,7 @@ impl Session {
             session_active: false,
             pending_metadata: None,
             pending_artwork: None,
+            remote: None,
             stream_tasks: Vec::new(),
             player: None,
             player_control: None,
@@ -393,6 +409,12 @@ impl Session {
         });
         // Replay metadata/artwork that arrived before the session started, so
         // they land inside it.
+        if let Some((dacp_id, active_remote)) = self.remote.clone() {
+            self.send_event(Event::Remote {
+                dacp_id,
+                active_remote,
+            });
+        }
         let latched =
             [self.pending_metadata.take(), self.pending_artwork.take()];
         for event in latched.into_iter().flatten() {
@@ -597,6 +619,37 @@ impl Session {
             self.pending_artwork = Some(event);
         } else {
             self.pending_metadata = Some(event);
+        }
+    }
+
+    /// Note the headers by which a sender says where its remote control is.
+    /// A value that is not what it should be is ignored, and so is a header
+    /// without its partner: the pair is used to build a service name and a
+    /// request header, so nothing else may pass through.
+    pub fn note_remote(
+        &mut self,
+        dacp_id: Option<&str>,
+        active_remote: Option<&str>,
+    ) {
+        let (Some(dacp_id), Some(active_remote)) = (dacp_id, active_remote)
+        else {
+            return;
+        };
+        let (dacp_id, active_remote) = (dacp_id.trim(), active_remote.trim());
+        if !valid_dacp_id(dacp_id) || !valid_active_remote(active_remote) {
+            return;
+        }
+        let now = (dacp_id.to_string(), active_remote.to_string());
+        if self.remote.as_ref() == Some(&now) {
+            return;
+        }
+        self.remote = Some(now.clone());
+        // Inside a session the host is told now; before one, at its start.
+        if self.session_active {
+            self.send_event(Event::Remote {
+                dacp_id: now.0,
+                active_remote: now.1,
+            });
         }
     }
 
@@ -1020,7 +1073,98 @@ mod tests {
             Value::Array(vec![Value::Dictionary(stream)]),
         );
         let body = encode_plist(&dict).unwrap();
-        session.handle_setup(&body).await.unwrap();
+        // The host's gate is released, once a stream ends, by a thread that
+        // closes the sink first: a second stream is admitted a moment later.
+        for _ in 0..100 {
+            if session.handle_setup(&body).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the stream was never admitted");
+    }
+
+    #[tokio::test]
+    async fn the_senders_remote_is_told_at_the_start_of_each_session_and_when_it_changes(
+    ) {
+        let (mut session, mut events) = session();
+        // headers seen before the session starts are told when it does
+        session.note_remote(Some("1E2A4F0C8B97CC33"), Some("1986535575"));
+        assert!(events.try_recv().is_err(), "nothing before a session");
+        start_stream(&mut session).await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::SessionStarted { .. })
+        ));
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::Remote {
+                dacp_id: "1E2A4F0C8B97CC33".into(),
+                active_remote: "1986535575".into(),
+            })
+        );
+        // the same again says nothing; a change is told at once
+        session.note_remote(Some("1E2A4F0C8B97CC33"), Some("1986535575"));
+        assert!(events.try_recv().is_err());
+        session.note_remote(Some("1E2A4F0C8B97CC33"), Some("42"));
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::Remote {
+                dacp_id: "1E2A4F0C8B97CC33".into(),
+                active_remote: "42".into(),
+            })
+        );
+        // a second stream on the same connection is told it again
+        session.teardown();
+        assert_eq!(events.try_recv(), Ok(Event::SessionEnded));
+        start_stream(&mut session).await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::SessionStarted { .. })
+        ));
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::Remote {
+                dacp_id: "1E2A4F0C8B97CC33".into(),
+                active_remote: "42".into(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remote_that_is_not_what_it_should_be_is_not_passed_on() {
+        let (mut session, mut events) = session();
+        start_stream(&mut session).await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::SessionStarted { .. })
+        ));
+        for (id, remote) in [
+            // one without the other
+            (Some("1E2A4F0C8B97CC33"), None),
+            (None, Some("1986535575")),
+            (None, None),
+            // not hexadecimal, empty, too long, or carrying more than a name
+            (Some("zz"), Some("1")),
+            (Some(""), Some("1")),
+            (Some("1E2A4F0C8B97CC331E2A4F0C8B97CC331"), Some("1")),
+            (Some("AB CD"), Some("1")),
+            (Some("AB\r\nHost: evil"), Some("1")),
+            (Some("AB;rm"), Some("1")),
+            (Some("../../x"), Some("1")),
+            // not decimal, empty, too long
+            (Some("AB"), Some("a1")),
+            (Some("AB"), Some("")),
+            (Some("AB"), Some("123456789012345678901")),
+            (Some("AB"), Some("1\r\nX: y")),
+            (Some("AB"), Some("-1")),
+        ] {
+            session.note_remote(id, remote);
+            assert!(events.try_recv().is_err(), "{id:?} {remote:?}");
+        }
+        // and the longest good ones pass
+        session.note_remote(Some(&"F".repeat(32)), Some(&"9".repeat(20)));
+        assert!(matches!(events.try_recv(), Ok(Event::Remote { .. })));
     }
 
     #[tokio::test]

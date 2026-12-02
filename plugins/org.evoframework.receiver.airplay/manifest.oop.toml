@@ -7,7 +7,7 @@
 # nothing is registered while disabled.
 [plugin]
 name = "org.evoframework.receiver.airplay"
-version = "0.1.4"
+version = "0.2.0"
 contract = 1
 
 [target]
@@ -28,7 +28,7 @@ class = "standard"
 [prerequisites]
 evo_min_version = "0.1.12"
 os_family = "linux"
-outbound_network = false
+outbound_network = true
 filesystem_scopes = []
 
 [resources]
@@ -46,6 +46,8 @@ request_types = [
     "receiver.airplay.get_state",
     "receiver.airplay.enable",
     "receiver.airplay.disable",
+    "receiver.airplay.control",
+    "receiver.airplay.seek",
 ]
 response_budget_ms = 10000
 
@@ -53,3 +55,7 @@ response_budget_ms = 10000
 "receiver.airplay.get_state" = { kind = "none" }
 "receiver.airplay.enable" = { kind = "write", scope = "network_admin" }
 "receiver.airplay.disable" = { kind = "write", scope = "network_admin" }
+# Steering the sender's player is what the transport buttons of the player do,
+# and those carry no scope.
+"receiver.airplay.control" = { kind = "none" }
+"receiver.airplay.seek" = { kind = "none" }

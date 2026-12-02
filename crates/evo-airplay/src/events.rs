@@ -75,6 +75,20 @@ pub enum Event {
         /// The track's total length, or zero while the sender hasn't said.
         duration: std::time::Duration,
     },
+    /// Where the sender's own remote control can be reached: the `DACP-ID`
+    /// and `Active-Remote` the sender put on its requests. The sender
+    /// advertises a DACP service named `iTunes_Ctrl_<dacp_id>` on the local
+    /// network, and its requests carry `Active-Remote` as a header. Delivered
+    /// at the start of every session on the connection and again when either
+    /// value changes mid-session. Both values are checked before they get
+    /// here (`dacp_id` is 1 to 32 hexadecimal digits, `active_remote` 1 to 20
+    /// decimal digits): a sender that sends anything else has no remote.
+    Remote {
+        /// The sender's DACP identifier, as sent.
+        dacp_id: String,
+        /// The sender's `Active-Remote` value, as sent.
+        active_remote: String,
+    },
     /// `SETRATEANCHORTIME` rate gate engaged (`true`) or released. The
     /// library already gates audio delivery itself.
     Paused(bool),

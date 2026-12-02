@@ -4,6 +4,26 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- AirPlay receiver 0.2.0 and player 0.1.7: the Apple device is operated from the
+  player. The receiver notes the sender's remote control from its requests
+  (`DACP-ID` and `Active-Remote`, checked: hexadecimal and decimal digits only)
+  and, over the system message bus and the local mDNS daemon, finds the
+  sender's `iTunes_Ctrl_<DACP-ID>._dacp._tcp` service; it will call it only on
+  the address the sender's stream came from. New verbs: `receiver.airplay.control`
+  (`{ v: 1, action }`, one of `play`, `pause`, `stop`, `next`, `previous`) and
+  `receiver.airplay.seek` (`{ v: 1, position_ms }`, absolute, the sender's
+  `dacp.playingtime`). The state envelope gains an optional `remote` object
+  (`device`, `player` with `status`, `track`, `position_ms`, `controllable`,
+  `browsable`), the shape of the Bluetooth sink's. The sender's playback
+  position and track length reach the player as `set_capture_progress`
+  (restated at every check, so a pause does not let it go stale), and the cover
+  the sender supplies (JPEG or PNG, up to 2 MiB) is put in the framework's
+  asset cache and named to the player, which shows it as the current capture's
+  artwork (`set_capture_tags` gains an optional `artwork_hash`; the artwork
+  URL of a capture with a cover is `/api/v1/audio/artwork/<hash>`). The
+  receiver now declares outbound network, for the sender's remote control
+  only. Not in this change: the sender's play queue (its response format has
+  not been read from a device).
 - Bluetooth sink 0.4.0 and player 0.1.6: a capable phone is operated from the
   player. The player has a new verb, `set_capture_progress` (`{ v: 1, capture,
   elapsed_ms, duration_ms }`): while that capture is the current song,

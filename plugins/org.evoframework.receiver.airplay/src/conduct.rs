@@ -29,6 +29,8 @@ const MISSES: u32 = 5;
 pub struct Conduct {
     player: Arc<dyn Player>,
     tags: Arc<Mutex<Tags>>,
+    /// Where the sender's playback is: `(elapsed_ms, duration_ms)`.
+    progress: Arc<Mutex<Option<(u64, u64)>>>,
     levels: watch::Sender<Option<Level>>,
     muted_by_us: Arc<AtomicBool>,
     watch: JoinHandle<()>,
@@ -45,12 +47,14 @@ impl Conduct {
         every: Duration,
     ) -> Self {
         let tags = Arc::new(Mutex::new(Tags::default()));
+        let progress = Arc::new(Mutex::new(None));
         let (levels, rx) = watch::channel(None);
         let muted_by_us = Arc::new(AtomicBool::new(false));
         let watch = tokio::spawn(watch_capture(
             player.clone(),
             control,
             tags.clone(),
+            progress.clone(),
             every,
         ));
         let volume =
@@ -58,6 +62,7 @@ impl Conduct {
         Self {
             player,
             tags,
+            progress,
             levels,
             muted_by_us,
             watch,
@@ -79,6 +84,31 @@ impl Conduct {
         }
     }
 
+    /// Where the sender's playback is. The player is told at once, and again
+    /// at every check: the position stands while the sender is paused, and the
+    /// player believes a statement only while it is repeated. A track with no
+    /// length is not a position.
+    pub async fn progress(&self, elapsed_ms: u64, duration_ms: u64) {
+        if duration_ms == 0 {
+            *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        }
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((elapsed_ms, duration_ms));
+        if let Err(e) = self
+            .player
+            .set_capture_progress(elapsed_ms, duration_ms)
+            .await
+        {
+            tracing::debug!(error = %e, "the capture's progress was not set");
+        }
+    }
+
+    /// A new track: what was said of the last one's position is over.
+    pub fn forget_progress(&self) {
+        *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// End the work: take the capture out of the player, and unmute what
     /// the receiver muted. Returns once the player has been asked.
     pub async fn finish(self) {
@@ -97,6 +127,7 @@ async fn watch_capture(
     player: Arc<dyn Player>,
     control: SessionControl,
     tags: Arc<Mutex<Tags>>,
+    progress: Arc<Mutex<Option<(u64, u64)>>>,
     every: Duration,
 ) {
     let mut misses = 0u32;
@@ -104,7 +135,14 @@ async fn watch_capture(
         tokio::time::sleep(every).await;
         let latest = tags.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match player.set_capture_tags(&latest).await {
-            Ok(()) => misses = 0,
+            Ok(()) => {
+                misses = 0;
+                let said = *progress.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((elapsed, duration)) = said {
+                    let _ =
+                        player.set_capture_progress(elapsed, duration).await;
+                }
+            }
             Err(PlayerError::Absent) => {
                 tracing::info!(
                     "the player ended the capture; ending the stream"

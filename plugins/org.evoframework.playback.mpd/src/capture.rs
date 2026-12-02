@@ -69,6 +69,9 @@ pub(crate) struct CaptureTags {
     pub(crate) title: Option<String>,
     pub(crate) artist: Option<String>,
     pub(crate) album: Option<String>,
+    /// The content hash of a cover the sender supplied. Not an MPD tag: it
+    /// goes to [`crate::capture_art`].
+    pub(crate) artwork: Option<String>,
 }
 
 impl CaptureTags {
@@ -83,7 +86,27 @@ impl CaptureTags {
             title: clean("title", title)?,
             artist: clean("artist", artist)?,
             album: clean("album", album)?,
+            artwork: None,
         })
+    }
+
+    /// These tags with a cover named by its content hash. A hash that is
+    /// not 64 lowercase hexadecimal digits is refused; the reason never
+    /// repeats it.
+    pub(crate) fn with_artwork_hash(
+        mut self,
+        hash: Option<String>,
+    ) -> Result<CaptureTags, String> {
+        if let Some(h) = &hash {
+            if !crate::capture_art::is_hash(h) {
+                return Err(
+                    "artwork_hash is not a content hash (64 lowercase hexadecimal digits)"
+                        .to_string(),
+                );
+            }
+        }
+        self.artwork = hash;
+        Ok(self)
     }
 
     /// The MPD tag name and wanted value of each field.
@@ -208,7 +231,9 @@ pub(crate) async fn run(
         CaptureRequest::Play { source, tags } => {
             // A capture played again starts without what the last one said.
             crate::capture_progress::clear();
+            crate::capture_art::clear();
             let id = play(conn, source, tags).await?;
+            crate::capture_art::set(source.uri, tags.artwork.as_deref());
             Ok(CaptureOutcome { queue_id: Some(id) })
         }
         CaptureRequest::SetProgress {
@@ -224,10 +249,14 @@ pub(crate) async fn run(
         }
         CaptureRequest::SetTags { source, tags } => {
             set_tags(conn, source, tags).await?;
+            // the cover is the sender's latest statement, so its absence
+            // takes the old one away
+            crate::capture_art::set(source.uri, tags.artwork.as_deref());
             Ok(CaptureOutcome { queue_id: None })
         }
         CaptureRequest::End { source } => {
             crate::capture_progress::clear();
+            crate::capture_art::clear();
             end(conn, source).await?;
             Ok(CaptureOutcome { queue_id: None })
         }

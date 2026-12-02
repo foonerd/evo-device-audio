@@ -242,6 +242,11 @@ async fn handle_connection(
             continue;
         }
 
+        // A sender says where its remote control is on its session requests.
+        session.note_remote(
+            request.headers.get("DACP-ID"),
+            request.headers.get("Active-Remote"),
+        );
         let response = match dispatch_session(&mut session, &request).await {
             Some(response) => response,
             None => dispatch(&request, &context),

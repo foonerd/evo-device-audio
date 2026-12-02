@@ -68,6 +68,9 @@ pub struct Sender {
     dec: Decryptor,
     cseq: u32,
     addr: SocketAddr,
+    /// Headers put on every request after `set_remote`: the sender's own
+    /// remote control (`DACP-ID`, `Active-Remote`).
+    remote_headers: String,
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -209,7 +212,15 @@ impl Sender {
             dec,
             cseq: 1,
             addr,
+            remote_headers: String::new(),
         })
+    }
+
+    /// Put `DACP-ID` and `Active-Remote` on every request from now on, as a
+    /// sender with a remote control does.
+    pub fn set_remote(&mut self, dacp_id: &str, active_remote: &str) {
+        self.remote_headers =
+            format!("DACP-ID: {dacp_id}\r\nActive-Remote: {active_remote}\r\n");
     }
 
     /// Send one request on the encrypted channel and read its answer.
@@ -221,8 +232,9 @@ impl Sender {
     ) -> io::Result<Reply> {
         self.cseq += 1;
         let mut request = format!(
-            "{start}\r\nCSeq: {}\r\n{extra}Content-Length: {}\r\n\r\n",
+            "{start}\r\nCSeq: {}\r\n{}{extra}Content-Length: {}\r\n\r\n",
             self.cseq,
+            self.remote_headers,
             body.len()
         )
         .into_bytes();
@@ -355,6 +367,36 @@ impl Sender {
             "SET_PARAMETER rtsp://x/1 RTSP/1.0",
             "Content-Type: application/x-dmap-tagged\r\n",
             &dmap(b"mlit", &item),
+        )
+        .await
+    }
+
+    /// `SET_PARAMETER progress` (`text/parameters`): the RTP timestamps of
+    /// the track's start, the current position and its end.
+    pub async fn set_progress(
+        &mut self,
+        start: u32,
+        current: u32,
+        end: u32,
+    ) -> io::Result<Reply> {
+        self.request(
+            "SET_PARAMETER rtsp://x/1 RTSP/1.0",
+            "Content-Type: text/parameters\r\n",
+            format!("progress: {start}/{current}/{end}\r\n").as_bytes(),
+        )
+        .await
+    }
+
+    /// `SET_PARAMETER` cover art, with the media type as given.
+    pub async fn set_artwork(
+        &mut self,
+        content_type: &str,
+        image: &[u8],
+    ) -> io::Result<Reply> {
+        self.request(
+            "SET_PARAMETER rtsp://x/1 RTSP/1.0",
+            &format!("Content-Type: {content_type}\r\n"),
+            image,
         )
         .await
     }

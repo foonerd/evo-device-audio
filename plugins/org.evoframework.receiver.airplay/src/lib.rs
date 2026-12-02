@@ -29,6 +29,7 @@ use evo_plugin_sdk::contract::{
 use evo_plugin_sdk::Manifest;
 
 pub mod conduct;
+pub mod dacp;
 pub mod lan;
 pub mod mdns;
 pub mod player;
@@ -133,13 +134,19 @@ impl Plugin for ReceiverAirplayPlugin {
                         Arc::new(player::NoPlayer)
                     }
                 };
-            let rt = Arc::new(ReceiverRuntime::open(
-                &ctx.state_dir,
-                &ctx.credentials_dir,
-                RuntimeConfig::production(),
-                Arc::new(AvahiAdvertiser),
-                runtime::Audio::new(player, sink::production_opener()),
-            ));
+            let rt = Arc::new(
+                ReceiverRuntime::open(
+                    &ctx.state_dir,
+                    &ctx.credentials_dir,
+                    RuntimeConfig::production(),
+                    Arc::new(AvahiAdvertiser),
+                    runtime::Audio::new(player, sink::production_opener()),
+                )
+                .with_dacp(Arc::new(dacp::HttpDacp::new(Box::new(
+                    dacp::AvahiResolver::new(),
+                ))))
+                .with_assets(ctx.asset_cache.clone()),
+            );
             if let Err(e) = rt
                 .attach_subject_publisher(Arc::clone(&ctx.subject_announcer))
                 .await
@@ -238,6 +245,15 @@ mod tests {
                 resp.verb_capabilities.get("receiver.airplay.get_state"),
                 Some(VerbCapability::None)
             ));
+            for verb in ["receiver.airplay.control", "receiver.airplay.seek"] {
+                assert!(
+                    matches!(
+                        resp.verb_capabilities.get(verb),
+                        Some(VerbCapability::None)
+                    ),
+                    "{verb} carries no scope, as the player's own transport verbs"
+                );
+            }
             for verb in ["receiver.airplay.enable", "receiver.airplay.disable"]
             {
                 assert!(
@@ -253,8 +269,17 @@ mod tests {
     }
 
     #[test]
-    fn the_receiver_is_shipped_disabled_and_declares_no_outbound_network() {
-        let m = manifest();
-        assert!(!m.prerequisites.outbound_network);
+    fn the_receiver_declares_outbound_network_for_the_senders_remote_control_only(
+    ) {
+        // It calls one service: the sender's own remote control, on the
+        // sender's own address. The privileges record names that, and the
+        // code refuses any other address.
+        let oop =
+            Manifest::from_toml(include_str!("../manifest.oop.toml")).unwrap();
+        for m in [manifest(), oop] {
+            assert!(m.prerequisites.outbound_network);
+        }
+        let record = include_str!("../privileges.yaml");
+        assert!(record.contains("id: sender_remote_control"), "{record}");
     }
 }

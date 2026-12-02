@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "org-evoframework-playback-mpd"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4026,7 +4026,7 @@ dependencies = [
 
 [[package]]
 name = "org-evoframework-receiver-airplay"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
  "alsa",
  "anyhow",
@@ -4037,6 +4037,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

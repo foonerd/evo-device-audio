@@ -15,7 +15,10 @@ has_os_dependencies: true
 #     connection, plus the per-session event, control and audio ports the
 #     receiver opens while a sender is streaming;
 #   - the system message bus, to register `_airplay._tcp` and `_raop._tcp`
-#     with the local mDNS daemon and withdraw them again.
+#     with the local mDNS daemon and withdraw them again, and to ask it for
+#     the one name a streaming sender's remote control is advertised under;
+#   - one outbound TCP connection at a time, to that remote control, on the
+#     address the sender's stream came from and nowhere else.
 #
 # Peers are accepted from the local network only (RFC1918, loopback,
 # link-local, unique-local). Nothing is open and nothing is registered
@@ -31,12 +34,16 @@ capability_intent:
     access_path: system message bus
     failure_mode: the daemon being absent or refusing leaves the plugin enabled but degraded with reason `avahi_unavailable`; the listener is closed, registration is retried, and nothing is left half open. If the daemon restarts, or another device on the network is using the name, the registration is lost and made again, with the next free name after a collision.
 
+  - id: sender_remote_control
+    need: while a sender streams, ask the local mDNS daemon, over the system message bus, for the sender's remote control service (`iTunes_Ctrl_<DACP-ID>._dacp._tcp`, the identifier the sender gave) and send it HTTP requests to play, pause, stop, skip and seek the sender's player, on the sender's own address only.
+    access_path: system message bus and outbound TCP
+    failure_mode: a sender that gave no identifier, or whose service is not found, is on a different address, does not answer or refuses has no remote control; the verb is refused as an error the caller can retry, nothing else changes and the stream plays on.
   - id: loopback_substream
     need: open the reserved ALSA Loopback playback substream `hw:Loopback,0,4` for writing, and write the decoded audio of one stream to it; the player plays the capture end of the same substream.
     access_path: direct device (ALSA)
     failure_mode: a missing Loopback or a substream held by something else refuses the stream with reason `loopback_unavailable`; nothing is queued in the player; the receiver stays enabled and advertising.
   - id: player_verbs
-    need: ask the `playback.mpd` plugin, by its `audio.playback` verbs, to play, tag and end the capture, and to set the device volume and mute from the sender's volume.
+    need: ask the `playback.mpd` plugin, by its `audio.playback` verbs, to play, tag and end the capture, to say how far into its track the sender is and which cover it supplied, and to set the device volume and mute from the sender's volume.
     access_path: peer dispatch
     failure_mode: a player that is playing another capture (the Bluetooth sink's, say) refuses the stream with reason `capture_busy`, shown for a minute and shown again if a sender is refused again; a player that cannot be reached refuses it with reason `playback_refused`; a player that goes away mid-stream ends the stream; nothing is queued by a refused attempt and nothing is left half open.
 

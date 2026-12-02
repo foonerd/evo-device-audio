@@ -20,6 +20,7 @@ use evo_airplay::{
     AudioSink, Event, Receiver, SessionControl, SessionGate, SinkError,
     SinkFactory,
 };
+use evo_plugin_sdk::contract::AssetCache;
 use evo_plugin_sdk::contract::{
     ExternalAddressing, SubjectAnnouncement, SubjectAnnouncer,
 };
@@ -29,6 +30,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::conduct::Conduct;
+use crate::dacp::{self, Dacp, DacpError};
 use crate::lan::LanGate;
 use crate::mdns::{Advertiser, Loss, Registered, Registration, ServiceRecords};
 use crate::player::{Player, PlayerError, Tags};
@@ -43,11 +45,19 @@ pub const SUBJECT_SCHEME: &str = "evo.audio.receiver.airplay";
 pub const SUBJECT_VALUE: &str = "local";
 
 /// The verbs this plugin answers.
-pub const VERBS: [&str; 3] = [
+pub const VERBS: [&str; 5] = [
     "receiver.airplay.get_state",
     "receiver.airplay.enable",
     "receiver.airplay.disable",
+    "receiver.airplay.control",
+    "receiver.airplay.seek",
 ];
+
+/// The largest cover taken from a sender, in bytes.
+pub const COVER_MAX: usize = 2 * 1024 * 1024;
+
+/// The longest track a position is taken for (seven days), in milliseconds.
+pub const POSITION_MAX_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// How many alternative names are tried before the receiver reports that
 /// none is free.
@@ -134,8 +144,82 @@ pub struct Envelope {
     /// The running stream, while there is one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionInfo>,
+    /// What the sender says of its own player, while it streams. Same shape
+    /// as the Bluetooth sink's `remote`, without a volume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteBrief>,
     /// Milliseconds since the Unix epoch at the last change.
     pub last_update_at_ms: u64,
+}
+
+/// The sender, as shown beside its player.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DeviceBrief {
+    /// The sender's address.
+    pub address: String,
+}
+
+/// The track the sender says it is playing.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct TrackBrief {
+    /// Title.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Artist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    /// Album.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    /// Length in milliseconds, once the sender has said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+impl TrackBrief {
+    fn is_empty(&self) -> bool {
+        *self == TrackBrief::default()
+    }
+}
+
+/// The sender's player.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PlayerBrief {
+    /// `playing` or `paused`.
+    pub status: &'static str,
+    /// What it says it is playing.
+    #[serde(skip_serializing_if = "TrackBrief::is_empty")]
+    pub track: TrackBrief,
+    /// How far into the track it was when the sender last reported, in
+    /// milliseconds. The live number is the player's `now_playing`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<u64>,
+    /// Whether the sender said where its remote control is, so that
+    /// `control` and `seek` have somewhere to go.
+    pub controllable: bool,
+    /// Whether the sender's library can be browsed from here: never, for an
+    /// AirPlay sender.
+    pub browsable: bool,
+}
+
+/// A streaming sender and its player.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RemoteBrief {
+    /// The sender.
+    pub device: DeviceBrief,
+    /// Its player.
+    pub player: PlayerBrief,
+}
+
+/// What a streaming sender has said of itself.
+struct RemoteState {
+    peer: IpAddr,
+    identity: Option<dacp::Identity>,
+    paused: bool,
+    /// The title, artist and album the sender last stated, and the cover.
+    tags: Tags,
+    elapsed_ms: Option<u64>,
+    duration_ms: Option<u64>,
 }
 
 /// What the receiver plays through: the player it asks, and the device its
@@ -204,6 +288,8 @@ struct Inner {
     retry: Option<JoinHandle<()>>,
     /// The running stream's work with the player.
     session: Option<Conduct>,
+    /// What the streaming sender has said of its player.
+    remote: Option<RemoteState>,
     /// Why the receiver is degraded once the running stream is over.
     after_session: Option<&'static str>,
     /// Counts starts.
@@ -223,6 +309,10 @@ pub struct ReceiverRuntime {
     cfg: RuntimeConfig,
     advertiser: Arc<dyn Advertiser>,
     audio: Audio,
+    /// The sender's remote control.
+    dacp: Arc<dyn Dacp>,
+    /// Where covers are put, when the framework has one.
+    assets: Option<Arc<dyn AssetCache>>,
     inner: Mutex<Inner>,
     publisher: StdMutex<Option<Arc<dyn SubjectAnnouncer>>>,
 }
@@ -239,6 +329,10 @@ pub enum VerbError {
     /// A persisted value could not be written.
     #[error("{0}")]
     State(#[from] state::StateError),
+    /// The sender's remote control could not be reached or would not take
+    /// the command. It may take it later.
+    #[error("{0}")]
+    Remote(String),
 }
 
 fn now_ms() -> u64 {
@@ -269,6 +363,85 @@ pub fn validate_password(password: &str) -> Result<(), VerbError> {
         )));
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct ControlPayload {
+    #[serde(default)]
+    v: Option<u32>,
+    action: String,
+}
+
+#[derive(Deserialize)]
+struct SeekPayload {
+    #[serde(default)]
+    v: Option<u32>,
+    position_ms: u64,
+}
+
+fn check_version(v: Option<u32>) -> Result<(), VerbError> {
+    if v.is_some_and(|v| v != 1) {
+        return Err(VerbError::Invalid("unsupported payload version".into()));
+    }
+    Ok(())
+}
+
+/// Read the command out of a `control` payload. Nothing the payload says is
+/// repeated in an error.
+fn parse_control(payload: &[u8]) -> Result<dacp::Command, VerbError> {
+    let parsed: ControlPayload =
+        serde_json::from_slice(payload).map_err(|_| {
+            VerbError::Invalid(
+                "the payload is not a valid control request".into(),
+            )
+        })?;
+    check_version(parsed.v)?;
+    dacp::Command::parse(&parsed.action).ok_or_else(|| {
+        VerbError::Invalid(
+            "the action must be one of play, pause, stop, next, previous"
+                .into(),
+        )
+    })
+}
+
+/// Read the position out of a `seek` payload.
+fn parse_seek(payload: &[u8]) -> Result<u64, VerbError> {
+    let parsed: SeekPayload =
+        serde_json::from_slice(payload).map_err(|_| {
+            VerbError::Invalid("the payload is not a valid seek request".into())
+        })?;
+    check_version(parsed.v)?;
+    if parsed.position_ms > POSITION_MAX_MS {
+        return Err(VerbError::Invalid(
+            "the position is longer than any track".into(),
+        ));
+    }
+    Ok(parsed.position_ms)
+}
+
+/// Whether `data` begins as a JPEG or a PNG image.
+fn is_cover(data: &[u8]) -> bool {
+    data.starts_with(&[0xFF, 0xD8, 0xFF])
+        || data.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+}
+
+/// The content hash of a cover: its SHA-256 as 64 lowercase hexadecimal
+/// digits, which is how the asset cache names it.
+fn cover_hash(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    for b in Sha256::digest(data) {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// The streaming sender, its remote control, and the track length when known.
+struct Target {
+    peer: IpAddr,
+    identity: dacp::Identity,
+    duration_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -327,6 +500,8 @@ impl ReceiverRuntime {
             cfg,
             advertiser,
             audio,
+            dacp: Arc::new(dacp::NoDacp),
+            assets: None,
             inner: Mutex::new(Inner {
                 persisted,
                 password,
@@ -334,6 +509,7 @@ impl ReceiverRuntime {
                 running: None,
                 retry: None,
                 session: None,
+                remote: None,
                 after_session: None,
                 generation: 0,
                 name_attempt: 0,
@@ -341,6 +517,18 @@ impl ReceiverRuntime {
             }),
             publisher: StdMutex::new(None),
         }
+    }
+
+    /// Reach the sender's remote control with `dacp`.
+    pub fn with_dacp(mut self, dacp: Arc<dyn Dacp>) -> Self {
+        self.dacp = dacp;
+        self
+    }
+
+    /// Put covers the sender supplies in `assets`.
+    pub fn with_assets(mut self, assets: Option<Arc<dyn AssetCache>>) -> Self {
+        self.assets = assets;
+        self
     }
 
     /// The name senders show: the base name, or after a collision the base
@@ -377,6 +565,23 @@ impl ReceiverRuntime {
                 }),
                 _ => None,
             },
+            remote: g.remote.as_ref().map(|r| RemoteBrief {
+                device: DeviceBrief {
+                    address: canonical(r.peer),
+                },
+                player: PlayerBrief {
+                    status: if r.paused { "paused" } else { "playing" },
+                    track: TrackBrief {
+                        title: r.tags.title.clone(),
+                        artist: r.tags.artist.clone(),
+                        album: r.tags.album.clone(),
+                        duration_ms: r.duration_ms,
+                    },
+                    position_ms: r.elapsed_ms,
+                    controllable: r.identity.is_some(),
+                    browsable: false,
+                },
+            }),
             last_update_at_ms: now_ms(),
         }
     }
@@ -852,26 +1057,86 @@ impl ReceiverRuntime {
                         ));
                     }
                     g.after_session = None;
+                    g.remote = Some(RemoteState {
+                        peer,
+                        identity: None,
+                        paused: false,
+                        tags: Tags::default(),
+                        elapsed_ms: None,
+                        duration_ms: None,
+                    });
                     g.status = Status::Session {
                         peer: peer.to_canonical().to_string(),
                         since_ms: now_ms(),
                     };
+                }
+                Event::Remote {
+                    dacp_id,
+                    active_remote,
+                } => {
+                    if let Some(r) = g.remote.as_mut() {
+                        r.identity = Some(dacp::Identity {
+                            dacp_id,
+                            active_remote,
+                        });
+                    }
                 }
                 Event::Metadata {
                     title,
                     artist,
                     album,
                 } => {
+                    let said = Tags::from_metadata(
+                        title.as_deref(),
+                        artist.as_deref(),
+                        album.as_deref(),
+                    );
+                    let Some(r) = g.remote.as_mut() else { return };
+                    let cover = r.tags.artwork.clone();
+                    r.tags = said.with_artwork(cover);
+                    let tags = r.tags.clone();
                     if let Some(conduct) = g.session.as_ref() {
-                        conduct
-                            .tags(Tags::from_metadata(
-                                title.as_deref(),
-                                artist.as_deref(),
-                                album.as_deref(),
-                            ))
-                            .await;
+                        conduct.tags(tags).await;
                     }
+                }
+                Event::Artwork { content_type, data } => {
+                    let cover = self.take_cover(&content_type, &data).await;
+                    let Some(r) = g.remote.as_mut() else { return };
+                    if r.tags.artwork == cover {
+                        return;
+                    }
+                    r.tags.artwork = cover;
+                    let tags = r.tags.clone();
+                    if let Some(conduct) = g.session.as_ref() {
+                        conduct.tags(tags).await;
+                    }
+                    // a cover is not part of the state shown
                     return;
+                }
+                Event::Progress { elapsed, duration } => {
+                    let (elapsed_ms, duration_ms) = (
+                        u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+                    );
+                    if let Some(conduct) = g.session.as_ref() {
+                        conduct.progress(elapsed_ms, duration_ms).await;
+                    }
+                    let Some(r) = g.remote.as_mut() else { return };
+                    r.elapsed_ms = Some(elapsed_ms);
+                    let length = (duration_ms > 0).then_some(duration_ms);
+                    if r.duration_ms == length {
+                        // the position moves every second: it is told only
+                        // with a change of length
+                        return;
+                    }
+                    r.duration_ms = length;
+                }
+                Event::Paused(paused) => {
+                    let Some(r) = g.remote.as_mut() else { return };
+                    if r.paused == paused {
+                        return;
+                    }
+                    r.paused = paused;
                 }
                 Event::Volume { db } => {
                     if let Some(conduct) = g.session.as_ref() {
@@ -881,6 +1146,7 @@ impl ReceiverRuntime {
                 }
                 Event::SessionEnded => {
                     ended = g.session.take();
+                    g.remote = None;
                     if matches!(g.status, Status::Session { .. }) {
                         g.status = match g.after_session.take() {
                             Some(reason) => Status::Degraded(reason.into()),
@@ -1000,6 +1266,91 @@ impl ReceiverRuntime {
         Ok(env)
     }
 
+    /// A cover the sender supplied, put in the asset cache: its content
+    /// hash, or `None` when the sender cleared it, sent something that is not
+    /// a JPEG or PNG image, or sent too much, or when there is no cache.
+    async fn take_cover(
+        &self,
+        content_type: &str,
+        data: &[u8],
+    ) -> Option<String> {
+        if data.is_empty() || content_type.eq_ignore_ascii_case("image/none") {
+            return None;
+        }
+        if data.len() > COVER_MAX || !is_cover(data) {
+            tracing::debug!(
+                bytes = data.len(),
+                "a cover that is too large or not a JPEG or PNG image was ignored"
+            );
+            return None;
+        }
+        let assets = self.assets.as_ref()?;
+        let hash = cover_hash(data);
+        match assets.put(&hash, data.to_vec()).await {
+            Ok(()) => Some(hash),
+            Err(e) => {
+                tracing::warn!(error = %e, "the cover was not stored");
+                None
+            }
+        }
+    }
+
+    /// The streaming sender and its remote control, if it has one.
+    async fn remote_target(&self) -> Result<Target, VerbError> {
+        let g = self.inner.lock().await;
+        let Some(r) = g.remote.as_ref() else {
+            return Err(VerbError::Invalid(
+                "no sender is streaming to this receiver".into(),
+            ));
+        };
+        let Some(identity) = r.identity.clone() else {
+            return Err(VerbError::Invalid(
+                "this sender has not said where its remote control is".into(),
+            ));
+        };
+        Ok(Target {
+            peer: r.peer,
+            identity,
+            duration_ms: r.duration_ms,
+        })
+    }
+
+    fn dacp_failed(e: DacpError) -> VerbError {
+        match e {
+            DacpError::WrongHost => VerbError::Invalid(e.to_string()),
+            other => VerbError::Remote(other.to_string()),
+        }
+    }
+
+    /// Send a command to the streaming sender's player.
+    pub async fn control(
+        &self,
+        command: dacp::Command,
+    ) -> Result<Envelope, VerbError> {
+        let target = self.remote_target().await?;
+        // no lock is held while the sender is asked
+        self.dacp
+            .command(target.peer, &target.identity, command)
+            .await
+            .map_err(Self::dacp_failed)?;
+        Ok(self.get_state().await)
+    }
+
+    /// Move the streaming sender's playback to `position_ms` into the track.
+    pub async fn seek(&self, position_ms: u64) -> Result<Envelope, VerbError> {
+        let target = self.remote_target().await?;
+        if target.duration_ms.is_some_and(|d| position_ms > d) {
+            return Err(VerbError::Invalid(
+                "that is past the end of the track".into(),
+            ));
+        }
+        self.dacp
+            .seek(target.peer, &target.identity, position_ms)
+            .await
+            .map_err(Self::dacp_failed)?;
+        Ok(self.get_state().await)
+    }
+
     /// Answer one verb with its payload.
     pub async fn dispatch_verb(
         self: &Arc<Self>,
@@ -1012,6 +1363,10 @@ impl ReceiverRuntime {
                 self.enable(parse_enable(payload)?).await?
             }
             "receiver.airplay.disable" => self.disable().await?,
+            "receiver.airplay.control" => {
+                self.control(parse_control(payload)?).await?
+            }
+            "receiver.airplay.seek" => self.seek(parse_seek(payload)?).await?,
             other => return Err(VerbError::Unknown(other.to_string())),
         };
         Ok(
@@ -1093,11 +1448,162 @@ mod tests {
         }
     }
 
+    /// The sender's remote control, as a test has it: every request is
+    /// recorded, and it can be told to fail.
+    #[derive(Default)]
+    struct FakeDacp {
+        asked: TestMutex<Vec<String>>,
+        fail: TestMutex<Option<DacpError>>,
+    }
+
+    impl FakeDacp {
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+        fn answer(&self, what: String) -> Result<(), DacpError> {
+            self.asked.lock().unwrap().push(what);
+            match self.fail.lock().unwrap().clone() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Dacp for FakeDacp {
+        async fn command(
+            &self,
+            peer: IpAddr,
+            identity: &dacp::Identity,
+            command: dacp::Command,
+        ) -> Result<(), DacpError> {
+            self.answer(format!(
+                "{command:?} {} {}/{}",
+                canonical(peer),
+                identity.dacp_id,
+                identity.active_remote
+            ))
+        }
+        async fn seek(
+            &self,
+            peer: IpAddr,
+            identity: &dacp::Identity,
+            position_ms: u64,
+        ) -> Result<(), DacpError> {
+            self.answer(format!(
+                "seek {position_ms} {} {}/{}",
+                canonical(peer),
+                identity.dacp_id,
+                identity.active_remote
+            ))
+        }
+    }
+
+    /// The framework's asset cache: content-addressed, and it refuses bytes
+    /// that do not hash to the name they are put under.
+    #[derive(Default)]
+    struct FakeAssets {
+        held: TestMutex<std::collections::HashMap<String, Vec<u8>>>,
+    }
+
+    impl evo_plugin_sdk::contract::AssetCache for FakeAssets {
+        fn get<'a>(
+            &'a self,
+            hash: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Option<Vec<u8>>,
+                            evo_plugin_sdk::contract::AssetCacheError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(
+                async move { Ok(self.held.lock().unwrap().get(hash).cloned()) },
+            )
+        }
+        fn put<'a>(
+            &'a self,
+            hash: &'a str,
+            bytes: Vec<u8>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            (),
+                            evo_plugin_sdk::contract::AssetCacheError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let actual = cover_hash(&bytes);
+                if actual != hash {
+                    return Err(
+                        evo_plugin_sdk::contract::AssetCacheError::HashMismatch {
+                            expected: hash.to_string(),
+                            actual,
+                        },
+                    );
+                }
+                self.held.lock().unwrap().insert(hash.to_string(), bytes);
+                Ok(())
+            })
+        }
+        fn get_or_fetch<'a>(
+            &'a self,
+            hash: &'a str,
+            _: Box<dyn evo_plugin_sdk::contract::AssetFetcher + Send + 'static>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Vec<u8>,
+                            evo_plugin_sdk::contract::AssetCacheError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                self.held.lock().unwrap().get(hash).cloned().ok_or_else(|| {
+                    evo_plugin_sdk::contract::AssetCacheError::Io(
+                        std::io::Error::other("miss"),
+                    )
+                })
+            })
+        }
+        fn delete<'a>(
+            &'a self,
+            hash: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            bool,
+                            evo_plugin_sdk::contract::AssetCacheError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(self.held.lock().unwrap().remove(hash).is_some())
+            })
+        }
+    }
+
     struct Rig {
         rt: Arc<ReceiverRuntime>,
         adv: Arc<FakeAdvertiser>,
         player: Arc<crate::player::fake::FakePlayer>,
         opener: Arc<crate::sink::fake::FakeOpener>,
+        dacp: Arc<FakeDacp>,
+        assets: Arc<FakeAssets>,
         state: tempfile::TempDir,
         creds: tempfile::TempDir,
     }
@@ -1118,18 +1624,26 @@ mod tests {
         let adv = Arc::new(FakeAdvertiser::default());
         let player = crate::player::fake::FakePlayer::new();
         let opener = Arc::new(crate::sink::fake::FakeOpener::default());
-        let rt = Arc::new(ReceiverRuntime::open(
-            state.path(),
-            creds.path(),
-            cfg(preferred_port),
-            adv.clone(),
-            Audio::new(player.clone(), opener.clone()),
-        ));
+        let dacp = Arc::new(FakeDacp::default());
+        let assets = Arc::new(FakeAssets::default());
+        let rt = Arc::new(
+            ReceiverRuntime::open(
+                state.path(),
+                creds.path(),
+                cfg(preferred_port),
+                adv.clone(),
+                Audio::new(player.clone(), opener.clone()),
+            )
+            .with_dacp(dacp.clone())
+            .with_assets(Some(assets.clone())),
+        );
         Rig {
             rt,
             adv,
             player,
             opener,
+            dacp,
+            assets,
             state,
             creds,
         }
@@ -2067,5 +2581,482 @@ mod tests {
         assert_eq!(r.adv.published.lock().unwrap().len(), published);
         assert_eq!(r.rt.get_state().await.friendly_name, "Test receiver");
         assert_eq!(live(&r), 1);
+    }
+
+    // ----- the sender's player and remote control -----
+
+    const DACP_ID: &str = "1E2A4F0C8B97CC33";
+    const ACTIVE_REMOTE: &str = "1986535575";
+
+    /// A JPEG-looking cover of `n` filler bytes.
+    fn jpeg(n: usize) -> Vec<u8> {
+        let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0];
+        v.extend(std::iter::repeat(0x5A).take(n));
+        v
+    }
+
+    /// Begin a stream and wait until the session is shown.
+    async fn streaming(r: &Rig, remote: bool) -> Sender {
+        let e = r.rt.enable(None).await.unwrap();
+        let (mut s, reply, _) = begin(e.port).await;
+        assert_eq!(reply.code(), 200, "{}", reply.status);
+        if remote {
+            s.set_remote(DACP_ID, ACTIVE_REMOTE);
+            // any request carries the headers
+            s.set_volume(-20.0).await.unwrap();
+        }
+        eventually("a session", || {
+            r.rt.inner
+                .try_lock()
+                .is_ok_and(|g| matches!(g.status, Status::Session { .. }))
+        })
+        .await;
+        s
+    }
+
+    async fn remote_of(r: &Rig) -> serde_json::Value {
+        serde_json::to_value(r.rt.get_state().await).unwrap()["remote"].clone()
+    }
+
+    async fn call(
+        r: &Rig,
+        verb: &str,
+        body: &str,
+    ) -> Result<serde_json::Value, VerbError> {
+        let out = r.rt.dispatch_verb(verb, body.as_bytes()).await?;
+        Ok(serde_json::from_slice(&out).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_streaming_sender_and_its_player_are_shown() {
+        let r = rig();
+        let e = r.rt.enable(None).await.unwrap();
+        assert!(serde_json::to_value(&e).unwrap().get("remote").is_none());
+        let mut s = streaming(&r, true).await;
+        s.set_metadata("A Song", "A Band", "A Disc").await.unwrap();
+        // 5 s into a 200 s track, at 44.1 kHz
+        s.set_progress(0, 5 * 44_100, 200 * 44_100).await.unwrap();
+        eventually("the player is shown", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote.as_ref().is_some_and(|x| {
+                    x.duration_ms == Some(200_000)
+                        && x.tags.title.as_deref() == Some("A Song")
+                })
+            })
+        })
+        .await;
+        let rem = remote_of(&r).await;
+        assert_eq!(rem["device"]["address"], "127.0.0.1");
+        assert_eq!(rem["player"]["status"], "playing");
+        assert_eq!(rem["player"]["controllable"], true);
+        assert_eq!(rem["player"]["browsable"], false);
+        assert_eq!(rem["player"]["track"]["title"], "A Song");
+        assert_eq!(rem["player"]["track"]["artist"], "A Band");
+        assert_eq!(rem["player"]["track"]["album"], "A Disc");
+        assert_eq!(rem["player"]["track"]["duration_ms"], 200_000);
+        assert!(rem["player"]["position_ms"].as_u64().is_some());
+        // the session over, there is no remote
+        s.teardown().await.unwrap();
+        eventually("the session is over", || {
+            r.rt.inner
+                .try_lock()
+                .is_ok_and(|g| g.status == Status::Advertising)
+        })
+        .await;
+        assert!(remote_of(&r).await.is_null());
+    }
+
+    #[tokio::test]
+    async fn a_sender_with_no_remote_control_is_streaming_and_not_controllable()
+    {
+        let r = rig();
+        let mut s = streaming(&r, false).await;
+        s.set_metadata("T", "A", "B").await.unwrap();
+        eventually("the track is shown", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote
+                    .as_ref()
+                    .is_some_and(|x| x.tags.title.as_deref() == Some("T"))
+            })
+        })
+        .await;
+        assert_eq!(remote_of(&r).await["player"]["controllable"], false);
+        for (verb, body) in [
+            ("receiver.airplay.control", r#"{"v":1,"action":"pause"}"#),
+            ("receiver.airplay.seek", r#"{"v":1,"position_ms":1000}"#),
+        ] {
+            assert!(matches!(
+                call(&r, verb, body).await,
+                Err(VerbError::Invalid(_))
+            ));
+        }
+        assert!(r.dacp.asked().is_empty(), "nothing was sent");
+        s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pause_the_sender_makes_is_shown() {
+        let r = rig();
+        let mut s = streaming(&r, true).await;
+        s.set_rate(0, 0).await.unwrap();
+        eventually("paused", || {
+            r.rt.inner
+                .try_lock()
+                .is_ok_and(|g| g.remote.as_ref().is_some_and(|x| x.paused))
+        })
+        .await;
+        assert_eq!(remote_of(&r).await["player"]["status"], "paused");
+        s.set_rate(1, 0).await.unwrap();
+        eventually("playing again", || {
+            r.rt.inner
+                .try_lock()
+                .is_ok_and(|g| g.remote.as_ref().is_some_and(|x| !x.paused))
+        })
+        .await;
+        assert_eq!(remote_of(&r).await["player"]["status"], "playing");
+        s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_player_is_told_where_the_sender_is_and_told_again_while_it_stands(
+    ) {
+        use crate::player::fake::Call;
+        let r = rig();
+        let mut s = streaming(&r, true).await;
+        s.set_progress(0, 5 * 44_100, 200 * 44_100).await.unwrap();
+        eventually("the player is told", || {
+            r.player.calls().contains(&Call::Progress(5_000, 200_000))
+        })
+        .await;
+        let n = r
+            .player
+            .count(|c| matches!(c, Call::Progress(5_000, 200_000)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            r.player
+                .count(|c| matches!(c, Call::Progress(5_000, 200_000)))
+                > n,
+            "restated at every check, so a pause does not let it go stale"
+        );
+        s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_track_with_no_length_is_not_a_position() {
+        use crate::player::fake::Call;
+        let r = rig();
+        let mut s = streaming(&r, true).await;
+        // end == start: the sender has not said how long the track is
+        s.set_progress(1000, 1000 + 44_100, 1000).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !r.player
+                .calls()
+                .iter()
+                .any(|c| matches!(c, Call::Progress(..))),
+            "{:?}",
+            r.player.calls()
+        );
+        s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cover_the_sender_supplies_is_stored_and_named_to_the_player() {
+        use crate::player::fake::Call;
+        let r = rig();
+        let mut s = streaming(&r, true).await;
+        s.set_metadata("A Song", "A Band", "A Disc").await.unwrap();
+        let image = jpeg(5000);
+        let hash = cover_hash(&image);
+        assert_eq!(hash.len(), 64);
+        s.set_artwork("image/jpeg", &image).await.unwrap();
+        eventually("the cover is named to the player", || {
+            r.player.calls().iter().any(|c| {
+                matches!(c,
+                Call::Tags(t) if t.artwork.as_deref() == Some(hash.as_str())
+                    && t.title.as_deref() == Some("A Song"))
+            })
+        })
+        .await;
+        // it is in the cache, under the name of its own bytes
+        assert_eq!(r.assets.held.lock().unwrap().get(&hash), Some(&image));
+        // a new statement about the track keeps the cover
+        s.set_metadata("Next Song", "A Band", "A Disc")
+            .await
+            .unwrap();
+        eventually("the new title carries the cover", || {
+            r.player.calls().iter().any(|c| {
+                matches!(c,
+                Call::Tags(t) if t.artwork.as_deref() == Some(hash.as_str())
+                    && t.title.as_deref() == Some("Next Song"))
+            })
+        })
+        .await;
+        // the sender clears it
+        s.set_artwork("image/none", b"").await.unwrap();
+        eventually("the cover is cleared", || {
+            r.player.calls().iter().rev().take(3).any(|c| {
+                matches!(c,
+                Call::Tags(t) if t.artwork.is_none()
+                    && t.title.as_deref() == Some("Next Song"))
+            })
+        })
+        .await;
+        s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_png_is_a_cover_and_nothing_else_that_calls_itself_one_is() {
+        use crate::player::fake::Call;
+        let r = rig();
+        let mut s = streaming(&r, true).await;
+        let png = [
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A][..],
+            &[1; 64],
+        ]
+        .concat();
+        s.set_artwork("image/png", &png).await.unwrap();
+        let hash = cover_hash(&png);
+        eventually("the png is named", || {
+            r.player.calls().iter().any(|c| {
+                matches!(c,
+                Call::Tags(t) if t.artwork.as_deref() == Some(hash.as_str()))
+            })
+        })
+        .await;
+        let held = r.assets.held.lock().unwrap().len();
+        // not an image in spite of its name, too large, and text
+        for (ct, body) in [
+            ("image/jpeg", b"<html>not an image</html>".to_vec()),
+            ("image/jpeg", jpeg(COVER_MAX)),
+            ("image/png", b"\x89PNG".to_vec()),
+        ] {
+            s.set_artwork(ct, &body).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            r.assets.held.lock().unwrap().len(),
+            held,
+            "nothing more was stored"
+        );
+        // and each of those left the cover as the sender then stated it:
+        // none
+        assert!(
+            r.player.calls().iter().rev().take(3).any(|c| matches!(c,
+                Call::Tags(t) if t.artwork.is_none())),
+            "{:?}",
+            r.player.calls()
+        );
+        s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_an_asset_cache_a_cover_is_ignored_and_the_stream_goes_on()
+    {
+        use crate::player::fake::Call;
+        let state = tempfile::tempdir().unwrap();
+        let creds = tempfile::tempdir().unwrap();
+        let player = crate::player::fake::FakePlayer::new();
+        let rt = Arc::new(ReceiverRuntime::open(
+            state.path(),
+            creds.path(),
+            cfg(0),
+            Arc::new(FakeAdvertiser::default()),
+            Audio::new(
+                player.clone(),
+                Arc::new(crate::sink::fake::FakeOpener::default()),
+            ),
+        ));
+        let e = rt.enable(None).await.unwrap();
+        let (mut s, _, _) = begin(e.port).await;
+        s.set_metadata("T", "A", "B").await.unwrap();
+        s.set_artwork("image/jpeg", &jpeg(100)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(player.calls().iter().any(|c| matches!(c,
+            Call::Tags(t) if t.title.as_deref() == Some("T"))));
+        assert!(!player.calls().iter().any(|c| matches!(c,
+            Call::Tags(t) if t.artwork.is_some())));
+        s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_command_reaches_the_senders_remote_control() {
+        let r = rig();
+        let mut s = streaming(&r, true).await;
+        for (word, want) in [
+            ("play", "Play"),
+            ("pause", "Pause"),
+            ("stop", "Stop"),
+            ("next", "Next"),
+            ("previous", "Previous"),
+        ] {
+            eventually("the sender's remote is known", || {
+                r.rt.inner.try_lock().is_ok_and(|g| {
+                    g.remote.as_ref().is_some_and(|x| x.identity.is_some())
+                })
+            })
+            .await;
+            let j = call(
+                &r,
+                "receiver.airplay.control",
+                &format!(r#"{{"v":1,"action":"{word}"}}"#),
+            )
+            .await
+            .unwrap();
+            assert_eq!(j["v"], 1);
+            assert_eq!(j["state"]["remote"]["device"]["address"], "127.0.0.1");
+            assert_eq!(
+                r.dacp.asked().last().map(String::as_str),
+                Some(
+                    format!("{want} 127.0.0.1 {DACP_ID}/{ACTIVE_REMOTE}")
+                        .as_str()
+                )
+            );
+        }
+        assert_eq!(r.dacp.asked().len(), 5);
+        s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_seek_is_an_absolute_position_inside_the_track() {
+        let r = rig();
+        let mut s = streaming(&r, true).await;
+        eventually("the sender's remote is known", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote.as_ref().is_some_and(|x| x.identity.is_some())
+            })
+        })
+        .await;
+        // no length known yet: any position within seven days goes
+        call(
+            &r,
+            "receiver.airplay.seek",
+            r#"{"v":1,"position_ms":61500}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r.dacp.asked().last().map(String::as_str),
+            Some(
+                format!("seek 61500 127.0.0.1 {DACP_ID}/{ACTIVE_REMOTE}")
+                    .as_str()
+            )
+        );
+        s.set_progress(0, 5 * 44_100, 200 * 44_100).await.unwrap();
+        eventually("the length is known", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote
+                    .as_ref()
+                    .is_some_and(|x| x.duration_ms == Some(200_000))
+            })
+        })
+        .await;
+        call(
+            &r,
+            "receiver.airplay.seek",
+            r#"{"v":1,"position_ms":200000}"#,
+        )
+        .await
+        .unwrap();
+        let n = r.dacp.asked().len();
+        for bad in [
+            r#"{"v":1,"position_ms":200001}"#,
+            r#"{"v":1,"position_ms":604800001}"#,
+            r#"{"v":1,"position_ms":-1}"#,
+            r#"{"v":1,"position_ms":"soon"}"#,
+            r#"{"v":1}"#,
+            r#"{"v":2,"position_ms":10}"#,
+            "",
+        ] {
+            assert!(
+                matches!(
+                    call(&r, "receiver.airplay.seek", bad).await,
+                    Err(VerbError::Invalid(_))
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(r.dacp.asked().len(), n, "nothing more was sent");
+        s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_verbs_refuse_with_nobody_streaming_and_bad_payloads_are_not_echoed(
+    ) {
+        let r = rig();
+        r.rt.enable(None).await.unwrap();
+        for (verb, body) in [
+            ("receiver.airplay.control", r#"{"v":1,"action":"play"}"#),
+            ("receiver.airplay.seek", r#"{"v":1,"position_ms":10}"#),
+        ] {
+            assert!(matches!(
+                call(&r, verb, body).await,
+                Err(VerbError::Invalid(_))
+            ));
+        }
+        let mut s = streaming(&r, true).await;
+        eventually("the sender's remote is known", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote.as_ref().is_some_and(|x| x.identity.is_some())
+            })
+        })
+        .await;
+        for bad in [
+            r#"{"v":1,"action":"rm -rf SECRETWORD"}"#,
+            r#"{"v":1}"#,
+            r#"{"v":1,"action":"seek"}"#,
+            r#"{"v":1,"action":"PLAY"}"#,
+            r#"{"v":1,"action":"playpause"}"#,
+            r#"{"v":2,"action":"play"}"#,
+            "not json SECRETWORD",
+            "",
+        ] {
+            match call(&r, "receiver.airplay.control", bad).await {
+                Err(VerbError::Invalid(t)) => {
+                    assert!(!t.contains("SECRETWORD"), "{t}")
+                }
+                other => panic!("{bad}: {other:?}"),
+            }
+        }
+        assert!(r.dacp.asked().is_empty());
+        s.teardown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_remote_control_that_cannot_be_reached_is_a_retry_and_one_on_another_host_a_refusal(
+    ) {
+        let r = rig();
+        let mut s = streaming(&r, true).await;
+        eventually("the sender's remote is known", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote.as_ref().is_some_and(|x| x.identity.is_some())
+            })
+        })
+        .await;
+        for e in [
+            DacpError::NotFound,
+            DacpError::Unreachable("away".into()),
+            DacpError::Refused(404),
+        ] {
+            *r.dacp.fail.lock().unwrap() = Some(e);
+            assert!(matches!(
+                call(
+                    &r,
+                    "receiver.airplay.control",
+                    r#"{"v":1,"action":"play"}"#
+                )
+                .await,
+                Err(VerbError::Remote(_))
+            ));
+        }
+        *r.dacp.fail.lock().unwrap() = Some(DacpError::WrongHost);
+        assert!(matches!(
+            call(&r, "receiver.airplay.control", r#"{"v":1,"action":"play"}"#)
+                .await,
+            Err(VerbError::Invalid(_))
+        ));
+        // the stream is untouched by any of it
+        assert!(matches!(r.rt.get_state().await.state, "session"));
+        s.teardown().await.unwrap();
     }
 }
