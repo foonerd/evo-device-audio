@@ -358,6 +358,13 @@ async fn dispatch_session(
             session.set_rate_anchor(&request.body);
             Some(Response::ok(proto))
         }
+        // The realtime flush: drop what is queued before the timestamp the
+        // sender names. Only a realtime stream answers it; anything else
+        // gets the stateless answer, as before.
+        "FLUSH" if session.is_realtime() => {
+            session.flush_realtime(request.headers.get("RTP-Info"));
+            Some(Response::ok(proto))
+        }
         // Seek/skip: drop buffered audio.
         "FLUSHBUFFERED" => {
             session.flush(&request.body);

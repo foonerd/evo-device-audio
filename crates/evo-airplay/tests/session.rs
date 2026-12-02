@@ -913,3 +913,259 @@ async fn a_realtime_stream_of_another_format_is_refused_with_a_400() {
     assert!(ports.is_none());
     assert_eq!(gate.admits(), 0, "nothing was admitted");
 }
+
+/// A sink that takes nothing until it is let go, then keeps everything it is
+/// given: audio queues up behind it, as it does behind a slow device.
+struct GatedSink {
+    open: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    pcm: Arc<Mutex<Vec<i16>>>,
+}
+
+impl AudioSink for GatedSink {
+    fn write(&mut self, pcm: &[i16]) {
+        while !self.open.load(Ordering::Acquire) {
+            if self.stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.pcm.lock().expect("pcm lock").extend_from_slice(pcm);
+    }
+    fn flush(&mut self) {}
+    fn stop_signal(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.stop.clone())
+    }
+}
+
+/// A factory whose sinks are gated by the returned switch.
+fn gated() -> (SinkFactory, Arc<AtomicBool>, Arc<Mutex<Vec<i16>>>) {
+    let open = Arc::new(AtomicBool::new(false));
+    let pcm = Arc::new(Mutex::new(Vec::new()));
+    let (o, p) = (open.clone(), pcm.clone());
+    let factory: SinkFactory = Arc::new(move |_, _| {
+        Ok(Box::new(GatedSink {
+            open: o.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+            pcm: p.clone(),
+        }))
+    });
+    (factory, open, pcm)
+}
+
+/// The RTP timestamp the synthetic sender gives packet `seq`.
+fn realtime_timestamp(seq: u32) -> u32 {
+    1_000_000u32.wrapping_add(seq * 352)
+}
+
+/// The PCM fixture packets `from..to` come out as: played through a server of
+/// their own, with nothing flushed.
+async fn alac_pcm(from: usize, to: usize) -> Vec<i16> {
+    let frames = include_bytes!("data/tone_lr_alac.frames");
+    let frames = parse_frames(frames);
+    let (factory, pcm) = capture();
+    let h = start(factory, CountingGate::new(false)).await;
+    let (sender, reply, ports) = begin_realtime(h.addr).await;
+    assert!(reply.is_ok(), "SETUP: {}", reply.status);
+    let mut channel = sender
+        .open_realtime(ports.expect("ports"), &KEY)
+        .await
+        .expect("open");
+    for frame in &frames[from..to] {
+        channel.send_frame(frame).await.expect("send");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let want = (to - from) * 352 * 2;
+    eventually("the reference audio", || {
+        pcm.lock().expect("pcm").len() >= want
+    })
+    .await;
+    let heard = pcm.lock().expect("pcm").clone();
+    heard
+}
+
+#[tokio::test]
+async fn a_plain_flush_on_a_realtime_stream_drops_the_queued_audio_and_the_stream_plays_on(
+) {
+    let frames = include_bytes!("data/tone_lr_alac.frames");
+    let frames = parse_frames(frames);
+    let (factory, open, pcm) = gated();
+    let gate = CountingGate::new(false);
+    let h = start(factory, gate.clone()).await;
+    let (mut sender, reply, ports) = begin_realtime(h.addr).await;
+    assert!(reply.is_ok(), "SETUP: {}", reply.status);
+    assert!(sender.record().await.expect("record").is_ok());
+    let mut channel = sender
+        .open_realtime(ports.expect("ports"), &KEY)
+        .await
+        .expect("open");
+
+    // forty packets queue up behind the sink, which has taken none
+    for frame in &frames[..40] {
+        channel.send_frame(frame).await.expect("send");
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // the sender says: nothing before the timestamp of its next packet
+    let flushed = sender
+        .request(
+            "FLUSH rtsp://x/1 RTSP/1.0",
+            &format!("RTP-Info: seq=40;rtptime={}\r\n", realtime_timestamp(40)),
+            b"",
+        )
+        .await
+        .expect("flush");
+    assert_eq!(flushed.code(), 200, "{}", flushed.status);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // the stream goes on from there
+    for frame in &frames[40..60] {
+        channel.send_frame(frame).await.expect("send");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    open.store(true, Ordering::Release);
+    let later = alac_pcm(40, 60).await;
+    eventually("the packets after the flush are played", || {
+        pcm.lock().expect("pcm").len() >= later.len()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let heard = pcm.lock().expect("pcm").clone();
+    // everything after the flush, and of what came before it at most the one
+    // short piece the sink already held when the flush landed
+    assert!(heard.len() >= later.len(), "{}", heard.len());
+    assert!(
+        heard.len() <= later.len() + 256,
+        "the 40 queued packets were dropped: {} samples heard",
+        heard.len()
+    );
+    assert_eq!(
+        heard[heard.len() - later.len()..],
+        later[..],
+        "the packets after the flush play whole, in order"
+    );
+
+    // the session is still up
+    assert!(!sender.is_closed().await);
+    assert_eq!(gate.releases(), 0, "the stream was not ended");
+    assert!(sender.teardown().await.expect("teardown").is_ok());
+    eventually("the gate is released", || gate.releases() == 1).await;
+}
+
+#[tokio::test]
+async fn a_plain_flush_with_no_timestamp_drops_everything_queued() {
+    // one flush to a session: a sink that is held in a write takes the next
+    // request only when it comes out of it, so two flushes would be one
+    for extra in ["", "RTP-Info: seq=40;rtptime=0\r\n", "RTP-Info: seq=40\r\n"]
+    {
+        let frames = include_bytes!("data/tone_lr_alac.frames");
+        let frames = parse_frames(frames);
+        let (factory, open, pcm) = gated();
+        let h = start(factory, CountingGate::new(false)).await;
+        let (mut sender, reply, ports) = begin_realtime(h.addr).await;
+        assert!(reply.is_ok(), "SETUP: {}", reply.status);
+        let mut channel = sender
+            .open_realtime(ports.expect("ports"), &KEY)
+            .await
+            .expect("open");
+        for frame in &frames[..40] {
+            channel.send_frame(frame).await.expect("send");
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let flushed = sender
+            .request("FLUSH rtsp://x/1 RTSP/1.0", extra, b"")
+            .await
+            .expect("flush");
+        assert_eq!(flushed.code(), 200, "{extra:?}: {}", flushed.status);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        open.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let heard = pcm.lock().expect("pcm").len();
+        assert!(
+            heard <= 256,
+            "{extra:?}: everything queued was dropped: {heard} samples heard"
+        );
+        // and what comes next plays
+        for frame in &frames[40..44] {
+            channel.send_frame(frame).await.expect("send");
+        }
+        let next = alac_pcm(40, 44).await;
+        eventually("the next packets are played", || {
+            pcm.lock().expect("pcm").len() >= heard + next.len()
+        })
+        .await;
+        assert!(sender.teardown().await.expect("teardown").is_ok());
+    }
+}
+
+#[tokio::test]
+async fn a_plain_flush_is_still_not_implemented_for_a_buffered_stream_and_for_no_stream(
+) {
+    let (factory, _pcm) = capture();
+    let h = start(factory, CountingGate::new(false)).await;
+    let mut sender = Sender::connect(h.addr, "3939").await.expect("pair");
+    sender.fp_setup().await.expect("fp-setup");
+    assert!(sender.setup_event().await.expect("setup 1").is_ok());
+    // no stream yet
+    let none = sender
+        .request("FLUSH rtsp://x/1 RTSP/1.0", "RTP-Info: rtptime=5\r\n", b"")
+        .await
+        .expect("flush");
+    assert_eq!(none.code(), 501, "{}", none.status);
+    // a buffered stream
+    let (reply, _) = sender.setup_stream(103, &KEY).await.expect("setup 2");
+    assert!(reply.is_ok());
+    let buffered = sender
+        .request("FLUSH rtsp://x/1 RTSP/1.0", "RTP-Info: rtptime=5\r\n", b"")
+        .await
+        .expect("flush");
+    assert_eq!(buffered.code(), 501, "{}", buffered.status);
+    // the connection is still good
+    assert!(sender.teardown().await.expect("teardown").is_ok());
+}
+
+#[tokio::test]
+async fn a_plain_flush_keeps_the_audio_from_its_timestamp_on() {
+    // "all packets up to, but not including, this one": forty are queued, the
+    // flush names the twentieth's timestamp, so the first nineteen go and the
+    // twentieth on stay
+    let frames = include_bytes!("data/tone_lr_alac.frames");
+    let frames = parse_frames(frames);
+    let (factory, open, pcm) = gated();
+    let h = start(factory, CountingGate::new(false)).await;
+    let (mut sender, reply, ports) = begin_realtime(h.addr).await;
+    assert!(reply.is_ok(), "SETUP: {}", reply.status);
+    let mut channel = sender
+        .open_realtime(ports.expect("ports"), &KEY)
+        .await
+        .expect("open");
+    for frame in &frames[..40] {
+        channel.send_frame(frame).await.expect("send");
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let flushed = sender
+        .request(
+            "FLUSH rtsp://x/1 RTSP/1.0",
+            &format!("RTP-Info: seq=20;rtptime={}\r\n", realtime_timestamp(20)),
+            b"",
+        )
+        .await
+        .expect("flush");
+    assert_eq!(flushed.code(), 200, "{}", flushed.status);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    open.store(true, Ordering::Release);
+    let kept = alac_pcm(20, 40).await;
+    eventually("the audio from the timestamp on is played", || {
+        pcm.lock().expect("pcm").len() >= kept.len()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let heard = pcm.lock().expect("pcm").clone();
+    assert!(
+        heard.len() <= kept.len() + 256,
+        "the earlier packets were dropped: {} samples heard",
+        heard.len()
+    );
+    assert_eq!(heard[heard.len() - kept.len()..], kept[..]);
+    assert!(sender.teardown().await.expect("teardown").is_ok());
+}

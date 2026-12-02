@@ -9,7 +9,7 @@
 //! airplay_sender HOST PORT FRAMES [--password PW] [--pause] [--seek]
 //!     [--loop N] [--meta "TITLE|ARTIST|ALBUM"] [--volume DB] [--hold SECS]
 //!     [--no-teardown] [--dacp DACP-ID/ACTIVE-REMOTE]
-//!     [--progress ELAPSED_S/TOTAL_S] [--artwork FILE] [--realtime]
+//!     [--progress ELAPSED_S/TOTAL_S] [--artwork FILE] [--realtime] [--flush]
 //! ```
 //!
 //! `--pause` pauses two seconds in for three seconds, then resumes; `--seek`
@@ -23,7 +23,9 @@
 //! sender is; `--artwork` sends a JPEG or PNG cover. `--realtime` sends the
 //! frames as a realtime stream — type 96, Apple Lossless, 352 frames to a
 //! packet, UDP, paced as the audio plays — so FRAMES must be Apple Lossless
-//! frames (`tests/data/tone_lr_alac.frames`), not AAC.
+//! frames (`tests/data/tone_lr_alac.frames`), not AAC. With `--realtime`,
+//! `--flush` sends a plain `FLUSH` a third of the way through, naming the
+//! timestamp of the next packet, and reports the answer.
 
 use std::net::ToSocketAddrs;
 use std::time::Duration;
@@ -138,10 +140,19 @@ async fn main() -> std::io::Result<()> {
         // a realtime sender sends as the audio plays: one packet every 352
         // frames of 44.1 kHz
         let mut tick = tokio::time::interval(Duration::from_micros(7_980));
+        let total = frames.len() * loops;
+        let mut sent = 0usize;
         for _ in 0..loops {
             for frame in &frames {
                 tick.tick().await;
                 channel.send_frame(frame).await?;
+                sent += 1;
+                if flag("--flush") && sent == total / 3 {
+                    let reply = sender
+                        .flush(channel.next_seq(), channel.next_timestamp())
+                        .await?;
+                    step("FLUSH", &reply)?;
+                }
             }
         }
     } else {

@@ -4,6 +4,16 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- AirPlay receiver 0.3.1: a plain RTSP `FLUSH` on a realtime stream is
+  answered `200 OK` instead of `501 Not Implemented`. It discards the audio
+  already queued for the stream that comes before the RTP timestamp the
+  request names (`RTP-Info: seq=…;rtptime=…`: everything up to, but not
+  including, that packet), or all of it when the request names none or names
+  `0`; packets that arrive afterwards play, and the stream stays up. It is
+  not a pause and reads no position. A `FLUSH` with no stream, or on a
+  buffered stream, is answered as before. The `airplay_sender` example gains
+  `--flush` for a realtime stream.
+
 - AirPlay receiver 0.3.0: realtime audio is played, so an app that sends its
   audio as a realtime stream (Spotify on an iPhone or iPad, for one) can be
   AirPlayed to the receiver. A realtime stream is accepted in one format only:

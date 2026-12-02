@@ -453,6 +453,17 @@ impl Sender {
             .await
     }
 
+    /// `FLUSH` of a realtime stream: discard what is queued before the RTP
+    /// timestamp `rtptime` (`seq` is the packet sequence number it belongs to).
+    pub async fn flush(&mut self, seq: u16, rtptime: u32) -> io::Result<Reply> {
+        self.request(
+            "FLUSH rtsp://x/1 RTSP/1.0",
+            &format!("RTP-Info: seq={seq};rtptime={rtptime}\r\n"),
+            b"",
+        )
+        .await
+    }
+
     /// `TEARDOWN`.
     pub async fn teardown(&mut self) -> io::Result<Reply> {
         self.request("TEARDOWN rtsp://x/1 RTSP/1.0", BINARY_PLIST, b"")
@@ -585,6 +596,10 @@ impl DataChannel {
     }
 }
 
+/// The RTP timestamp of a realtime stream's first packet; each packet adds its
+/// 352 frames.
+const REALTIME_FIRST_TIMESTAMP: u32 = 1_000_000;
+
 /// The realtime audio data channel of one stream: one UDP datagram per
 /// packet.
 pub struct RealtimeChannel {
@@ -602,7 +617,8 @@ impl RealtimeChannel {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         let nonce8 = (u64::from(seq) + 1).to_le_bytes();
-        let timestamp = 1_000_000u32.wrapping_add(u32::from(seq) * 352);
+        let timestamp =
+            REALTIME_FIRST_TIMESTAMP.wrapping_add(u32::from(seq) * 352);
         let mut header = [0u8; 12];
         header[0] = 0x80;
         header[1] = 96;
@@ -630,6 +646,11 @@ impl RealtimeChannel {
     /// The sequence number the next packet will carry.
     pub fn next_seq(&self) -> u16 {
         self.seq
+    }
+
+    /// The RTP timestamp the next packet will carry.
+    pub fn next_timestamp(&self) -> u32 {
+        REALTIME_FIRST_TIMESTAMP.wrapping_add(u32::from(self.seq) * 352)
     }
 }
 

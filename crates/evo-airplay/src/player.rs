@@ -77,6 +77,9 @@ pub struct PlayerSender {
     pending: Arc<AtomicUsize>,
     /// Latest unconsumed flush request (see `FLUSH_NONE`/`FLUSH_ALL`).
     flush_request: Arc<AtomicU64>,
+    /// Latest unconsumed flush-by-timestamp request: `FLUSH_NONE`, or one
+    /// more than the RTP timestamp before which audio is discarded.
+    flush_timestamp: Arc<AtomicU64>,
     /// While true the queue holds all audio (delivering silence).
     paused: Arc<AtomicBool>,
 }
@@ -105,6 +108,15 @@ impl PlayerSender {
         let _ = self.tx.send(Command::Wake);
     }
 
+    /// Discard buffered audio whose RTP timestamp is before `timestamp`
+    /// (compared modulo 2^32), retaining the rest: the realtime `FLUSH`,
+    /// which names a timestamp and not a packet sequence number.
+    pub fn flush_before_timestamp(&self, timestamp: u32) {
+        self.flush_timestamp
+            .store(u64::from(timestamp) + 1, Ordering::Relaxed);
+        let _ = self.tx.send(Command::Wake);
+    }
+
     /// Interleaved samples currently queued or held — the backpressure signal.
     pub fn pending_samples(&self) -> usize {
         self.pending.load(Ordering::Relaxed)
@@ -126,6 +138,7 @@ pub struct Player {
     sink_stop: Option<Arc<AtomicBool>>,
     pending: Arc<AtomicUsize>,
     flush_request: Arc<AtomicU64>,
+    flush_timestamp: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
 }
 
@@ -143,11 +156,13 @@ impl Player {
         let stop = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(AtomicUsize::new(0));
         let flush_request = Arc::new(AtomicU64::new(FLUSH_NONE));
+        let flush_timestamp = Arc::new(AtomicU64::new(FLUSH_NONE));
         let paused = Arc::new(AtomicBool::new(false));
         let ctx = RunCtx {
             stop: stop.clone(),
             pending: pending.clone(),
             flush_request: flush_request.clone(),
+            flush_timestamp: flush_timestamp.clone(),
             paused: paused.clone(),
         };
         let handle = std::thread::Builder::new()
@@ -161,6 +176,7 @@ impl Player {
             sink_stop,
             pending,
             flush_request,
+            flush_timestamp,
             paused,
         }
     }
@@ -170,6 +186,7 @@ impl Player {
             tx: self.tx.clone().expect("sender available before drop"),
             pending: self.pending.clone(),
             flush_request: self.flush_request.clone(),
+            flush_timestamp: self.flush_timestamp.clone(),
             paused: self.paused.clone(),
         }
     }
@@ -301,7 +318,14 @@ struct RunCtx {
     stop: Arc<AtomicBool>,
     pending: Arc<AtomicUsize>,
     flush_request: Arc<AtomicU64>,
+    flush_timestamp: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
+}
+
+/// Whether RTP timestamp `ts` is before `boundary`, modulo 2^32: the
+/// timestamps wrap, so the difference is read as a signed number.
+fn timestamp_before(ts: u32, boundary: u32) -> bool {
+    (ts.wrapping_sub(boundary) as i32) < 0
 }
 
 fn run(
@@ -326,8 +350,10 @@ fn run(
         // stuck behind the buffer.
         let paused = ctx.paused.load(Ordering::Relaxed);
         let flush = ctx.flush_request.swap(FLUSH_NONE, Ordering::Relaxed);
+        let flush_ts = ctx.flush_timestamp.swap(FLUSH_NONE, Ordering::Relaxed);
+        let flushing = flush != FLUSH_NONE || flush_ts != FLUSH_NONE;
         let just_paused = paused && !was_paused;
-        if flush != FLUSH_NONE || just_paused {
+        if flushing || just_paused {
             // The sink discards its own buffers → immediate silence.
             sink.flush();
         }
@@ -344,9 +370,10 @@ fn run(
             Command::Pcm(seq, ts, pcm) => held.push_back((seq, ts, pcm)),
         }
 
-        if flush != FLUSH_NONE {
+        if flushing {
             // Move everything queued into `held`, then discard exactly what
-            // the flush names: stamps below the boundary (or all of it).
+            // the flush names: stamps below the boundary (or all of it), and
+            // audio whose RTP timestamp is before the flush's.
             loop {
                 match rx.try_recv() {
                     Ok(Command::Pcm(seq, ts, pcm)) => {
@@ -359,8 +386,12 @@ fn run(
                 }
             }
             let before = held.len();
-            held.retain(|(seq, _, pcm)| {
-                let keep = flush != FLUSH_ALL && seq.saturating_add(1) >= flush;
+            held.retain(|(seq, ts, pcm)| {
+                let by_seq = flush == FLUSH_NONE
+                    || (flush != FLUSH_ALL && seq.saturating_add(1) >= flush);
+                let by_time = flush_ts == FLUSH_NONE
+                    || !timestamp_before(*ts, (flush_ts - 1) as u32);
+                let keep = by_seq && by_time;
                 if !keep {
                     ctx.pending.fetch_sub(pcm.len(), Ordering::Relaxed);
                 }
@@ -397,6 +428,7 @@ fn run(
                 }
                 if ctx.paused.load(Ordering::Relaxed)
                     || ctx.flush_request.load(Ordering::Relaxed) != FLUSH_NONE
+                    || ctx.flush_timestamp.load(Ordering::Relaxed) != FLUSH_NONE
                 {
                     interrupted = true;
                     break;
@@ -875,5 +907,44 @@ mod tests {
                 duration: Duration::from_secs(10),
             })
         );
+    }
+    #[test]
+    fn a_timestamp_is_before_another_modulo_2_to_the_32() {
+        assert!(timestamp_before(5, 10));
+        assert!(!timestamp_before(10, 10), "up to, but not including");
+        assert!(!timestamp_before(11, 10));
+        // across the wrap: just below the top is before a small one
+        assert!(timestamp_before(u32::MAX - 5, 10));
+        assert!(!timestamp_before(10, u32::MAX - 5));
+        assert!(!timestamp_before(0, 0));
+    }
+
+    #[test]
+    fn a_timestamp_flush_discards_what_is_before_it_and_retains_the_rest() {
+        let recorder = Recorder::default();
+        let writes = recorder.writes.clone();
+        let player = Player::spawn(Box::new(recorder.clone()), None);
+        let sender = player.sender();
+        sender.set_paused(true);
+        // seven packets held, their timestamps running across the wrap
+        let ts = |i: u32| u32::MAX.wrapping_sub(2).wrapping_add(i * 352);
+        for i in 0..7u32 {
+            sender.play(u64::from(i), ts(i), vec![i as i16; 4]);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        sender.flush_before_timestamp(ts(3));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sender.pending_samples(), 4 * 4, "four packets are left");
+        sender.set_paused(false);
+        let want: Vec<i16> = (3..7).flat_map(|i| vec![i as i16; 4]).collect();
+        let mut heard = Vec::new();
+        for _ in 0..200 {
+            heard = writes.lock().unwrap().concat();
+            if heard.len() >= want.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(heard, want);
     }
 }

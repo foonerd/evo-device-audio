@@ -130,6 +130,8 @@ pub struct Session {
     player: Option<Player>,
     /// What the running realtime stream has done with its packets.
     realtime: Arc<RealtimeStats>,
+    /// Whether the running stream is a realtime one.
+    stream_realtime: bool,
     /// Control handle for the player (pause/resume, flush) from the RTSP path.
     player_control: Option<PlayerSender>,
     /// `FLUSHBUFFERED` boundary: the reader drops arriving audio packets with
@@ -206,6 +208,7 @@ impl Session {
             stream_tasks: Vec::new(),
             player: None,
             realtime: Arc::new(RealtimeStats::default()),
+            stream_realtime: false,
             player_control: None,
             flush_until_seq: Arc::new(AtomicU64::new(0)),
             track: TrackAnchor::default(),
@@ -569,6 +572,7 @@ impl Session {
 
         let sender = self.begin_session(rate, channels, sink);
         self.realtime = Arc::new(RealtimeStats::default());
+        self.stream_realtime = true;
         let max_queued = crate::player::max_queued_samples(rate, channels);
         self.stream_tasks.push(tokio::spawn(realtime_audio(
             socket,
@@ -630,6 +634,33 @@ impl Session {
             ctrl.set_paused(rate == 0);
         }
         self.send_event(Event::Paused(rate == 0));
+    }
+
+    /// Whether a realtime stream is running: the one kind of stream a plain
+    /// `FLUSH` is answered for.
+    pub fn is_realtime(&self) -> bool {
+        self.stream_realtime && self.session_active
+    }
+
+    /// Handle a plain `FLUSH` on a realtime stream: discard the audio queued
+    /// for it that comes before the RTP timestamp the request names (`RTP-Info:
+    /// seq=…;rtptime=…`, "all packets up to, but not including, this one"); a
+    /// request that names none, or names `0`, discards all that is queued.
+    /// Packets that arrive afterwards play. The stream goes on: this is not a
+    /// pause, and no position is read from it.
+    pub fn flush_realtime(&mut self, rtp_info: Option<&str>) {
+        let timestamp = rtp_info.and_then(parse_rtptime).filter(|t| *t != 0);
+        match timestamp {
+            Some(t) => debug!("FLUSH before RTP timestamp {t}"),
+            None => debug!("FLUSH (no RTP timestamp)"),
+        }
+        if let Some(ctrl) = &self.player_control {
+            match timestamp {
+                Some(t) => ctrl.flush_before_timestamp(t),
+                None => ctrl.flush(None),
+            }
+        }
+        self.send_event(Event::Flushed);
     }
 
     /// Handle `FLUSHBUFFERED` (seek/skip): discard exactly the audio the
@@ -846,6 +877,7 @@ impl Session {
     /// that ignores its stop signal delays the release; it cannot stall the
     /// runtime.
     fn close_stream(&mut self) {
+        self.stream_realtime = false;
         self.report_realtime();
         self.realtime = Arc::new(RealtimeStats::default());
         self.end_session();
@@ -974,6 +1006,15 @@ pub(crate) fn parse_rate_anchor(body: &[u8]) -> Option<(u64, u64)> {
 fn int_field(v: &Value) -> Option<u64> {
     v.as_unsigned_integer()
         .or_else(|| v.as_signed_integer().map(|s| s as u64))
+}
+
+/// The `rtptime` of an `RTP-Info` header (`seq=1234;rtptime=567890`): an
+/// unsigned 32-bit number. `None` when there is none or it is not one.
+pub(crate) fn parse_rtptime(header: &str) -> Option<u32> {
+    let rest = &header[header.find("rtptime=")? + "rtptime=".len()..];
+    let digits: String =
+        rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 /// Parse a `FLUSHBUFFERED` plist for its `flushUntilSeq` boundary (drop all
@@ -1719,6 +1760,26 @@ mod tests {
             ));
             assert!(events.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn the_rtptime_is_read_from_an_rtp_info_header_and_from_nothing_else() {
+        assert_eq!(parse_rtptime("seq=1234;rtptime=567890"), Some(567_890));
+        assert_eq!(parse_rtptime("rtptime=5"), Some(5));
+        // the number ends at the first thing that is not a digit
+        assert_eq!(parse_rtptime("rtptime=12x"), Some(12));
+        assert_eq!(parse_rtptime("rtptime=7;seq=9"), Some(7));
+        assert_eq!(parse_rtptime("rtptime=0"), Some(0));
+        assert_eq!(
+            parse_rtptime("seq=1;rtptime=4294967295;x=2"),
+            Some(u32::MAX)
+        );
+        // out of range, not a number, or not there
+        assert_eq!(parse_rtptime("rtptime=4294967296"), None);
+        assert_eq!(parse_rtptime("rtptime="), None);
+        assert_eq!(parse_rtptime("rtptime=-5"), None);
+        assert_eq!(parse_rtptime("seq=1234"), None);
+        assert_eq!(parse_rtptime(""), None);
     }
 
     #[tokio::test]

@@ -18,7 +18,8 @@
 //! single output, the sender's buffering (buffered) or its own pacing
 //! (realtime: packets are played in the order they arrive, a damaged one is
 //! dropped and counted, and one that arrives with the player far behind is
-//! shed) plus this library's backpressure suffice (blocking
+//! shed; a plain `FLUSH` discards what is queued before the timestamp it
+//! names) plus this library's backpressure suffice (blocking
 //! [`AudioSink::write`] paces playback). No AirPlay wire concepts (plists,
 //! `shk`, sequence numbers) appear in this API.
 //!
