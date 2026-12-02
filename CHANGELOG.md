@@ -4,6 +4,12 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- AirPlay receiver 0.2.3: when a sender asks for a stream the receiver does not
+  play (anything but buffered audio, such as the realtime audio some apps
+  send), the refusal is unchanged (`400 Bad Request`) and the log line now also
+  names the audio format and the frame size the sender asked for, and the
+  length of the key it sent. The key itself and the request are not logged.
+
 - AirPlay receiver 0.2.2: the device id the receiver advertises (`deviceid`, and
   the name prefix of its `_raop._tcp` service) no longer depends on which
   network interfaces are up when the receiver starts. It was the address of the

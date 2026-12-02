@@ -314,9 +314,18 @@ impl Session {
         // is decrypted, decoded and delivered to the sink. A stream this
         // receiver cannot play is refused, never accepted and silenced.
         if stream_type != Some(TYPE_BUFFERED) {
+            // Say what was asked for: the format and the frame size choose
+            // the decoder. The key itself is never named, only its length.
+            let format = self
+                .audio_format
+                .map_or_else(|| "absent".to_string(), |f| format!("{f:#x}"));
+            let frame =
+                spf.map_or_else(|| "absent".to_string(), |n| n.to_string());
+            let key_len = self.stream_key.as_ref().map_or(0, Vec::len);
             return Err(SetupError::Invalid(format!(
                 "stream type {stream_type:?} is not supported; only buffered \
-                 audio ({TYPE_BUFFERED}) is played"
+                 audio ({TYPE_BUFFERED}) is played \
+                 (audioFormat={format} spf={frame} shk={key_len} bytes)"
             )));
         }
 
@@ -1100,6 +1109,69 @@ mod tests {
         drop(session);
         assert_eq!(events.try_recv(), Ok(Event::SessionEnded));
         assert!(events.try_recv().is_err());
+    }
+
+    /// A phase-2 SETUP body for one stream, with the fields given.
+    fn stream_setup(
+        stream_type: u64,
+        audio_format: Option<u64>,
+        spf: Option<u64>,
+        shk: Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        let mut stream = Dictionary::new();
+        stream.insert("type".into(), Value::Integer(stream_type.into()));
+        if let Some(f) = audio_format {
+            stream.insert("audioFormat".into(), Value::Integer(f.into()));
+        }
+        if let Some(n) = spf {
+            stream.insert("spf".into(), Value::Integer(n.into()));
+        }
+        if let Some(k) = shk {
+            stream.insert("shk".into(), Value::Data(k));
+        }
+        let mut dict = Dictionary::new();
+        dict.insert(
+            "streams".into(),
+            Value::Array(vec![Value::Dictionary(stream)]),
+        );
+        encode_plist(&dict).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_refused_stream_says_what_the_sender_asked_for_and_never_its_key()
+    {
+        // what the refusal says is what is logged: the decoder is chosen by
+        // the format and the frame size, so they are named; the key is not
+        let (mut session, mut events) = session();
+        let body =
+            stream_setup(96, Some(0x40000), Some(480), Some(vec![0xAB; 32]));
+        let Err(SetupError::Invalid(why)) = session.handle_setup(&body).await
+        else {
+            panic!("a realtime stream is refused as invalid")
+        };
+        assert!(
+            why.contains("stream type Some(96) is not supported"),
+            "{why}"
+        );
+        assert!(why.contains("audioFormat=0x40000"), "{why}");
+        assert!(why.contains("spf=480"), "{why}");
+        assert!(why.contains("shk=32 bytes"), "{why}");
+        for key in ["171", "abab", "ABAB"] {
+            assert!(!why.contains(key), "the key is not named: {why}");
+        }
+        assert!(!session.is_streaming());
+        assert!(events.try_recv().is_err(), "nothing was announced");
+
+        // fields the sender did not send are said to be absent
+        let body = stream_setup(96, None, None, None);
+        let Err(SetupError::Invalid(why)) = session.handle_setup(&body).await
+        else {
+            panic!("refused")
+        };
+        assert!(
+            why.contains("audioFormat=absent spf=absent shk=0 bytes"),
+            "{why}"
+        );
     }
 
     #[tokio::test]
