@@ -7366,17 +7366,30 @@ mod tests {
         async fn with_probe(
             probe: Arc<dyn crate::capture::WriterProbe>,
         ) -> Self {
-            Self::build(&MUSIC, false, Some(probe)).await
+            Self::build(&MUSIC, false, Some(probe), None).await
+        }
+
+        /// A rig whose now_playing publications are kept for the test to
+        /// read, as the glass receives them.
+        async fn publishing(
+            probe: Arc<dyn crate::capture::WriterProbe>,
+        ) -> (Self, Arc<crate::playback_supervisor::test_mock::CapturingSubjectAnnouncer>)
+        {
+            let (subjects, _relations, emitter) = capturing_emitter();
+            let rig =
+                Self::build(&MUSIC, false, Some(probe), Some(emitter)).await;
+            (rig, subjects)
         }
 
         async fn with_queue(queue: &[&str], writer_present: bool) -> Self {
-            Self::build(queue, writer_present, None).await
+            Self::build(queue, writer_present, None, None).await
         }
 
         async fn build(
             queue: &[&str],
             writer_present: bool,
             probe: Option<Arc<dyn crate::capture::WriterProbe>>,
+            emitter: Option<SubjectEmitter>,
         ) -> Self {
             let serial = crate::capture_progress::TEST_LOCK.lock().await;
             crate::capture_progress::clear();
@@ -7389,6 +7402,9 @@ mod tests {
             .await;
             let writer =
                 Arc::new(std::sync::atomic::AtomicBool::new(writer_present));
+            if let Some(emitter) = emitter {
+                plugin.subject_emitter = Some(emitter);
+            }
             plugin.capture_probe =
                 probe.unwrap_or_else(|| Arc::new(SwitchProbe(writer.clone())));
             plugin.capture_watch_every = std::time::Duration::from_millis(30);
@@ -8099,6 +8115,230 @@ mod tests {
         "4a73e517c9590079d6266ead9ccde3dacd93dc7fbf905aa5bb95cfa0f30f7d60";
     const HASH2: &str =
         "0000000000000000000000000000000000000000000000000000000000000001";
+
+    /// The `now_playing` states published so far, oldest first, as the
+    /// glass receives them.
+    fn published(
+        subjects: &crate::playback_supervisor::test_mock::CapturingSubjectAnnouncer,
+    ) -> Vec<Value> {
+        (0..subjects.state_update_count())
+            .filter_map(|i| subjects.state_update_at(i))
+            .filter(|(addressing, _)| addressing.value == "now_playing")
+            .map(|(_, state)| state)
+            .collect()
+    }
+
+    /// The first `now_playing` state published from the `after`th on that
+    /// satisfies `want`, waiting up to two seconds for one: a publish follows
+    /// a capture request, it does not come with its answer.
+    async fn published_with(
+        subjects: &crate::playback_supervisor::test_mock::CapturingSubjectAnnouncer,
+        after: usize,
+        want: impl Fn(&Value) -> bool,
+    ) -> Option<Value> {
+        for _ in 0..200 {
+            if let Some(state) =
+                published(subjects).into_iter().skip(after).find(&want)
+            {
+                return Some(state);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        None
+    }
+
+    fn cover_url(hash: &str) -> String {
+        format!("/api/v1/audio/artwork/{hash}")
+    }
+
+    #[tokio::test]
+    async fn a_cover_that_arrives_after_the_capture_is_published_at_once_and_playing_goes_on(
+    ) {
+        let (rig, subjects) =
+            CaptureRig::publishing(EachProbe::with(&["airplay"])).await;
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        // the first paint: playing, the lookup by artist and album
+        let first =
+            published_with(&subjects, 0, |s| s["transport_state"] == "playing")
+                .await
+                .expect("the capture is published as playing");
+        let lookup =
+            first["track"]["artwork_url"].as_str().unwrap().to_string();
+        assert!(!lookup.contains(HASH), "{lookup}");
+        let before = published(&subjects).len();
+
+        // the receiver names the cover it put in the cache; the tags are the
+        // ones the player already has, so MPD is not written to
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        let shown = published_with(&subjects, before, |s| {
+            s["track"]["artwork_url"] == cover_url(HASH).as_str()
+        })
+        .await
+        .expect("the cover is published once it is said, with no stop/play");
+        assert_eq!(shown["transport_state"], "playing", "no transport change");
+        assert_eq!(shown["track"]["title"], "T");
+
+        // another cover, and then none: each is published as it is said
+        let before = published(&subjects).len();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B", "artwork_hash": HASH2 }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            published_with(&subjects, before, |s| {
+                s["track"]["artwork_url"] == cover_url(HASH2).as_str()
+            })
+            .await
+            .is_some(),
+            "the second cover is published"
+        );
+        let before = published(&subjects).len();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            published_with(&subjects, before, |s| {
+                s["track"]["artwork_url"] == lookup.as_str()
+            })
+            .await
+            .is_some(),
+            "taking the cover away is published"
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_capture_played_with_its_cover_publishes_the_cover_on_its_first_paint(
+    ) {
+        let (rig, subjects) =
+            CaptureRig::publishing(EachProbe::with(&["airplay"])).await;
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        let first =
+            published_with(&subjects, 0, |s| s["transport_state"] == "playing")
+                .await
+                .expect("the capture is published as playing");
+        assert_eq!(first["track"]["artwork_url"], cover_url(HASH).as_str());
+        // and no publication of it ever carries the lookup instead: the
+        // first paint of a capture that has a cover is the cover
+        for state in published(&subjects) {
+            if state["transport_state"] == "playing" {
+                assert_eq!(
+                    state["track"]["artwork_url"],
+                    cover_url(HASH).as_str(),
+                    "{state}"
+                );
+            }
+        }
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_bluetooth_capture_shows_the_lookup_and_it_changes_only_when_its_tags_do(
+    ) {
+        // Bluetooth capture tags carry title, artist and album and no cover,
+        // so its artwork is always the lookup by artist and album (or by the
+        // capture's own path before there are any).
+        let (rig, subjects) =
+            CaptureRig::publishing(EachProbe::with(&["bluetooth"])).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        let first =
+            published_with(&subjects, 0, |s| s["transport_state"] == "playing")
+                .await
+                .expect("the capture is published as playing");
+        let path_url =
+            first["track"]["artwork_url"].as_str().unwrap().to_string();
+        assert!(path_url.contains("scheme=mpd-path"), "{path_url}");
+        assert!(path_url.contains("Loopback"), "{path_url}");
+
+        // the phone's track arrives: the lookup is now by artist and album
+        let before = published(&subjects).len();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        let by_album = published_with(&subjects, before, |s| {
+            s["track"]["artwork_url"]
+                .as_str()
+                .is_some_and(|u| u.contains("scheme=mpd-album"))
+        })
+        .await
+        .expect("the album lookup is published with no stop/play");
+        assert_eq!(by_album["transport_state"], "playing");
+        let album_url = by_album["track"]["artwork_url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(album_url.contains("value=A%7CB"), "{album_url}");
+
+        // the same tags again change nothing: the URL stays the one it was
+        let before = published(&subjects).len();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        let again = published_with(&subjects, before, |_| true)
+            .await
+            .expect("a restatement is published");
+        assert_eq!(again["track"]["artwork_url"], album_url.as_str());
+
+        // another album: a new URL, again with no transport change
+        let before = published(&subjects).len();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T2",
+                    "artist": "A", "album": "C" }),
+        )
+        .await
+        .unwrap();
+        let next = published_with(&subjects, before, |s| {
+            s["track"]["artwork_url"]
+                .as_str()
+                .is_some_and(|u| u.contains("value=A%7CC"))
+        })
+        .await
+        .expect("the next album's lookup is published");
+        assert_eq!(next["transport_state"], "playing");
+        eprintln!("BLUETOOTH first:    {path_url}");
+        eprintln!("BLUETOOTH by album: {album_url}");
+        eprintln!(
+            "BLUETOOTH next:     {}",
+            next["track"]["artwork_url"].as_str().unwrap()
+        );
+        rig.release().await;
+    }
 
     #[tokio::test]
     async fn a_cover_the_sender_supplied_is_the_current_captures_artwork() {
