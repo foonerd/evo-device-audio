@@ -111,6 +111,7 @@ mod artwork_hash;
 mod asound_watcher;
 mod availability;
 mod capture;
+mod capture_progress;
 mod config;
 mod disposition_emitter;
 mod dlna_index;
@@ -266,6 +267,7 @@ const SOURCE_REQUEST_TYPES: &[&str] = &[
     "get_stream_format",
     "play_capture",
     "set_capture_tags",
+    "set_capture_progress",
     "end_capture",
     // audio.queue.v1 shelf verbs
     "queue.get_queue",
@@ -3211,6 +3213,9 @@ impl Respondent for MpdPlaybackPlugin {
                 "get_stream_format" => self.handle_get_stream_format(req).await,
                 "play_capture" => self.handle_play_capture(req).await,
                 "set_capture_tags" => self.handle_set_capture_tags(req).await,
+                "set_capture_progress" => {
+                    self.handle_set_capture_progress(req).await
+                }
                 "end_capture" => self.handle_end_capture(req).await,
                 _ => {
                     // Shelf verbs (queue / playlist /
@@ -3452,6 +3457,31 @@ impl MpdPlaybackPlugin {
         let supervisor = self.active_supervisor("set_capture_tags")?;
         supervisor
             .capture(capture::CaptureRequest::SetTags { source, tags })
+            .await
+            .map_err(playback_error_to_plugin_error)?;
+        encode_ok_flag(req)
+    }
+
+    /// Handle `set_capture_progress`: record how far into its track the
+    /// capture's sender says it is, and how long the track is. While the
+    /// capture is the current song, `get_now_playing` and the now_playing
+    /// subject carry those two numbers as `elapsed_ms` and `duration_ms`.
+    /// Refused as `capture_absent` when the capture is not in the queue.
+    async fn handle_set_capture_progress(
+        &self,
+        req: &Request,
+    ) -> Result<Response, PluginError> {
+        let payload: CaptureProgressPayload =
+            parse_versioned_payload(req, "set_capture_progress")?;
+        let (source, elapsed_ms, duration_ms) =
+            payload.resolve("set_capture_progress")?;
+        let supervisor = self.active_supervisor("set_capture_progress")?;
+        supervisor
+            .capture(capture::CaptureRequest::SetProgress {
+                source,
+                elapsed_ms,
+                duration_ms,
+            })
             .await
             .map_err(playback_error_to_plugin_error)?;
         encode_ok_flag(req)
@@ -4196,6 +4226,44 @@ impl CapturePayload {
                     PluginError::Permanent(format!("{verb:?}: {why}"))
                 })?;
         Ok((source, tags))
+    }
+}
+
+/// A capture and how far into its track its sender says it is.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureProgressPayload {
+    #[serde(default = "default_payload_version")]
+    v: u32,
+    capture: String,
+    elapsed_ms: u64,
+    duration_ms: u64,
+}
+
+impl HasPayloadVersion for CaptureProgressPayload {
+    fn payload_version(&self) -> u32 {
+        self.v
+    }
+}
+
+impl CaptureProgressPayload {
+    fn resolve(
+        self,
+        verb: &str,
+    ) -> Result<(capture::CaptureSource, u64, u64), PluginError> {
+        let source = capture::resolve(&self.capture).ok_or_else(|| {
+            PluginError::Permanent(format!(
+                "{verb:?} names a capture this player does not have"
+            ))
+        })?;
+        if self.duration_ms == 0
+            || self.duration_ms > capture_progress::DURATION_MAX_MS
+        {
+            return Err(PluginError::Permanent(format!(
+                "{verb:?}: duration_ms must be more than zero and at most seven days"
+            )));
+        }
+        Ok((source, self.elapsed_ms, self.duration_ms))
     }
 }
 
@@ -7275,6 +7343,10 @@ mod tests {
         model: Arc<std::sync::Mutex<FakeMpd>>,
         writer: Arc<std::sync::atomic::AtomicBool>,
         _mock: tokio::task::JoinHandle<()>,
+        /// One capture rig at a time: what a capture's sender says of its
+        /// track is one statement for the whole process, and a capture
+        /// played or ended in a parallel test would drop it.
+        _serial: tokio::sync::MutexGuard<'static, ()>,
     }
 
     impl CaptureRig {
@@ -7300,6 +7372,8 @@ mod tests {
             writer_present: bool,
             probe: Option<Arc<dyn crate::capture::WriterProbe>>,
         ) -> Self {
+            let serial = crate::capture_progress::TEST_LOCK.lock().await;
+            crate::capture_progress::clear();
             let model = FakeMpd::new(queue);
             let (mut plugin, mock) = loaded_plugin_with_mock(vec![
                 F4Conn::Model(model.clone()),
@@ -7321,6 +7395,7 @@ mod tests {
                 model,
                 writer,
                 _mock: mock,
+                _serial: serial,
             }
         }
 
@@ -7807,6 +7882,207 @@ mod tests {
         // table; a ticking watch would ask every 30 ms.
         let most = 3 * crate::capture::sources().len();
         assert!(asked <= most, "{asked} questions with nothing to watch");
+        rig.release().await;
+    }
+
+    // ----- how far into its track a capture's sender says it is -----
+
+    #[tokio::test]
+    async fn a_senders_progress_is_what_the_current_capture_shows() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T" }),
+        )
+        .await
+        .unwrap();
+        // before the sender says anything: the player's own numbers
+        let before = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(before["transport_state"], "playing");
+        assert_eq!(before["elapsed_ms"], 1000);
+        assert!(
+            before["duration_ms"].is_null() || before["duration_ms"] == 180_000
+        );
+        let r = rig
+            .call(
+                "set_capture_progress",
+                json!({ "v": 1, "capture": "bluetooth",
+                        "elapsed_ms": 61_000, "duration_ms": 251_728 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["ok"], true);
+        let shown = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(shown["elapsed_ms"], 61_000, "{shown}");
+        assert_eq!(shown["duration_ms"], 251_728);
+        assert_eq!(shown["track"]["title"], "T");
+        // a newer statement replaces it
+        rig.call(
+            "set_capture_progress",
+            json!({ "v": 1, "capture": "bluetooth",
+                    "elapsed_ms": 70_000, "duration_ms": 251_728 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.call("get_now_playing", json!({ "v": 1 }))
+                .await
+                .unwrap()["elapsed_ms"],
+            70_000
+        );
+        // a position past the end is the end
+        rig.call(
+            "set_capture_progress",
+            json!({ "v": 1, "capture": "bluetooth",
+                    "elapsed_ms": 999_999, "duration_ms": 251_728 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.call("get_now_playing", json!({ "v": 1 }))
+                .await
+                .unwrap()["elapsed_ms"],
+            251_728
+        );
+        // a capture asked to play again, without being ended, starts clean
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T" }),
+        )
+        .await
+        .unwrap();
+        let restarted = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(restarted["elapsed_ms"], 1000, "{restarted}");
+        rig.call(
+            "set_capture_progress",
+            json!({ "v": 1, "capture": "bluetooth",
+                    "elapsed_ms": 5_000, "duration_ms": 251_728 }),
+        )
+        .await
+        .unwrap();
+        // ending the capture drops it; the same capture played again starts clean
+        rig.call("end_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T2" }),
+        )
+        .await
+        .unwrap();
+        let again = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(again["elapsed_ms"], 1000, "{again}");
+        crate::capture_progress::clear();
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn progress_for_a_capture_that_is_not_in_the_queue_is_capture_absent_and_stores_nothing(
+    ) {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        let err = rig
+            .call(
+                "set_capture_progress",
+                json!({ "v": 1, "capture": "bluetooth",
+                        "elapsed_ms": 1_000, "duration_ms": 5_000 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("capture_absent"), "{err:?}");
+        assert_eq!(
+            crate::capture_progress::for_song(crate::capture::BLUETOOTH.uri),
+            None
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn progress_applies_to_its_own_capture_and_to_nothing_else() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        // a capture is queued but the player plays a music row
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T" }),
+        )
+        .await
+        .unwrap();
+        rig.call(
+            "set_capture_progress",
+            json!({ "v": 1, "capture": "bluetooth",
+                    "elapsed_ms": 61_000, "duration_ms": 251_728 }),
+        )
+        .await
+        .unwrap();
+        {
+            let mut m = rig.model.lock().unwrap();
+            m.current = Some(0);
+        }
+        let shown = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_ne!(shown["elapsed_ms"], 61_000, "{shown}");
+        assert_ne!(shown["duration_ms"], 251_728, "{shown}");
+        crate::capture_progress::clear();
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn progress_is_refused_for_a_bad_capture_a_bad_length_and_extra_fields(
+    ) {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        for bad in [
+            json!({ "v": 1, "capture": "nope", "elapsed_ms": 1, "duration_ms": 5 }),
+            json!({ "v": 1, "capture": "bluetooth", "elapsed_ms": 1, "duration_ms": 0 }),
+            json!({ "v": 1, "capture": "bluetooth", "elapsed_ms": 1, "duration_ms": 604_800_001u64 }),
+            json!({ "v": 1, "capture": "bluetooth", "elapsed_ms": -1, "duration_ms": 5 }),
+            json!({ "v": 1, "capture": "bluetooth", "duration_ms": 5 }),
+            json!({ "v": 1, "capture": "bluetooth", "elapsed_ms": 1 }),
+            json!({ "v": 1, "capture": "bluetooth", "elapsed_ms": 1, "duration_ms": 5, "uri": "x" }),
+            json!({ "v": 2, "capture": "bluetooth", "elapsed_ms": 1, "duration_ms": 5 }),
+        ] {
+            let err = rig
+                .call("set_capture_progress", bad.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PluginError::Permanent(_)), "{bad}: {err:?}");
+        }
+        assert_eq!(
+            crate::capture_progress::for_song(crate::capture::BLUETOOTH.uri),
+            None
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_live_capture_still_cannot_be_seeked() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        let err = rig
+            .call("seek", json!({ "v": 1, "position_ms": 5_000 }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("a live capture cannot be seeked"),
+            "{err:?}"
+        );
         rig.release().await;
     }
 

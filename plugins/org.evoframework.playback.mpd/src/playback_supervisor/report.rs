@@ -152,11 +152,24 @@ impl PlaybackStateReport {
         song: Option<MpdSong>,
         intent: PublisherIntent,
     ) -> Self {
+        let mut elapsed_ms = status.elapsed.map(duration_to_millis_u64);
+        let mut duration_ms = status.duration.map(duration_to_millis_u64);
+        // A live capture whose sender says where it is in its track shows
+        // that, not the time MPD has had the stream open.
+        if status.state != PlayState::Stopped {
+            if let Some((elapsed, duration)) = song
+                .as_ref()
+                .and_then(|s| crate::capture_progress::for_song(&s.file_path))
+            {
+                elapsed_ms = Some(elapsed);
+                duration_ms = Some(duration);
+            }
+        }
         Self {
             state: status.state,
             song_position: status.song_position,
-            elapsed_ms: status.elapsed.map(duration_to_millis_u64),
-            duration_ms: status.duration.map(duration_to_millis_u64),
+            elapsed_ms,
+            duration_ms,
             volume: status.volume,
             muted: intent.muted,
             repeat: status.repeat,

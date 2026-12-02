@@ -258,15 +258,28 @@ mod tests {
                 resp.verb_capabilities.get("receiver.bluetooth.get_state"),
                 Some(VerbCapability::None)
             ));
-            assert!(
-                matches!(
-                    resp.verb_capabilities.get("receiver.bluetooth.control"),
-                    Some(VerbCapability::None)
-                ),
-                "control carries no scope, as the player's own transport verbs"
-            );
+            let operated_from_the_player = [
+                "control",
+                "set_volume",
+                "list_items",
+                "open_folder",
+                "play_item",
+            ];
+            for verb in operated_from_the_player {
+                let verb = format!("receiver.bluetooth.{verb}");
+                assert!(
+                    matches!(
+                        resp.verb_capabilities.get(&verb),
+                        Some(VerbCapability::None)
+                    ),
+                    "{verb} carries no scope, as the player's own transport verbs"
+                );
+            }
             for verb in VERBS.iter().filter(|v| {
-                !v.ends_with("get_state") && !v.ends_with("control")
+                !v.ends_with("get_state")
+                    && !operated_from_the_player
+                        .iter()
+                        .any(|o| v.ends_with(&format!(".{o}")))
             }) {
                 assert!(
                     matches!(

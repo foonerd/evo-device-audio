@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "org-evoframework-playback-mpd"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4046,7 +4046,7 @@ dependencies = [
 
 [[package]]
 name = "org-evoframework-receiver-bluetooth"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "alsa",
  "anyhow",

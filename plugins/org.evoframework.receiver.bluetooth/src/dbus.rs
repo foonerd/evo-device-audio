@@ -31,9 +31,10 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{interface, Connection, MatchRule, MessageStream};
 
 use crate::bluez::{
-    device_of_transport, AdapterInfo, Bluez, BtError, Connector, DeviceInfo,
-    Event, PlayStatus, PlayerCommand, PlayerInfo, RemoteInfo, TrackInfo,
-    Transport, TransportState, SBC_CAPABILITIES, SINK_UUID, VOLUME_MAX,
+    device_of_transport, AdapterInfo, Bluez, BrowseItem, BtError, Connector,
+    DeviceInfo, Event, ItemKind, Listing, PlayStatus, PlayerCommand,
+    PlayerInfo, RemoteInfo, TrackInfo, Transport, TransportState, LIST_MAX,
+    SBC_CAPABILITIES, SINK_UUID, VOLUME_MAX,
 };
 use crate::policy::{allow_pairing, allow_service, PairingGate};
 
@@ -42,6 +43,8 @@ const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
 const TRANSPORT_IFACE: &str = "org.bluez.MediaTransport1";
 const PLAYER_IFACE: &str = "org.bluez.MediaPlayer1";
+const FOLDER_IFACE: &str = "org.bluez.MediaFolder1";
+const ITEM_IFACE: &str = "org.bluez.MediaItem1";
 const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 const AGENT_PATH: &str = "/org/evoframework/bluetooth/agent";
 const ENDPOINT_PATH: &str = "/org/evoframework/bluetooth/endpoint";
@@ -184,7 +187,55 @@ pub(crate) fn player_from(
         status,
         track,
         position_ms: u32_prop(m, "Position"),
+        browsable: bool_prop(m, "Browsable").unwrap_or(false),
     })
+}
+
+/// A name from a phone's library as the sink shows it: control characters
+/// dropped, the ends trimmed, cut at 256 characters. `None` when nothing
+/// is left.
+pub(crate) fn clean_name(text: &str) -> Option<String> {
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    let cleaned = cleaned.trim();
+    (!cleaned.is_empty()).then(|| cleaned.chars().take(256).collect())
+}
+
+/// A library entry from the stack's properties of it. An entry whose type
+/// the sink does not show (a type the stack does not name) is left out.
+pub(crate) fn item_from(
+    path: &str,
+    m: &HashMap<String, OwnedValue>,
+) -> Option<BrowseItem> {
+    let kind = ItemKind::parse(&string_prop(m, "Type")?)?;
+    Some(BrowseItem {
+        path: path.to_string(),
+        name: string_prop(m, "Name")
+            .and_then(|n| clean_name(&n))
+            .unwrap_or_else(|| "(no name)".to_string()),
+        kind,
+        playable: bool_prop(m, "Playable").unwrap_or(kind == ItemKind::Audio),
+    })
+}
+
+/// The transport to read or set a device's volume on: an active one first,
+/// else the first by path; only one that carries a volume.
+pub(crate) fn volume_transport(managed: &Managed, dev: &str) -> Option<String> {
+    let mut found: Vec<(bool, &str)> = managed
+        .iter()
+        .filter(|(p, _)| {
+            p.as_str()
+                .strip_prefix(dev)
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .filter_map(|(p, i)| {
+            let t = i.get(TRANSPORT_IFACE)?;
+            t.get("Volume")?.downcast_ref::<u16>().ok()?;
+            let idle = string_prop(t, "State").as_deref() != Some("active");
+            Some((idle, p.as_str()))
+        })
+        .collect();
+    found.sort();
+    found.first().map(|f| f.1.to_string())
 }
 
 /// A device's player and volume out of the stack's objects. `dev` is the
@@ -990,6 +1041,9 @@ impl Bluez for SystemBluez {
             PlayerCommand::Stop => "Stop",
             PlayerCommand::Next => "Next",
             PlayerCommand::Previous => "Previous",
+            PlayerCommand::FastForward => "FastForward",
+            PlayerCommand::Rewind => "Rewind",
+            PlayerCommand::Release => "Release",
         };
         self.conn
             .call_method(
@@ -1004,9 +1058,153 @@ impl Bluez for SystemBluez {
         Ok(())
     }
 
+    async fn set_remote_volume(
+        &self,
+        address: &str,
+        raw: u16,
+    ) -> Result<(), BtError> {
+        let adapter = self.adapter_path().await?;
+        let dev = format!(
+            "{adapter}/dev_{}",
+            address.replace(':', "_").to_ascii_uppercase()
+        );
+        let managed = self.managed().await?;
+        let path = volume_transport(&managed, &dev).ok_or(BtError::NotFound)?;
+        self.set_prop(
+            &path,
+            TRANSPORT_IFACE,
+            "Volume",
+            Value::from(raw.min(VOLUME_MAX)),
+        )
+        .await
+    }
+
+    async fn list_items(&self, address: &str) -> Result<Listing, BtError> {
+        let (managed, player) = self.browsable_player(address).await?;
+        let mut filter: HashMap<&str, Value<'_>> = HashMap::new();
+        filter.insert("Start", Value::from(0u32));
+        filter.insert("End", Value::from((LIST_MAX - 1) as u32));
+        let reply = self
+            .conn
+            .call_method(
+                Some(BLUEZ),
+                player.as_str(),
+                Some(FOLDER_IFACE),
+                "ListItems",
+                &(filter,),
+            )
+            .await
+            .map_err(err)?;
+        let listed: Vec<(OwnedObjectPath, HashMap<String, OwnedValue>)> = reply
+            .body()
+            .deserialize()
+            .map_err(|e| BtError::Refused(e.to_string()))?;
+        let folder = managed
+            .get(
+                &OwnedObjectPath::try_from(player.clone())
+                    .map_err(|e| BtError::Refused(e.to_string()))?,
+            )
+            .and_then(|i| i.get(FOLDER_IFACE))
+            .and_then(|f| string_prop(f, "Name"))
+            .and_then(|n| clean_name(&n));
+        Ok(Listing {
+            folder,
+            items: listed
+                .iter()
+                .filter_map(|(p, m)| item_from(p.as_str(), m))
+                .take(LIST_MAX)
+                .collect(),
+        })
+    }
+
+    async fn open_folder(
+        &self,
+        address: &str,
+        path: &str,
+    ) -> Result<(), BtError> {
+        let (_, player) = self.browsable_player(address).await?;
+        let item = item_path_under(&player, path)?;
+        self.conn
+            .call_method(
+                Some(BLUEZ),
+                player.as_str(),
+                Some(FOLDER_IFACE),
+                "ChangeFolder",
+                &(item,),
+            )
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    async fn play_item(
+        &self,
+        address: &str,
+        path: &str,
+    ) -> Result<(), BtError> {
+        let (_, player) = self.browsable_player(address).await?;
+        let item = item_path_under(&player, path)?;
+        self.conn
+            .call_method(
+                Some(BLUEZ),
+                item.as_str(),
+                Some(ITEM_IFACE),
+                "Play",
+                &(),
+            )
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
     fn events(&self) -> broadcast::Receiver<Event> {
         self.tx.subscribe()
     }
+}
+
+impl SystemBluez {
+    /// The stack's objects and the path of a device's player, when it has
+    /// one the phone lets be browsed.
+    async fn browsable_player(
+        &self,
+        address: &str,
+    ) -> Result<(Managed, String), BtError> {
+        let adapter = self.adapter_path().await?;
+        let dev = format!(
+            "{adapter}/dev_{}",
+            address.replace(':', "_").to_ascii_uppercase()
+        );
+        let managed = self.managed().await?;
+        let player = player_path(&managed, &dev).ok_or(BtError::NotFound)?;
+        let browsable = managed
+            .iter()
+            .find(|(p, _)| p.as_str() == player)
+            .and_then(|(_, i)| i.get(PLAYER_IFACE))
+            .and_then(|m| bool_prop(m, "Browsable"))
+            .unwrap_or(false);
+        if !browsable {
+            return Err(BtError::NotFound);
+        }
+        Ok((managed, player))
+    }
+}
+
+/// `path` as an object path, only if it lies under `player`: the sink calls
+/// nothing on the bus that the player's own library did not give.
+pub(crate) fn item_path_under(
+    player: &str,
+    path: &str,
+) -> Result<OwnedObjectPath, BtError> {
+    let under = path
+        .strip_prefix(player)
+        .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1);
+    if !under {
+        return Err(BtError::Refused(
+            "that is not an entry of the phone's library".into(),
+        ));
+    }
+    OwnedObjectPath::try_from(path.to_string())
+        .map_err(|_| BtError::Refused("that is not an object path".into()))
 }
 
 /// A stream taken from the stack: a non-blocking socket of packets.
@@ -1383,5 +1581,125 @@ mod tests {
             vec![(TRANSPORT_IFACE, transport_props("active", 4000))],
         )]);
         assert_eq!(remote_from(&m, DEV).volume, Some(VOLUME_MAX));
+    }
+
+    // ----- browsing, and setting a volume -----
+
+    #[test]
+    fn a_player_says_whether_it_can_be_browsed() {
+        let mut m = player_props("playing", track_dict(vec![]), None);
+        assert!(!player_from(&m).unwrap().browsable, "unsaid is no");
+        m.insert("Browsable".to_string(), ov(true));
+        assert!(player_from(&m).unwrap().browsable);
+        m.insert("Browsable".to_string(), ov(false));
+        assert!(!player_from(&m).unwrap().browsable);
+    }
+
+    fn item_props(name: &str, ty: &str, playable: Option<bool>) -> Props {
+        let mut m = HashMap::new();
+        m.insert("Name".to_string(), ov(name.to_string()));
+        m.insert("Type".to_string(), ov(ty.to_string()));
+        if let Some(p) = playable {
+            m.insert("Playable".to_string(), ov(p));
+        }
+        m
+    }
+
+    #[test]
+    fn a_library_entry_is_read_as_the_phone_named_it() {
+        let a = item_from(
+            "/p/Filesystem/i1",
+            &item_props("Song", "audio", Some(true)),
+        )
+        .unwrap();
+        assert_eq!(
+            (a.name.as_str(), a.kind, a.playable),
+            ("Song", ItemKind::Audio, true)
+        );
+        let f = item_from(
+            "/p/Filesystem",
+            &item_props("Files", "folder", Some(false)),
+        )
+        .unwrap();
+        assert_eq!((f.kind, f.playable), (ItemKind::Folder, false));
+        // unsaid playable: audio plays, a folder does not
+        assert!(
+            item_from("/p/x", &item_props("S", "audio", None))
+                .unwrap()
+                .playable
+        );
+        assert!(
+            !item_from("/p/x", &item_props("S", "folder", None))
+                .unwrap()
+                .playable
+        );
+        // a type the sink does not show is left out
+        assert!(item_from("/p/x", &item_props("S", "hologram", None)).is_none());
+        assert!(item_from("/p/x", &HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn a_name_is_shown_clean_and_a_blank_one_is_not_blank() {
+        assert_eq!(clean_name("  A\u{7}B \n").as_deref(), Some("AB"));
+        assert_eq!(clean_name("\u{7} "), None);
+        assert_eq!(clean_name(&"x".repeat(1000)).unwrap().chars().count(), 256);
+        let nameless =
+            item_from("/p/x", &item_props("\u{7}", "audio", Some(true)))
+                .unwrap();
+        assert_eq!(nameless.name, "(no name)");
+    }
+
+    #[test]
+    fn only_an_entry_under_the_players_own_path_is_called() {
+        const P: &str = "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/player0";
+        assert!(item_path_under(P, &format!("{P}/Filesystem/i1")).is_ok());
+        assert!(item_path_under(P, &format!("{P}/Filesystem")).is_ok());
+        for bad in [
+            P.to_string(),
+            format!("{P}/"),
+            format!("{P}x/Filesystem"),
+            "/org/bluez/hci0".to_string(),
+            "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72".to_string(),
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/player0/Filesystem"
+                .to_string(),
+            format!("{P}/../../../hci0"),
+            "not a path".to_string(),
+            String::new(),
+        ] {
+            assert!(item_path_under(P, &bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_volume_is_set_on_the_transport_that_carries_one_an_active_one_first()
+    {
+        const DEV: &str = "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72";
+        let m = managed_with(vec![
+            (
+                "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/fd0",
+                vec![(TRANSPORT_IFACE, transport_props("idle", 10))],
+            ),
+            (
+                "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/fd1",
+                vec![(TRANSPORT_IFACE, transport_props("active", 99))],
+            ),
+            (
+                "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/fd0",
+                vec![(TRANSPORT_IFACE, transport_props("active", 7))],
+            ),
+        ]);
+        assert_eq!(
+            volume_transport(&m, DEV).as_deref(),
+            Some("/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/fd1")
+        );
+        assert_eq!(
+            volume_transport(&m, "/org/bluez/hci0/dev_11_22_33_44_55_66"),
+            None
+        );
+        let none = managed_with(vec![(
+            "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/fd0",
+            vec![(TRANSPORT_IFACE, HashMap::new())],
+        )]);
+        assert_eq!(volume_transport(&none, DEV), None);
     }
 }

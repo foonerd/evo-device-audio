@@ -4,6 +4,21 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Bluetooth sink 0.4.0 and player 0.1.6: a capable phone is operated from the
+  player. The player has a new verb, `set_capture_progress` (`{ v: 1, capture,
+  elapsed_ms, duration_ms }`): while that capture is the current song,
+  `get_now_playing` and the now_playing subject carry those two numbers as
+  `elapsed_ms` and `duration_ms` in place of the time MPD has had the stream
+  open. The player still refuses to seek a live capture. The Bluetooth sink
+  tells the player how far into its track the phone is (from the phone's own
+  position and track length, every couple of seconds while it plays) and
+  gains: `receiver.bluetooth.control` actions `fast_forward`, `rewind` and
+  `release` (the phone seeks until released; there is no way to name a
+  position); `receiver.bluetooth.set_volume` (`{ v: 1, percent }`, the player's
+  volume sent to the phone); `receiver.bluetooth.list_items`, `open_folder`
+  and `play_item` for a phone that lets its player be browsed (`remote.player
+  .browsable`), which list nothing for a phone that does not. Only an entry a
+  listing handed out can be opened or played.
 - Bluetooth sink 0.3.0: the phone's own controls (AVRCP) are carried across.
   The sink reads what the host stack exposes of a connected phone: its volume
   (the stack's 0 to 127 scale), and its media player (status, position and the

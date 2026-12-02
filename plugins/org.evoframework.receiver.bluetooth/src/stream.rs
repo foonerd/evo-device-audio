@@ -107,6 +107,35 @@ pub struct Stream {
     /// What the capture is to show; the watcher states it to the player now
     /// and again every tick.
     tags: tokio::sync::watch::Sender<Tags>,
+    /// Where the phone is in its track; the watcher tells the player every
+    /// tick.
+    progress: tokio::sync::watch::Sender<Option<ProgressSample>>,
+}
+
+/// Where a phone's track was at the moment it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressSample {
+    /// How far into the track, in milliseconds, when it was read.
+    pub position_ms: u64,
+    /// How long the track is, in milliseconds. Never zero.
+    pub duration_ms: u64,
+    /// When it was read.
+    pub sampled_at: tokio::time::Instant,
+    /// Whether the phone's player was playing then, so the position moves.
+    pub playing: bool,
+}
+
+impl ProgressSample {
+    /// How far into the track the phone is now, held to the track's length.
+    pub fn elapsed_ms(&self) -> u64 {
+        let moved = if self.playing {
+            u64::try_from(self.sampled_at.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        self.position_ms.saturating_add(moved).min(self.duration_ms)
+    }
 }
 
 impl Stream {
@@ -245,9 +274,11 @@ impl Stream {
         };
 
         let (tags_tx, tags_rx) = tokio::sync::watch::channel(tags);
+        let (progress_tx, progress_rx) = tokio::sync::watch::channel(None);
         let watch = tokio::spawn(watch_capture(
             audio.player.clone(),
             tags_rx,
+            progress_rx,
             watch_every,
             id,
             notes,
@@ -264,7 +295,14 @@ impl Stream {
             writer: Some(writer),
             stats,
             tags: tags_tx,
+            progress: progress_tx,
         })
+    }
+
+    /// Say where the phone is in its track, or that it says nothing. The
+    /// player is told at the next tick.
+    pub fn set_progress(&self, progress: Option<ProgressSample>) {
+        self.progress.send_replace(progress);
     }
 
     /// Change what the capture shows. The player is told at once and then
@@ -370,6 +408,7 @@ impl Drop for Stream {
 async fn watch_capture(
     player: Arc<dyn Player>,
     mut tags: tokio::sync::watch::Receiver<Tags>,
+    progress: tokio::sync::watch::Receiver<Option<ProgressSample>>,
     every: Duration,
     id: u64,
     notes: UnboundedSender<Note>,
@@ -387,7 +426,21 @@ async fn watch_capture(
         }
         let now = tags.borrow_and_update().clone();
         match player.set_capture_tags(&now).await {
-            Ok(()) => misses = 0,
+            Ok(()) => {
+                misses = 0;
+                let sample = *progress.borrow();
+                if let Some(sample) = sample {
+                    if let Err(e) = player
+                        .set_capture_progress(
+                            sample.elapsed_ms(),
+                            sample.duration_ms,
+                        )
+                        .await
+                    {
+                        tracing::debug!(error = %e, "the capture's progress was not taken");
+                    }
+                }
+            }
             Err(PlayerError::Absent) => {
                 tracing::info!(
                     "the player ended the capture; ending the stream"

@@ -167,6 +167,12 @@ pub(crate) enum CaptureRequest {
         source: CaptureSource,
         tags: CaptureTags,
     },
+    /// Say where the capture's sender is in its track.
+    SetProgress {
+        source: CaptureSource,
+        elapsed_ms: u64,
+        duration_ms: u64,
+    },
     /// Take the capture out.
     End { source: CaptureSource },
 }
@@ -200,14 +206,28 @@ pub(crate) async fn run(
 ) -> Result<CaptureOutcome, CaptureFailure> {
     match request {
         CaptureRequest::Play { source, tags } => {
+            // A capture played again starts without what the last one said.
+            crate::capture_progress::clear();
             let id = play(conn, source, tags).await?;
             Ok(CaptureOutcome { queue_id: Some(id) })
+        }
+        CaptureRequest::SetProgress {
+            source,
+            elapsed_ms,
+            duration_ms,
+        } => {
+            if find(conn, source).await?.is_none() {
+                return Err(CaptureFailure::Absent);
+            }
+            crate::capture_progress::set(source.uri, *elapsed_ms, *duration_ms);
+            Ok(CaptureOutcome { queue_id: None })
         }
         CaptureRequest::SetTags { source, tags } => {
             set_tags(conn, source, tags).await?;
             Ok(CaptureOutcome { queue_id: None })
         }
         CaptureRequest::End { source } => {
+            crate::capture_progress::clear();
             end(conn, source).await?;
             Ok(CaptureOutcome { queue_id: None })
         }

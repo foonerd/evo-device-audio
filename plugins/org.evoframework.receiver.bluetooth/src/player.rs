@@ -125,6 +125,15 @@ pub trait Player: Send + Sync {
     async fn end_capture(&self) -> Result<(), PlayerError>;
     /// Set the player's volume, 0 to 100.
     async fn set_volume(&self, percent: u8) -> Result<(), PlayerError>;
+    /// Tell the player how far into its track the phone is and how long the
+    /// track is, both in milliseconds, so the capture shows them. Refused
+    /// with [`PlayerError::Absent`] when the capture is no longer in the
+    /// queue.
+    async fn set_capture_progress(
+        &self,
+        elapsed_ms: u64,
+        duration_ms: u64,
+    ) -> Result<(), PlayerError>;
 }
 
 /// The player when none is wired: every call is `Unavailable`, so a stream is
@@ -147,6 +156,13 @@ impl Player for NoPlayer {
         Err(none())
     }
     async fn set_volume(&self, _: u8) -> Result<(), PlayerError> {
+        Err(none())
+    }
+    async fn set_capture_progress(
+        &self,
+        _: u64,
+        _: u64,
+    ) -> Result<(), PlayerError> {
         Err(none())
     }
 }
@@ -234,6 +250,22 @@ impl Player for PeerPlayer {
         self.call("set_volume", json!({ "v": 1, "volume": percent.min(100) }))
             .await
     }
+    async fn set_capture_progress(
+        &self,
+        elapsed_ms: u64,
+        duration_ms: u64,
+    ) -> Result<(), PlayerError> {
+        self.call(
+            "set_capture_progress",
+            json!({
+                "v": 1,
+                "capture": CAPTURE,
+                "elapsed_ms": elapsed_ms,
+                "duration_ms": duration_ms,
+            }),
+        )
+        .await
+    }
 }
 
 /// A recording player for the sink's tests.
@@ -249,6 +281,7 @@ pub(crate) mod fake {
         Tags(Tags),
         End,
         Volume(u8),
+        Progress(u64, u64),
     }
 
     /// Records every call; each verb can be told to fail.
@@ -325,6 +358,14 @@ pub(crate) mod fake {
         }
         async fn set_volume(&self, percent: u8) -> Result<(), PlayerError> {
             self.record(Call::Volume(percent));
+            Ok(())
+        }
+        async fn set_capture_progress(
+            &self,
+            elapsed_ms: u64,
+            duration_ms: u64,
+        ) -> Result<(), PlayerError> {
+            self.record(Call::Progress(elapsed_ms, duration_ms));
             Ok(())
         }
     }

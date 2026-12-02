@@ -1,7 +1,7 @@
 [plugin]
 name = "org.evoframework.playback.mpd"
 # Keep in sync with this crate's Cargo.toml [package].version (PluginIdentity + packaging).
-version = "0.1.5"
+version = "0.1.6"
 contract = 1
 
 # Multi-stocking declaration: this plugin stocks five shelves on
@@ -33,6 +33,7 @@ request_types = [
     "get_stream_format",
     "play_capture",
     "set_capture_tags",
+    "set_capture_progress",
     "end_capture",
 ]
 
@@ -249,6 +250,7 @@ request_types = [
     "get_stream_format",
     "play_capture",
     "set_capture_tags",
+    "set_capture_progress",
     "end_capture",
     # audio.queue.v1 shelf verbs
     "queue.get_queue",

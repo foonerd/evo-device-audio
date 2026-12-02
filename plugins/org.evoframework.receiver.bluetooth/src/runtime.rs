@@ -33,12 +33,13 @@ use tokio::task::JoinHandle;
 
 use crate::bluez::{
     device_of_transport, AdapterInfo, Bluez, BtError, Connector, DeviceInfo,
-    Event, PlayerCommand, PlayerInfo, RemoteInfo, TransportState, VOLUME_MAX,
+    Event, ItemKind, Listing, PlayStatus, PlayerCommand, PlayerInfo,
+    RemoteInfo, TransportState, VOLUME_MAX,
 };
 use crate::player::Tags;
 use crate::policy::{is_address, PairingGate};
 use crate::state::{self, Persisted};
-use crate::stream::{Audio, End, Note, Stream};
+use crate::stream::{Audio, End, Note, ProgressSample, Stream};
 
 /// Subject type of the receiver's state.
 pub const SUBJECT_TYPE: &str = "audio_receiver_bluetooth";
@@ -48,7 +49,7 @@ pub const SUBJECT_SCHEME: &str = "evo.audio.receiver.bluetooth";
 pub const SUBJECT_VALUE: &str = "local";
 
 /// The verbs this plugin answers.
-pub const VERBS: [&str; 7] = [
+pub const VERBS: [&str; 11] = [
     "receiver.bluetooth.get_state",
     "receiver.bluetooth.enable",
     "receiver.bluetooth.disable",
@@ -56,6 +57,10 @@ pub const VERBS: [&str; 7] = [
     "receiver.bluetooth.stop_pairing",
     "receiver.bluetooth.forget_device",
     "receiver.bluetooth.control",
+    "receiver.bluetooth.set_volume",
+    "receiver.bluetooth.list_items",
+    "receiver.bluetooth.open_folder",
+    "receiver.bluetooth.play_item",
 ];
 
 /// The pairing window when the caller names none, in seconds.
@@ -206,6 +211,14 @@ pub struct RemoteBrief {
     pub player: Option<PlayerInfo>,
 }
 
+/// A percentage of the player's volume on the stack's scale of 0 to 127,
+/// rounded to the nearest step.
+pub fn raw_of(percent: u8) -> u16 {
+    let percent = u32::from(percent.min(100));
+    let max = u32::from(VOLUME_MAX);
+    ((percent * max + 50) / 100) as u16
+}
+
 /// The volume on the stack's scale of 0 to 127 as a percentage of the
 /// player's, rounded to the nearest whole number.
 pub fn percent_of(raw: u16) -> u8 {
@@ -294,6 +307,9 @@ struct Inner {
     /// at while its stream was being played. A change from it moves the
     /// player's volume; the value a stream starts with does not.
     volume_seen: Option<u16>,
+    /// The entries of the phone's library that listings have handed out, by
+    /// handle: only these are opened or played. Dropped with the phone.
+    library: std::collections::HashMap<String, (ItemKind, bool)>,
 }
 
 /// A connected phone and what the stack knows of its controls.
@@ -380,6 +396,20 @@ struct ControlPayload {
     action: String,
 }
 
+#[derive(Deserialize)]
+struct VolumePayload {
+    #[serde(default)]
+    v: Option<u32>,
+    percent: u64,
+}
+
+#[derive(Deserialize)]
+struct PathPayload {
+    #[serde(default)]
+    v: Option<u32>,
+    path: String,
+}
+
 fn check_version(v: Option<u32>) -> Result<(), VerbError> {
     if v.is_some_and(|v| v != 1) {
         return Err(VerbError::Invalid("unsupported payload version".into()));
@@ -426,6 +456,31 @@ fn parse_control(payload: &[u8]) -> Result<PlayerCommand, VerbError> {
                 .into(),
         )
     })
+}
+
+fn parse_volume(payload: &[u8]) -> Result<u8, VerbError> {
+    let parsed: VolumePayload =
+        serde_json::from_slice(payload).map_err(|_| {
+            VerbError::Invalid(
+                "the payload is not a valid set_volume request".into(),
+            )
+        })?;
+    check_version(parsed.v)?;
+    u8::try_from(parsed.percent)
+        .ok()
+        .filter(|p| *p <= 100)
+        .ok_or_else(|| VerbError::Invalid("the volume must be 0 to 100".into()))
+}
+
+fn parse_path(payload: &[u8], verb: &str) -> Result<String, VerbError> {
+    let parsed: PathPayload =
+        serde_json::from_slice(payload).map_err(|_| {
+            VerbError::Invalid(format!(
+                "the payload is not a valid {verb} request"
+            ))
+        })?;
+    check_version(parsed.v)?;
+    Ok(parsed.path)
 }
 
 fn parse_forget(payload: &[u8]) -> Result<String, VerbError> {
@@ -482,6 +537,7 @@ impl BluetoothRuntime {
                 parked: None,
                 remote: None,
                 volume_seen: None,
+                library: std::collections::HashMap::new(),
             }),
             publisher: StdMutex::new(None),
         }
@@ -766,6 +822,7 @@ impl BluetoothRuntime {
                     g.devices.clear();
                     g.remote = None;
                     g.volume_seen = None;
+                    g.library.clear();
                     g.powered_by_us = false;
                     g.base = Base::Degraded(reason::UNAVAILABLE.to_string());
                     self.schedule_retry(&mut g);
@@ -1037,6 +1094,13 @@ impl BluetoothRuntime {
                 }
             }
         }
+        let same = match (&g.remote, &found) {
+            (Some(a), Some(b)) => a.device.address == b.device.address,
+            _ => false,
+        };
+        if !same {
+            g.library.clear();
+        }
         g.remote = found;
         self.apply_remote(g).await;
     }
@@ -1064,6 +1128,17 @@ impl BluetoothRuntime {
         if running.stream.tags() != tags {
             running.stream.set_tags(tags);
         }
+        running
+            .stream
+            .set_progress(remote.info.player.as_ref().and_then(|p| {
+                let duration = u64::from(p.track.duration_ms?);
+                (duration > 0).then(|| ProgressSample {
+                    position_ms: u64::from(p.position_ms.unwrap_or(0)),
+                    duration_ms: duration,
+                    sampled_at: tokio::time::Instant::now(),
+                    playing: p.status == PlayStatus::Playing,
+                })
+            }));
         let Some(raw) = remote.info.volume else {
             return;
         };
@@ -1108,6 +1183,180 @@ impl BluetoothRuntime {
                 ),
                 other => VerbError::Remote(format!(
                     "the device or the Bluetooth stack did not take the command: {other}"
+                )),
+            })?;
+            self.envelope_of(&g)
+        };
+        self.publish(&env).await;
+        Ok(env)
+    }
+
+    /// Set the phone's volume, 0 to 100 on the player's scale. The phone is
+    /// told through the stack; what the stack then reports back is not taken
+    /// for the phone moving its own slider.
+    pub async fn set_volume(&self, percent: u8) -> Result<Envelope, VerbError> {
+        let env = {
+            let mut g = self.inner.lock().await;
+            let bluez = g.bluez.clone();
+            let (true, Some(bluez)) = (g.base == Base::Running, bluez) else {
+                return Err(VerbError::Invalid(
+                    "the Bluetooth receiver is not running; enable it first"
+                        .into(),
+                ));
+            };
+            self.follow_remote(&mut g).await;
+            let Some(address) = g
+                .remote
+                .as_ref()
+                .filter(|r| r.info.volume.is_some())
+                .map(|r| r.device.address.clone())
+            else {
+                return Err(VerbError::Invalid(
+                    "no connected device has a volume to set".into(),
+                ));
+            };
+            let raw = raw_of(percent);
+            // Before the write: the stack's report of it is ours, not the
+            // phone's.
+            g.volume_seen = Some(raw);
+            bluez.set_remote_volume(&address, raw).await.map_err(|e| {
+                match e {
+                    BtError::NotFound => VerbError::Invalid(
+                        "no connected device has a volume to set".into(),
+                    ),
+                    other => VerbError::Remote(format!(
+                        "the device or the Bluetooth stack did not take the volume: {other}"
+                    )),
+                }
+            })?;
+            self.envelope_of(&g)
+        };
+        self.publish(&env).await;
+        Ok(env)
+    }
+
+    /// The device whose library is browsed: a connected phone whose player
+    /// the phone lets be browsed.
+    fn browse_target(g: &Inner) -> Option<String> {
+        g.remote
+            .as_ref()
+            .filter(|r| r.info.player.as_ref().is_some_and(|p| p.browsable))
+            .map(|r| r.device.address.clone())
+    }
+
+    /// The entries of the folder the phone's player is open at. A phone that
+    /// does not let its player be browsed lists nothing.
+    pub async fn list_items(&self) -> Result<Listing, VerbError> {
+        let mut g = self.inner.lock().await;
+        let bluez = g.bluez.clone();
+        let (true, Some(bluez)) = (g.base == Base::Running, bluez) else {
+            return Err(VerbError::Invalid(
+                "the Bluetooth receiver is not running; enable it first".into(),
+            ));
+        };
+        self.follow_remote(&mut g).await;
+        let Some(address) = Self::browse_target(&g) else {
+            return Ok(Listing::default());
+        };
+        let listing = match bluez.list_items(&address).await {
+            Ok(l) => l,
+            Err(BtError::NotFound) => return Ok(Listing::default()),
+            Err(other) => {
+                return Err(VerbError::Remote(format!(
+                    "the phone's library could not be listed: {other}"
+                )))
+            }
+        };
+        for item in &listing.items {
+            g.library
+                .insert(item.path.clone(), (item.kind, item.playable));
+        }
+        Ok(listing)
+    }
+
+    /// Open a folder a listing gave, and list what is in it.
+    pub async fn open_folder(&self, path: &str) -> Result<Listing, VerbError> {
+        {
+            let mut g = self.inner.lock().await;
+            let bluez = g.bluez.clone();
+            let (true, Some(bluez)) = (g.base == Base::Running, bluez) else {
+                return Err(VerbError::Invalid(
+                    "the Bluetooth receiver is not running; enable it first"
+                        .into(),
+                ));
+            };
+            self.follow_remote(&mut g).await;
+            let Some(address) = Self::browse_target(&g) else {
+                return Err(VerbError::Invalid(
+                    "no connected device lets its player be browsed".into(),
+                ));
+            };
+            match g.library.get(path) {
+                Some((ItemKind::Folder, _)) => {}
+                Some(_) => {
+                    return Err(VerbError::Invalid(
+                        "that entry is not a folder".into(),
+                    ))
+                }
+                None => {
+                    return Err(VerbError::Invalid(
+                        "that is not an entry the phone's library listed"
+                            .into(),
+                    ))
+                }
+            }
+            bluez
+                .open_folder(&address, path)
+                .await
+                .map_err(|e| match e {
+                    BtError::NotFound => VerbError::Invalid(
+                        "no connected device lets its player be browsed".into(),
+                    ),
+                    other => VerbError::Remote(format!(
+                        "the phone's folder did not open: {other}"
+                    )),
+                })?;
+        }
+        self.list_items().await
+    }
+
+    /// Play an item a listing gave.
+    pub async fn play_item(&self, path: &str) -> Result<Envelope, VerbError> {
+        let env = {
+            let mut g = self.inner.lock().await;
+            let bluez = g.bluez.clone();
+            let (true, Some(bluez)) = (g.base == Base::Running, bluez) else {
+                return Err(VerbError::Invalid(
+                    "the Bluetooth receiver is not running; enable it first"
+                        .into(),
+                ));
+            };
+            self.follow_remote(&mut g).await;
+            let Some(address) = Self::browse_target(&g) else {
+                return Err(VerbError::Invalid(
+                    "no connected device lets its player be browsed".into(),
+                ));
+            };
+            match g.library.get(path) {
+                Some((_, true)) => {}
+                Some(_) => {
+                    return Err(VerbError::Invalid(
+                        "that entry cannot be played".into(),
+                    ))
+                }
+                None => {
+                    return Err(VerbError::Invalid(
+                        "that is not an entry the phone's library listed"
+                            .into(),
+                    ))
+                }
+            }
+            bluez.play_item(&address, path).await.map_err(|e| match e {
+                BtError::NotFound => VerbError::Invalid(
+                    "no connected device lets its player be browsed".into(),
+                ),
+                other => VerbError::Remote(format!(
+                    "the phone did not take the item: {other}"
                 )),
             })?;
             self.envelope_of(&g)
@@ -1348,6 +1597,7 @@ impl BluetoothRuntime {
         g.devices.clear();
         g.remote = None;
         g.volume_seen = None;
+        g.library.clear();
         g.adapter = None;
         self.gate.close();
         g.base = Base::Disabled;
@@ -1387,26 +1637,49 @@ impl BluetoothRuntime {
         verb: &str,
         payload: &[u8],
     ) -> Result<Vec<u8>, VerbError> {
-        let env = match verb {
-            "receiver.bluetooth.get_state" => self.get_state().await,
-            "receiver.bluetooth.enable" => self.enable().await?,
-            "receiver.bluetooth.disable" => self.disable().await?,
-            "receiver.bluetooth.start_pairing" => {
-                self.start_pairing(parse_pairing(payload)?).await?
-            }
-            "receiver.bluetooth.stop_pairing" => self.stop_pairing().await?,
-            "receiver.bluetooth.forget_device" => {
-                self.forget_device(&parse_forget(payload)?).await?
-            }
-            "receiver.bluetooth.control" => {
-                self.control(parse_control(payload)?).await?
-            }
-            other => return Err(VerbError::Unknown(other.to_string())),
+        let listing = |l: Listing| {
+            let mut body = serde_json::to_value(l).unwrap_or_default();
+            body["v"] = serde_json::json!(1);
+            body
         };
-        Ok(
-            serde_json::to_vec(&serde_json::json!({ "v": 1, "state": env }))
-                .unwrap_or_default(),
-        )
+        let body = match verb {
+            "receiver.bluetooth.list_items" => {
+                listing(self.list_items().await?)
+            }
+            "receiver.bluetooth.open_folder" => listing(
+                self.open_folder(&parse_path(payload, "open_folder")?)
+                    .await?,
+            ),
+            _ => {
+                let env = match verb {
+                    "receiver.bluetooth.get_state" => self.get_state().await,
+                    "receiver.bluetooth.enable" => self.enable().await?,
+                    "receiver.bluetooth.disable" => self.disable().await?,
+                    "receiver.bluetooth.start_pairing" => {
+                        self.start_pairing(parse_pairing(payload)?).await?
+                    }
+                    "receiver.bluetooth.stop_pairing" => {
+                        self.stop_pairing().await?
+                    }
+                    "receiver.bluetooth.forget_device" => {
+                        self.forget_device(&parse_forget(payload)?).await?
+                    }
+                    "receiver.bluetooth.control" => {
+                        self.control(parse_control(payload)?).await?
+                    }
+                    "receiver.bluetooth.set_volume" => {
+                        self.set_volume(parse_volume(payload)?).await?
+                    }
+                    "receiver.bluetooth.play_item" => {
+                        self.play_item(&parse_path(payload, "play_item")?)
+                            .await?
+                    }
+                    other => return Err(VerbError::Unknown(other.to_string())),
+                };
+                serde_json::json!({ "v": 1, "state": env })
+            }
+        };
+        Ok(serde_json::to_vec(&body).unwrap_or_default())
     }
 }
 
@@ -2893,6 +3166,7 @@ mod tests {
                 status,
                 track: t,
                 position_ms: Some(1500),
+                browsable: false,
             }),
         }
     }
@@ -3329,5 +3603,498 @@ mod tests {
             }
             other => panic!("expected a retryable failure, got {other:?}"),
         }
+    }
+
+    // ----- seek, the phone's volume, the phone's library, the progress the player shows -----
+
+    fn browsable_remote(volume: Option<u16>) -> RemoteInfo {
+        let mut r = remote(volume, PlayStatus::Playing, track("A", "B", "C"));
+        if let Some(p) = r.player.as_mut() {
+            p.browsable = true;
+        }
+        r
+    }
+
+    fn item(
+        path: &str,
+        name: &str,
+        kind: ItemKind,
+        playable: bool,
+    ) -> crate::bluez::BrowseItem {
+        crate::bluez::BrowseItem {
+            path: path.into(),
+            name: name.into(),
+            kind,
+            playable,
+        }
+    }
+
+    const P0: &str = "/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72/player0";
+
+    fn root_listing() -> Listing {
+        Listing {
+            folder: Some("Library".into()),
+            items: vec![
+                item(
+                    &format!("{P0}/Filesystem"),
+                    "Files",
+                    ItemKind::Folder,
+                    false,
+                ),
+                item(
+                    &format!("{P0}/Filesystem/i1"),
+                    "Song",
+                    ItemKind::Audio,
+                    true,
+                ),
+                item(
+                    &format!("{P0}/Filesystem/i2"),
+                    "Clip",
+                    ItemKind::Video,
+                    false,
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn the_phones_volume_scale_round_trips_through_the_players() {
+        assert_eq!(raw_of(0), 0);
+        assert_eq!(raw_of(100), 127);
+        assert_eq!(raw_of(50), 64);
+        assert_eq!(raw_of(250), 127, "past 100 is the top");
+        for p in 0..=100u8 {
+            assert_eq!(
+                percent_of(raw_of(p)),
+                p,
+                "{p}% survives the round trip"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn seeking_is_a_start_and_a_release_sent_to_the_phones_player() {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(50), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        settle().await;
+        for (word, want) in [
+            ("fast_forward", PlayerCommand::FastForward),
+            ("release", PlayerCommand::Release),
+            ("rewind", PlayerCommand::Rewind),
+            ("release", PlayerCommand::Release),
+        ] {
+            let body = format!(r#"{{"v":1,"action":"{word}"}}"#);
+            r.rt.dispatch_verb("receiver.bluetooth.control", body.as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(
+                r.bt.commands().last(),
+                Some(&(PHONE.to_string(), want))
+            );
+        }
+        assert_eq!(r.bt.commands().len(), 4);
+        // there is no way to name a position
+        for bad in [
+            &br#"{"v":1,"action":"seek"}"#[..],
+            br#"{"v":1,"action":"seek_to","position_ms":5000}"#,
+            br#"{"v":1,"action":"position"}"#,
+            br#"{"v":1,"action":"fast-forward"}"#,
+        ] {
+            assert!(matches!(
+                r.rt.dispatch_verb("receiver.bluetooth.control", bad).await,
+                Err(VerbError::Invalid(_))
+            ));
+        }
+        assert_eq!(r.bt.commands().len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_players_knob_sets_the_phones_volume_and_the_echo_is_not_taken_for_the_phone(
+    ) {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        settle().await;
+        let out =
+            r.rt.dispatch_verb(
+                "receiver.bluetooth.set_volume",
+                br#"{"v":1,"percent":50}"#,
+            )
+            .await
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(j["v"], 1);
+        assert_eq!(r.bt.volumes_set(), [(PHONE.to_string(), 64)]);
+        r.rt.dispatch_verb(
+            "receiver.bluetooth.set_volume",
+            br#"{"v":1,"percent":0}"#,
+        )
+        .await
+        .unwrap();
+        r.rt.dispatch_verb(
+            "receiver.bluetooth.set_volume",
+            br#"{"v":1,"percent":100}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r.bt.volumes_set().iter().map(|v| v.1).collect::<Vec<_>>(),
+            [64, 0, 127]
+        );
+        for bad in [
+            &br#"{"v":1,"percent":101}"#[..],
+            br#"{"v":1,"percent":-1}"#,
+            br#"{"v":1,"percent":"loud"}"#,
+            br#"{"v":1}"#,
+            br#"{"v":2,"percent":10}"#,
+            b"",
+        ] {
+            assert!(matches!(
+                r.rt.dispatch_verb("receiver.bluetooth.set_volume", bad)
+                    .await,
+                Err(VerbError::Invalid(_))
+            ));
+        }
+        assert_eq!(r.bt.volumes_set().len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_volume_the_player_set_does_not_come_back_as_the_phone_moving_it()
+    {
+        let (r, _link) = stream_rig().await;
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(127), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        r.rt.dispatch_verb(
+            "receiver.bluetooth.set_volume",
+            br#"{"v":1,"percent":30}"#,
+        )
+        .await
+        .unwrap();
+        // the stack reports the write back as the phone's volume
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(raw_of(30)), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(volumes(&r).is_empty(), "{:?}", r.player.calls());
+        // a change the phone makes after it is the phone's
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(100), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        player_told(&r, |c| c.contains(&Call::Volume(79))).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_phones_volume_is_refused_when_there_is_none_to_set_and_when_the_stack_will_not(
+    ) {
+        let r = rig().await;
+        let say = |body: &'static str| {
+            let rt = r.rt.clone();
+            async move {
+                rt.dispatch_verb(
+                    "receiver.bluetooth.set_volume",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+        assert!(matches!(
+            say(r#"{"v":1,"percent":10}"#).await,
+            Err(VerbError::Invalid(_))
+        ));
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        assert!(matches!(
+            say(r#"{"v":1,"percent":10}"#).await,
+            Err(VerbError::Invalid(_))
+        ));
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(
+            PHONE,
+            remote(None, PlayStatus::Playing, track("A", "B", "C")),
+        );
+        settle().await;
+        assert!(matches!(
+            say(r#"{"v":1,"percent":10}"#).await,
+            Err(VerbError::Invalid(_))
+        ));
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(40), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        settle().await;
+        r.bt.st.lock().unwrap().refuse_control =
+            Some(BtError::Refused("NotAuthorized".into()));
+        assert!(matches!(
+            say(r#"{"v":1,"percent":10}"#).await,
+            Err(VerbError::Remote(_))
+        ));
+        assert!(r.bt.volumes_set().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_player_is_told_how_far_into_the_phones_track_it_is() {
+        let (r, _link) = stream_rig().await;
+        r.bt.set_connected(PHONE, true);
+        let mut info =
+            remote(Some(127), PlayStatus::Playing, track("A", "B", "C"));
+        info.player.as_mut().unwrap().position_ms = Some(60_000);
+        info.player.as_mut().unwrap().track.duration_ms = Some(200_000);
+        r.bt.set_remote(PHONE, info.clone());
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        player_told(&r, |c| {
+            c.iter().any(|x| {
+                matches!(x, Call::Progress(e, 200_000)
+                if (60_000..65_000).contains(e))
+            })
+        })
+        .await;
+        // a pause stops the clock: what is told does not run on
+        info.player.as_mut().unwrap().status = PlayStatus::Paused;
+        info.player.as_mut().unwrap().position_ms = Some(90_000);
+        r.bt.set_remote(PHONE, info.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let told: Vec<u64> = r
+            .player
+            .calls()
+            .iter()
+            .filter_map(|c| match c {
+                Call::Progress(e, _) => Some(*e),
+                _ => None,
+            })
+            .collect();
+        let last = *told.last().unwrap();
+        assert_eq!(last, 90_000, "{told:?}");
+        // a seek is a new position
+        info.player.as_mut().unwrap().position_ms = Some(10_000);
+        r.bt.set_remote(PHONE, info);
+        player_told(&r, |c| c.contains(&Call::Progress(10_000, 200_000))).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_that_names_no_length_gives_the_player_no_progress() {
+        let (r, _link) = stream_rig().await;
+        r.bt.set_connected(PHONE, true);
+        let mut t = track("A", "B", "C");
+        t.duration_ms = None;
+        r.bt.set_remote(PHONE, remote(Some(127), PlayStatus::Playing, t));
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !r.player
+                .calls()
+                .iter()
+                .any(|c| matches!(c, Call::Progress(..))),
+            "{:?}",
+            r.player.calls()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_that_lets_its_player_be_browsed_says_so() {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(PHONE, browsable_remote(Some(50)));
+        settle().await;
+        let j = serde_json::to_value(r.rt.get_state().await).unwrap();
+        assert_eq!(j["remote"]["player"]["browsable"], true);
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(50), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        settle().await;
+        let j = serde_json::to_value(r.rt.get_state().await).unwrap();
+        assert_eq!(j["remote"]["player"]["browsable"], false);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_that_cannot_be_browsed_lists_nothing_and_opens_nothing() {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_library(PHONE, root_listing());
+        r.bt.set_remote(
+            PHONE,
+            remote(Some(50), PlayStatus::Playing, track("A", "B", "C")),
+        );
+        settle().await;
+        let out =
+            r.rt.dispatch_verb("receiver.bluetooth.list_items", br#"{"v":1}"#)
+                .await
+                .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(j["v"], 1);
+        assert_eq!(j["items"], serde_json::json!([]));
+        for (verb, body) in [
+            (
+                "receiver.bluetooth.open_folder",
+                format!(r#"{{"v":1,"path":"{P0}/Filesystem"}}"#),
+            ),
+            (
+                "receiver.bluetooth.play_item",
+                format!(r#"{{"v":1,"path":"{P0}/Filesystem/i1"}}"#),
+            ),
+        ] {
+            assert!(
+                matches!(
+                    r.rt.dispatch_verb(verb, body.as_bytes()).await,
+                    Err(VerbError::Invalid(_))
+                ),
+                "{verb}"
+            );
+        }
+        assert!(r.bt.browsed().is_empty());
+        // nobody connected at all lists nothing, too
+        let r2 = rig().await;
+        r2.rt.enable().await.unwrap();
+        let out = r2
+            .rt
+            .dispatch_verb("receiver.bluetooth.list_items", b"")
+            .await
+            .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(j["items"], serde_json::json!([]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browsable_phones_library_lists_opens_and_plays_only_what_it_listed(
+    ) {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_library(PHONE, root_listing());
+        r.bt.set_remote(PHONE, browsable_remote(Some(50)));
+        settle().await;
+        let out =
+            r.rt.dispatch_verb("receiver.bluetooth.list_items", br#"{"v":1}"#)
+                .await
+                .unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(j["folder"], "Library");
+        assert_eq!(j["items"][0]["name"], "Files");
+        assert_eq!(j["items"][0]["type"], "folder");
+        assert_eq!(j["items"][1]["type"], "audio");
+        assert_eq!(j["items"][1]["playable"], true);
+        assert_eq!(j["items"][2]["type"], "video");
+        assert_eq!(j["items"][2]["playable"], false);
+        // before anything is listed nothing can be opened or played
+        let open = |p: String| {
+            let rt = r.rt.clone();
+            async move {
+                let body = format!(r#"{{"v":1,"path":"{p}"}}"#);
+                rt.dispatch_verb(
+                    "receiver.bluetooth.open_folder",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+        let play = |p: String| {
+            let rt = r.rt.clone();
+            async move {
+                let body = format!(r#"{{"v":1,"path":"{p}"}}"#);
+                rt.dispatch_verb(
+                    "receiver.bluetooth.play_item",
+                    body.as_bytes(),
+                )
+                .await
+            }
+        };
+        // a folder opens, and the answer is what is in it
+        let out = open(format!("{P0}/Filesystem")).await.unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(j["v"], 1);
+        assert!(j["items"].is_array());
+        assert_eq!(r.bt.browsed(), [format!("open {P0}/Filesystem")]);
+        // an item plays; the answer is the state
+        let out = play(format!("{P0}/Filesystem/i1")).await.unwrap();
+        let j: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(j["state"]["remote"]["device"]["address"], PHONE);
+        // refused: a folder is not played, a song is not opened, a video
+        // cannot be played, and nothing the library did not list is touched
+        for refused in [
+            play(format!("{P0}/Filesystem")).await,
+            open(format!("{P0}/Filesystem/i1")).await,
+            play(format!("{P0}/Filesystem/i2")).await,
+            open("/org/bluez/hci0".to_string()).await,
+            play("/org/bluez/hci0/dev_E0_8F_4C_9E_A7_72".to_string()).await,
+            play(format!("{P0}/Filesystem/never_listed")).await,
+            open("../../etc".to_string()).await,
+        ] {
+            assert!(
+                matches!(refused, Err(VerbError::Invalid(_))),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(
+            r.bt.browsed(),
+            [
+                format!("open {P0}/Filesystem"),
+                format!("play {P0}/Filesystem/i1")
+            ]
+        );
+        // a bad payload is refused and not echoed
+        match r
+            .rt
+            .dispatch_verb(
+                "receiver.bluetooth.play_item",
+                b"{\"path\": 7} SECRETWORD",
+            )
+            .await
+        {
+            Err(VerbError::Invalid(t)) => assert!(!t.contains("SECRETWORD")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_listing_handed_out_is_forgotten_with_the_phone() {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_library(PHONE, root_listing());
+        r.bt.set_remote(PHONE, browsable_remote(Some(50)));
+        settle().await;
+        r.rt.dispatch_verb("receiver.bluetooth.list_items", b"")
+            .await
+            .unwrap();
+        r.bt.set_connected(PHONE, false);
+        settle().await;
+        r.bt.set_connected(PHONE, true);
+        settle().await;
+        let body = format!(r#"{{"v":1,"path":"{P0}/Filesystem"}}"#);
+        assert!(matches!(
+            r.rt.dispatch_verb(
+                "receiver.bluetooth.open_folder",
+                body.as_bytes()
+            )
+            .await,
+            Err(VerbError::Invalid(_))
+        ));
+        assert!(r.bt.browsed().is_empty());
     }
 }

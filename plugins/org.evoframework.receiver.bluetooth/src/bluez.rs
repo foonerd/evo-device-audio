@@ -180,6 +180,9 @@ pub struct PlayerInfo {
     /// Where it is in the track, in milliseconds, when it says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position_ms: Option<u32>,
+    /// Whether the phone lets its player be browsed (the stack's
+    /// `Browsable`). `false` when it does not say.
+    pub browsable: bool,
 }
 
 /// What the stack knows of a connected phone's controls.
@@ -207,6 +210,12 @@ pub enum PlayerCommand {
     Next,
     /// The previous track.
     Previous,
+    /// Start seeking forward; it goes on until another command ends it.
+    FastForward,
+    /// Start seeking back; it goes on until another command ends it.
+    Rewind,
+    /// Let go of the key a fast forward or a rewind holds down.
+    Release,
 }
 
 impl PlayerCommand {
@@ -218,10 +227,67 @@ impl PlayerCommand {
             "stop" => Some(PlayerCommand::Stop),
             "next" => Some(PlayerCommand::Next),
             "previous" => Some(PlayerCommand::Previous),
+            "fast_forward" => Some(PlayerCommand::FastForward),
+            "rewind" => Some(PlayerCommand::Rewind),
+            "release" => Some(PlayerCommand::Release),
             _ => None,
         }
     }
 }
+
+/// What a browsable item is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    /// A folder: it opens, it does not play.
+    Folder,
+    /// A piece of audio.
+    Audio,
+    /// A piece of video.
+    Video,
+}
+
+impl ItemKind {
+    /// The stack's word for an item's type; anything else is not an item
+    /// the sink shows.
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "folder" => Some(ItemKind::Folder),
+            "audio" => Some(ItemKind::Audio),
+            "video" => Some(ItemKind::Video),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of a phone's media library, as the stack lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BrowseItem {
+    /// The entry's handle: the object path the stack gave it. Only a path
+    /// handed out by a listing is taken back by `open_folder` and
+    /// `play_item`.
+    pub path: String,
+    /// What the phone calls it.
+    pub name: String,
+    /// Folder, audio or video.
+    #[serde(rename = "type")]
+    pub kind: ItemKind,
+    /// Whether `play_item` can play it.
+    pub playable: bool,
+}
+
+/// The folder the phone's library is open at, and what is in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Listing {
+    /// The folder's name, when the phone gives one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Its entries, at most [`LIST_MAX`].
+    pub items: Vec<BrowseItem>,
+}
+
+/// The most entries one listing carries.
+pub const LIST_MAX: usize = 200;
 
 /// A taken stream: packets off the link.
 #[async_trait]
@@ -315,6 +381,28 @@ pub trait Bluez: Send + Sync {
         address: &str,
         command: PlayerCommand,
     ) -> Result<(), BtError>;
+    /// Set the volume the stack holds for a device, on its scale of 0 to
+    /// 127 (it tells the phone). [`BtError::NotFound`] when the device has
+    /// no volume to set.
+    async fn set_remote_volume(
+        &self,
+        address: &str,
+        raw: u16,
+    ) -> Result<(), BtError>;
+    /// The entries of the folder the device's player is open at.
+    /// [`BtError::NotFound`] when the device has no browsable player.
+    async fn list_items(&self, address: &str) -> Result<Listing, BtError>;
+    /// Open a folder the last listing gave. [`BtError::NotFound`] when the
+    /// device has no browsable player.
+    async fn open_folder(
+        &self,
+        address: &str,
+        path: &str,
+    ) -> Result<(), BtError>;
+    /// Play an item the last listing gave. [`BtError::NotFound`] when the
+    /// device has no browsable player.
+    async fn play_item(&self, address: &str, path: &str)
+        -> Result<(), BtError>;
     /// Be told of changes.
     fn events(&self) -> broadcast::Receiver<Event>;
 }
@@ -371,7 +459,15 @@ mod tests {
         ] {
             assert_eq!(PlayerCommand::parse(word), Some(cmd));
         }
-        for bad in ["", "Play", "rewind", "fast_forward", "skip"] {
+        for (word, cmd) in [
+            ("fast_forward", PlayerCommand::FastForward),
+            ("rewind", PlayerCommand::Rewind),
+            ("release", PlayerCommand::Release),
+        ] {
+            assert_eq!(PlayerCommand::parse(word), Some(cmd));
+        }
+        for bad in ["", "Play", "skip", "seek", "ff", "fast-forward", "REWIND"]
+        {
             assert_eq!(PlayerCommand::parse(bad), None, "{bad:?}");
         }
     }
@@ -433,6 +529,12 @@ pub(crate) mod fake {
         pub(crate) commands: Vec<(String, PlayerCommand)>,
         /// Sending a command fails with this.
         pub(crate) refuse_control: Option<BtError>,
+        /// Every volume written to a device, on the stack's scale.
+        pub(crate) volumes_set: Vec<(String, u16)>,
+        /// Each device's library: what listing it gives.
+        pub(crate) libraries: std::collections::HashMap<String, Listing>,
+        /// Folders opened and items played, in order.
+        pub(crate) browsed: Vec<String>,
         /// The packet queue of each transport a test has set up.
         pub(crate) links: std::collections::HashMap<
             String,
@@ -511,6 +613,9 @@ pub(crate) mod fake {
                     remotes: std::collections::HashMap::new(),
                     commands: Vec::new(),
                     refuse_control: None,
+                    volumes_set: Vec::new(),
+                    libraries: std::collections::HashMap::new(),
+                    browsed: Vec::new(),
                     links: std::collections::HashMap::new(),
                 }),
                 tx,
@@ -592,6 +697,25 @@ pub(crate) mod fake {
                 .remotes
                 .insert(address.to_string(), info);
             self.send(Event::Remote(address.to_string()));
+        }
+
+        /// A phone's library lists as `listing`.
+        pub(crate) fn set_library(&self, address: &str, listing: Listing) {
+            self.st
+                .lock()
+                .unwrap()
+                .libraries
+                .insert(address.to_string(), listing);
+        }
+
+        /// The volumes written to devices so far.
+        pub(crate) fn volumes_set(&self) -> Vec<(String, u16)> {
+            self.st.lock().unwrap().volumes_set.clone()
+        }
+
+        /// The folders opened and items played so far, in order.
+        pub(crate) fn browsed(&self) -> Vec<String> {
+            self.st.lock().unwrap().browsed.clone()
         }
 
         /// The commands sent to players so far.
@@ -762,6 +886,49 @@ pub(crate) mod fake {
                 return Err(BtError::NotFound);
             }
             s.commands.push((address.to_string(), command));
+            Ok(())
+        }
+        async fn set_remote_volume(
+            &self,
+            address: &str,
+            raw: u16,
+        ) -> Result<(), BtError> {
+            let mut s = self.st.lock().unwrap();
+            if let Some(e) = s.refuse_control.clone() {
+                return Err(e);
+            }
+            if s.remotes.get(address).is_none_or(|r| r.volume.is_none()) {
+                return Err(BtError::NotFound);
+            }
+            s.volumes_set.push((address.to_string(), raw));
+            Ok(())
+        }
+        async fn list_items(&self, address: &str) -> Result<Listing, BtError> {
+            let s = self.st.lock().unwrap();
+            s.libraries.get(address).cloned().ok_or(BtError::NotFound)
+        }
+        async fn open_folder(
+            &self,
+            address: &str,
+            path: &str,
+        ) -> Result<(), BtError> {
+            let mut s = self.st.lock().unwrap();
+            if !s.libraries.contains_key(address) {
+                return Err(BtError::NotFound);
+            }
+            s.browsed.push(format!("open {path}"));
+            Ok(())
+        }
+        async fn play_item(
+            &self,
+            address: &str,
+            path: &str,
+        ) -> Result<(), BtError> {
+            let mut s = self.st.lock().unwrap();
+            if !s.libraries.contains_key(address) {
+                return Err(BtError::NotFound);
+            }
+            s.browsed.push(format!("play {path}"));
             Ok(())
         }
         fn events(&self) -> broadcast::Receiver<Event> {

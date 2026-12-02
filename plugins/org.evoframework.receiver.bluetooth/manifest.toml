@@ -9,7 +9,7 @@
 # disabled.
 [plugin]
 name = "org.evoframework.receiver.bluetooth"
-version = "0.3.0"
+version = "0.4.0"
 contract = 1
 
 [target]
@@ -52,6 +52,10 @@ request_types = [
     "receiver.bluetooth.stop_pairing",
     "receiver.bluetooth.forget_device",
     "receiver.bluetooth.control",
+    "receiver.bluetooth.set_volume",
+    "receiver.bluetooth.list_items",
+    "receiver.bluetooth.open_folder",
+    "receiver.bluetooth.play_item",
 ]
 response_budget_ms = 10000
 
@@ -65,3 +69,9 @@ response_budget_ms = 10000
 # Steering the phone's player is what the transport buttons of the player do,
 # and those carry no scope.
 "receiver.bluetooth.control" = { kind = "none" }
+# The player's knob, and browsing and playing from the phone's library, are
+# operated from the player like its transport buttons: no scope.
+"receiver.bluetooth.set_volume" = { kind = "none" }
+"receiver.bluetooth.list_items" = { kind = "none" }
+"receiver.bluetooth.open_folder" = { kind = "none" }
+"receiver.bluetooth.play_item" = { kind = "none" }
