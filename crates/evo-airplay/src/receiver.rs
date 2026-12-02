@@ -94,8 +94,10 @@ impl ReceiverBuilder {
     }
 
     /// The MAC used as the AirPlay `deviceid`. Default: discovered from the
-    /// first up, non-loopback network interface, with a fixed
-    /// locally-administered fallback.
+    /// network interfaces, preferring a universally administered address (a
+    /// network card's own) over a locally administered one (a virtual or
+    /// access-point interface's), so the id does not change with which
+    /// interfaces are up; with a fixed locally-administered fallback.
     pub fn mac(mut self, mac: [u8; 6]) -> Self {
         self.mac = Some(mac);
         self

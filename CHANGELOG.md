@@ -4,6 +4,19 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- AirPlay receiver 0.2.2: the device id the receiver advertises (`deviceid`, and
+  the name prefix of its `_raop._tcp` service) no longer depends on which
+  network interfaces are up when the receiver starts. It was the address of the
+  first interface by name that was up, so a host whose access point's virtual
+  interface (`ap0`, a locally administered address) was up advertised that
+  address, and the network card's own after the access point had not yet come
+  up. A universally administered address (a network card's own) is now
+  preferred over a locally administered one, then an interface that is up, then
+  the first by name; with only locally administered addresses the choice is as
+  it was. A host that advertised an access point's address advertises its
+  network card's from this version on, once: senders see it as the same device
+  with a new identifier.
+
 - AirPlay receiver 0.2.1: a sender that reaches the receiver by its IPv6
   link-local address (`fe80::/10`, which is how an Apple device on a home
   network commonly does) can now set a stream up. The receiver took the
