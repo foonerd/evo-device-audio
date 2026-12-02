@@ -9,7 +9,7 @@
 //! airplay_sender HOST PORT FRAMES [--password PW] [--pause] [--seek]
 //!     [--loop N] [--meta "TITLE|ARTIST|ALBUM"] [--volume DB] [--hold SECS]
 //!     [--no-teardown] [--dacp DACP-ID/ACTIVE-REMOTE]
-//!     [--progress ELAPSED_S/TOTAL_S] [--artwork FILE]
+//!     [--progress ELAPSED_S/TOTAL_S] [--artwork FILE] [--realtime]
 //! ```
 //!
 //! `--pause` pauses two seconds in for three seconds, then resumes; `--seek`
@@ -20,7 +20,10 @@
 //! first; `--no-teardown` leaves without saying goodbye. `--dacp` puts
 //! `DACP-ID` and `Active-Remote` on every request, as a sender with a remote
 //! control does; `--progress` says how far into a track of that length the
-//! sender is; `--artwork` sends a JPEG or PNG cover.
+//! sender is; `--artwork` sends a JPEG or PNG cover. `--realtime` sends the
+//! frames as a realtime stream — type 96, Apple Lossless, 352 frames to a
+//! packet, UDP, paced as the audio plays — so FRAMES must be Apple Lossless
+//! frames (`tests/data/tone_lr_alac.frames`), not AAC.
 
 use std::net::ToSocketAddrs;
 use std::time::Duration;
@@ -76,8 +79,20 @@ async fn main() -> std::io::Result<()> {
     sender.fp_setup().await?;
     step("SETUP 1", &sender.setup_event().await?)?;
     let key = [0x5au8; 32];
-    let (reply, ports) = sender.setup_stream(103, &key).await?;
-    step("SETUP 2 (buffered)", &reply)?;
+    let realtime = flag("--realtime");
+    let (reply, ports) = if realtime {
+        sender.setup_realtime(&key).await?
+    } else {
+        sender.setup_stream(103, &key).await?
+    };
+    step(
+        if realtime {
+            "SETUP 2 (realtime)"
+        } else {
+            "SETUP 2 (buffered)"
+        },
+        &reply,
+    )?;
     let ports =
         ports.ok_or_else(|| std::io::Error::other("no stream ports"))?;
     step("RECORD", &sender.record().await?)?;
@@ -116,16 +131,35 @@ async fn main() -> std::io::Result<()> {
         };
         step("artwork", &sender.set_artwork(kind, &image).await?)?;
     }
-    let mut data = sender.open_data(ports, &key).await?;
-    for _ in 0..loops {
-        for frame in &frames {
-            data.send_frame(frame).await?;
+    let frames_per_packet = if realtime { 352.0 } else { 1024.0 };
+    let mut data = None;
+    if realtime {
+        let mut channel = sender.open_realtime(ports, &key).await?;
+        // a realtime sender sends as the audio plays: one packet every 352
+        // frames of 44.1 kHz
+        let mut tick = tokio::time::interval(Duration::from_micros(7_980));
+        for _ in 0..loops {
+            for frame in &frames {
+                tick.tick().await;
+                channel.send_frame(frame).await?;
+            }
         }
+    } else {
+        let mut channel = sender.open_data(ports, &key).await?;
+        for _ in 0..loops {
+            for frame in &frames {
+                channel.send_frame(frame).await?;
+            }
+        }
+        data = Some(channel);
     }
     println!("{:<28} {} frames", "sent", frames.len() * loops);
-    step("SETRATEANCHORTIME 1", &sender.set_rate(1, 1_000_000).await?)?;
+    if !realtime {
+        step("SETRATEANCHORTIME 1", &sender.set_rate(1, 1_000_000).await?)?;
+    }
 
-    let seconds = frames.len() as f64 * loops as f64 * 1024.0 / 44_100.0;
+    let seconds =
+        frames.len() as f64 * loops as f64 * frames_per_packet / 44_100.0;
     if let Some(hold) = hold {
         let started = std::time::Instant::now();
         while started.elapsed().as_secs_f64() < hold {
@@ -146,7 +180,7 @@ async fn main() -> std::io::Result<()> {
         tokio::time::sleep(Duration::from_secs_f64(seconds - 2.0 + 1.5)).await;
     } else if flag("--seek") {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let half = u64::from(data.next_seq()) / 2;
+        let half = data.as_ref().map_or(0, |d| u64::from(d.next_seq())) / 2;
         step("FLUSHBUFFERED", &sender.flush_until(half).await?)?;
         tokio::time::sleep(Duration::from_secs_f64(seconds / 2.0 + 1.5)).await;
     } else {

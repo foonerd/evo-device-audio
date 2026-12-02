@@ -820,3 +820,96 @@ async fn a_sender_on_the_ipv6_link_local_address_gets_its_stream_set_up() {
     assert_eq!(peer, IpAddr::V6(*target.ip()));
     assert_eq!(peer_scope, target.scope_id());
 }
+
+/// Pair, run the handshakes and set a realtime stream up.
+async fn begin_realtime(
+    addr: SocketAddr,
+) -> (Sender, evo_airplay::sender::Reply, Option<StreamPorts>) {
+    let mut sender = Sender::connect(addr, "3939").await.expect("pair");
+    sender.fp_setup().await.expect("fp-setup");
+    assert!(sender.setup_event().await.expect("setup 1").is_ok());
+    let (reply, ports) = sender.setup_realtime(&KEY).await.expect("setup 2");
+    (sender, reply, ports)
+}
+
+#[tokio::test]
+async fn a_realtime_stream_is_played_bit_for_bit_and_ends_with_the_connection_open(
+) {
+    use sha2::{Digest, Sha256};
+    // 375 Apple Lossless packets of 352 frames (see
+    // tests/data/make_alac_frames.py): sealed by the sender, sent as UDP
+    // datagrams, opened, decoded and played. The codec is lossless, so what
+    // reaches the sink is exactly the PCM they were made from.
+    let frames = include_bytes!("data/tone_lr_alac.frames");
+    let source = include_str!("data/tone_lr_alac.pcm.sha256");
+    let (factory, pcm) = capture();
+    let gate = CountingGate::new(false);
+    let mut h = start(factory, gate.clone()).await;
+    let (mut sender, reply, ports) = begin_realtime(h.addr).await;
+    assert!(reply.is_ok(), "SETUP: {}", reply.status);
+    let ports = ports.expect("ports");
+    assert_eq!(gate.admits(), 1);
+    assert!(sender.record().await.expect("record").is_ok());
+
+    let mut channel = sender.open_realtime(ports, &KEY).await.expect("open");
+    for frame in parse_frames(frames) {
+        channel.send_frame(frame).await.expect("send");
+        // the sender plays in real time; a millisecond keeps a loopback
+        // socket from being overrun
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let want = 375 * 352 * 2;
+    eventually("all of the audio", || {
+        pcm.lock().expect("pcm").len() >= want
+    })
+    .await;
+    let heard = pcm.lock().expect("pcm").clone();
+    assert_eq!(heard.len(), want);
+    let mut hash = Sha256::new();
+    for sample in &heard {
+        hash.update(sample.to_le_bytes());
+    }
+    let mut got = String::new();
+    for byte in hash.finalize() {
+        use std::fmt::Write;
+        write!(got, "{byte:02x}").unwrap();
+    }
+    assert_eq!(got, source.trim(), "the PCM the stream was made from");
+    let left = channel_hz(&heard, 0, 44_100);
+    let right = channel_hz(&heard, 1, 44_100);
+    assert!((left - 440.0).abs() < 440.0 * 0.02, "left {left} Hz");
+    assert!((right - 880.0).abs() < 880.0 * 0.02, "right {right} Hz");
+    wait_event(&mut h.events, |e| {
+        matches!(
+            e,
+            Event::SessionStarted {
+                rate: 44_100,
+                channels: 2,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // the sender says goodbye: the sink is closed and the gate released, and
+    // its connection is still its own
+    assert!(sender.teardown().await.expect("teardown").is_ok());
+    eventually("the gate is released", || gate.releases() == 1).await;
+    assert!(!sender.is_closed().await);
+}
+
+#[tokio::test]
+async fn a_realtime_stream_of_another_format_is_refused_with_a_400() {
+    let (factory, _pcm) = capture();
+    let gate = CountingGate::new(false);
+    let h = start(factory, gate.clone()).await;
+    // The plain stream setup says AAC-LC with 1024 frames to a packet: as a
+    // realtime stream that is not the one format played.
+    let mut sender = Sender::connect(h.addr, "3939").await.expect("pair");
+    sender.fp_setup().await.expect("fp-setup");
+    assert!(sender.setup_event().await.expect("setup 1").is_ok());
+    let (reply, ports) = sender.setup_stream(96, &KEY).await.expect("setup 2");
+    assert_eq!(reply.code(), 400, "{}", reply.status);
+    assert!(ports.is_none());
+    assert_eq!(gate.admits(), 0, "nothing was admitted");
+}

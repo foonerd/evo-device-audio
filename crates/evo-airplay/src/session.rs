@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::buffered::{packet_seq, split_blocks, AudioDecryptor};
-use crate::decode::AacDecoder;
+use crate::decode::{AacDecoder, AlacDecoder, ALAC_FRAMES_PER_PACKET};
 use crate::dmap;
 use crate::events::{Event, EventSender};
 use crate::player::{
@@ -28,9 +28,18 @@ use crate::player::{
 use crate::policy::{Admission, SessionGate};
 use crate::sink::{AudioSink, SinkFactory};
 
-/// The one stream type this receiver plays: buffered audio, in the `type`
-/// field of the SETUP `streams` array. Realtime streams (type 96) are refused.
+/// The stream type of buffered audio, in the `type` field of the SETUP
+/// `streams` array: a TCP stream of AAC-LC.
 const TYPE_BUFFERED: u64 = 103;
+
+/// The other stream type played: realtime audio, a UDP stream of RTP packets
+/// in the `type` field of the SETUP `streams` array. Only Apple Lossless
+/// (below) is played in it.
+const TYPE_REALTIME: u64 = 96;
+
+/// The `audioFormat` of the one realtime format played: Apple Lossless,
+/// 44.1 kHz, 16-bit, stereo (the `0x40000` bit of the sender's format mask).
+const AUDIO_FORMAT_ALAC_44100_16_2: u64 = 0x40000;
 
 /// Why a `SETUP` could not be completed, and so which answer the sender gets.
 #[derive(Debug)]
@@ -117,8 +126,10 @@ pub struct Session {
     /// reader), ended with the stream. The event channel is not among them:
     /// it belongs to the connection, and a sender may stream again on it.
     stream_tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// The playback thread, alive for the duration of a buffered stream.
+    /// The playback thread, alive for the duration of a stream.
     player: Option<Player>,
+    /// What the running realtime stream has done with its packets.
+    realtime: Arc<RealtimeStats>,
     /// Control handle for the player (pause/resume, flush) from the RTSP path.
     player_control: Option<PlayerSender>,
     /// `FLUSHBUFFERED` boundary: the reader drops arriving audio packets with
@@ -194,6 +205,7 @@ impl Session {
             remote: None,
             stream_tasks: Vec::new(),
             player: None,
+            realtime: Arc::new(RealtimeStats::default()),
             player_control: None,
             flush_until_seq: Arc::new(AtomicU64::new(0)),
             track: TrackAnchor::default(),
@@ -313,7 +325,13 @@ impl Session {
         // Only buffered audio (type 103) is played: a TCP data channel that
         // is decrypted, decoded and delivered to the sink. A stream this
         // receiver cannot play is refused, never accepted and silenced.
-        if stream_type != Some(TYPE_BUFFERED) {
+        // Realtime audio is played in one format only: 44.1 kHz 16-bit stereo
+        // Apple Lossless, 352 frames to a packet. Anything else is refused as
+        // before, whatever its type.
+        let realtime = stream_type == Some(TYPE_REALTIME)
+            && self.audio_format == Some(AUDIO_FORMAT_ALAC_44100_16_2)
+            && spf == Some(u64::from(ALAC_FRAMES_PER_PACKET));
+        if stream_type != Some(TYPE_BUFFERED) && !realtime {
             // Say what was asked for: the format and the frame size choose
             // the decoder. The key itself is never named, only its length.
             let format = self
@@ -324,7 +342,10 @@ impl Session {
             let key_len = self.stream_key.as_ref().map_or(0, Vec::len);
             return Err(SetupError::Invalid(format!(
                 "stream type {stream_type:?} is not supported; only buffered \
-                 audio ({TYPE_BUFFERED}) is played \
+                 audio ({TYPE_BUFFERED}) and realtime Apple Lossless \
+                 ({TYPE_REALTIME}, audioFormat \
+                 {AUDIO_FORMAT_ALAC_44100_16_2:#x}, spf \
+                 {ALAC_FRAMES_PER_PACKET}) are played \
                  (audioFormat={format} spf={frame} shk={key_len} bytes)"
             )));
         }
@@ -332,7 +353,7 @@ impl Session {
         // Nothing for the stream exists until the host's gate agrees, and the
         // gate is told when a stream it admitted did not get as far as playing.
         self.admit()?;
-        let (data_port, control_port) = match self.open_stream().await {
+        let (data_port, control_port) = match self.open_stream(realtime).await {
             Ok(ports) => ports,
             Err(e) => {
                 self.release();
@@ -344,8 +365,13 @@ impl Session {
         );
 
         let mut stream_response = Dictionary::new();
+        let answered_type = if realtime {
+            TYPE_REALTIME
+        } else {
+            TYPE_BUFFERED
+        };
         stream_response
-            .insert("type".into(), Value::Integer(TYPE_BUFFERED.into()));
+            .insert("type".into(), Value::Integer(answered_type.into()));
         stream_response.insert(
             "dataPort".into(),
             Value::Integer(u64::from(data_port).into()),
@@ -354,11 +380,13 @@ impl Session {
             "controlPort".into(),
             Value::Integer(u64::from(control_port).into()),
         );
-        // A buffered-audio ring the sender can push ahead into (~8 MB).
-        stream_response.insert(
-            "audioBufferSize".into(),
-            Value::Integer(8_388_608u64.into()),
-        );
+        if !realtime {
+            // A buffered-audio ring the sender can push ahead into (~8 MB).
+            stream_response.insert(
+                "audioBufferSize".into(),
+                Value::Integer(8_388_608u64.into()),
+            );
+        }
 
         let mut response = Dictionary::new();
         response.insert(
@@ -391,12 +419,19 @@ impl Session {
         }
     }
 
-    /// Bind the control channel and start the buffered pipeline. Returns the
-    /// data and control ports.
-    async fn open_stream(&mut self) -> Result<(u16, u16), SetupError> {
+    /// Bind the control channel and start the buffered pipeline, or the
+    /// realtime one. Returns the data and control ports.
+    async fn open_stream(
+        &mut self,
+        realtime: bool,
+    ) -> Result<(u16, u16), SetupError> {
         let control = UdpSocket::bind(self.bind_addr()).await?;
         let control_port = control.local_addr()?.port();
-        let data_port = self.start_buffered_audio().await?;
+        let data_port = if realtime {
+            self.start_realtime_audio().await?
+        } else {
+            self.start_buffered_audio().await?
+        };
         self.stream_tasks
             .push(tokio::spawn(audio_channel(control, "control")));
         Ok((data_port, control_port))
@@ -450,6 +485,29 @@ impl Session {
         let listener = TcpListener::bind(self.bind_addr()).await?;
         let port = listener.local_addr()?.port();
 
+        let sender = self.begin_session(rate, channels, sink);
+        let max_queued = crate::player::max_queued_samples(rate, channels);
+        self.stream_tasks.push(tokio::spawn(buffered_audio(
+            listener,
+            decryptor,
+            decoder,
+            sender,
+            max_queued,
+            self.flush_until_seq.clone(),
+        )));
+        debug!("buffered audio: TCP data port {port}, {rate} Hz {channels}ch");
+        Ok(port)
+    }
+
+    /// Announce the session to the host and start its playback thread on
+    /// `sink`: the part of starting a stream that does not depend on how the
+    /// audio arrives. Returns the handle the audio is played through.
+    fn begin_session(
+        &mut self,
+        rate: u32,
+        channels: u8,
+        sink: Box<dyn AudioSink>,
+    ) -> PlayerSender {
         // A new stream is a fresh sequence-number epoch: a boundary left over
         // from an earlier stream on this connection would silently discard
         // the new stream's audio (measured at ~47 s in one session).
@@ -484,17 +542,75 @@ impl Session {
         let sender = player.sender();
         self.player_control = Some(player.sender());
         self.player = Some(player);
+        sender
+    }
+
+    /// Start the realtime pipeline — UDP datagram → decrypt → Apple Lossless
+    /// decode → play — and bind its data socket. Returns the bound port.
+    /// As for the buffered stream, everything that can fail does so before
+    /// the session is announced: the key, the decoder, the sink, the port.
+    async fn start_realtime_audio(&mut self) -> Result<u16, SetupError> {
+        let (rate, channels) = (44_100, 2);
+        let decryptor = self
+            .stream_key
+            .as_deref()
+            .and_then(AudioDecryptor::new)
+            .ok_or_else(|| {
+                SetupError::Invalid(
+                    "realtime stream without a valid session key".into(),
+                )
+            })?;
+        let decoder = AlacDecoder::new().map_err(|e| {
+            SetupError::Unavailable(format!("Apple Lossless decoder: {e}"))
+        })?;
+        let sink = self.acquire_sink(rate, channels).await?;
+        let socket = UdpSocket::bind(self.bind_addr()).await?;
+        let port = socket.local_addr()?.port();
+
+        let sender = self.begin_session(rate, channels, sink);
+        self.realtime = Arc::new(RealtimeStats::default());
         let max_queued = crate::player::max_queued_samples(rate, channels);
-        self.stream_tasks.push(tokio::spawn(buffered_audio(
-            listener,
+        self.stream_tasks.push(tokio::spawn(realtime_audio(
+            socket,
             decryptor,
             decoder,
             sender,
             max_queued,
-            self.flush_until_seq.clone(),
+            self.realtime.clone(),
         )));
-        debug!("buffered audio: TCP data port {port}, {rate} Hz {channels}ch");
+        debug!("realtime audio: UDP data port {port}, {rate} Hz {channels}ch");
         Ok(port)
+    }
+
+    /// What the running realtime stream has done with the packets it was
+    /// sent (all zero when there is none).
+    #[cfg(test)]
+    pub(crate) fn realtime_counts(&self) -> RealtimeCounts {
+        self.realtime.counts()
+    }
+
+    /// Say, as a realtime stream ends, how many of its packets were dropped
+    /// and why. Silent when it dropped none.
+    fn report_realtime(&self) {
+        let c = self.realtime.counts();
+        let dropped = c.undecryptable + c.undecodable + c.shed;
+        if dropped > 0 {
+            warn!(
+                "realtime audio ended: {} packets received, {} played, \
+                 {} dropped ({} did not decrypt, {} did not decode, {} shed)",
+                c.received,
+                c.played,
+                dropped,
+                c.undecryptable,
+                c.undecodable,
+                c.shed
+            );
+        } else if c.received > 0 {
+            debug!(
+                "realtime audio ended: {} packets received, all played",
+                c.received
+            );
+        }
     }
 
     /// Handle `SETRATEANCHORTIME`: the sender's play/pause rate (and the RTP
@@ -730,6 +846,8 @@ impl Session {
     /// that ignores its stop signal delays the release; it cannot stall the
     /// runtime.
     fn close_stream(&mut self) {
+        self.report_realtime();
+        self.realtime = Arc::new(RealtimeStats::default());
         self.end_session();
         for task in self.stream_tasks.drain(..) {
             task.abort();
@@ -943,6 +1061,107 @@ async fn buffered_audio(
     debug!("buffered audio disconnected ({decrypt_failures} decrypt failures, {skipped} skipped)");
 }
 
+/// What the realtime stream has done with the datagrams it was sent.
+#[derive(Debug, Default)]
+struct RealtimeStats {
+    received: AtomicU64,
+    played: AtomicU64,
+    undecryptable: AtomicU64,
+    undecodable: AtomicU64,
+    shed: AtomicU64,
+}
+
+/// A snapshot of [`RealtimeStats`]: every datagram received is one of played,
+/// undecryptable (it did not open with the stream's key), undecodable (it
+/// opened and was not a good Apple Lossless packet) or shed (the player was
+/// too far behind to take it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RealtimeCounts {
+    /// Datagrams that arrived.
+    pub received: u64,
+    /// Packets decoded and handed to the player.
+    pub played: u64,
+    /// Datagrams dropped because they did not decrypt.
+    pub undecryptable: u64,
+    /// Packets dropped because they did not decode.
+    pub undecodable: u64,
+    /// Packets dropped because the player's queue was full.
+    pub shed: u64,
+}
+
+impl RealtimeStats {
+    fn counts(&self) -> RealtimeCounts {
+        let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        RealtimeCounts {
+            received: get(&self.received),
+            played: get(&self.played),
+            undecryptable: get(&self.undecryptable),
+            undecodable: get(&self.undecodable),
+            shed: get(&self.shed),
+        }
+    }
+}
+
+/// The realtime-audio pipeline: take each UDP datagram the sender sends to
+/// the data port, open it with the stream key, decode the Apple Lossless
+/// frame, and hand the PCM to the player in the order the datagrams arrive.
+/// There is no clock and no reordering: the sender sends at the rate it
+/// plays. A datagram that does not open or decode is dropped and counted, and
+/// when the player's queue is full the packet is shed rather than waited for,
+/// which would only delay everything after it.
+async fn realtime_audio(
+    socket: UdpSocket,
+    decryptor: AudioDecryptor,
+    mut decoder: AlacDecoder,
+    player: PlayerSender,
+    max_queued: usize,
+    stats: Arc<RealtimeStats>,
+) {
+    let mut datagram = vec![0u8; 4096];
+    loop {
+        let n = match socket.recv(&mut datagram).await {
+            Ok(n) => n,
+            Err(e) => {
+                warn!("realtime audio socket error: {e}");
+                return;
+            }
+        };
+        let received = stats.received.fetch_add(1, Ordering::Relaxed) + 1;
+        let Some(audio) = decryptor.decrypt_realtime(&datagram[..n]) else {
+            let dropped =
+                stats.undecryptable.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped <= 3 || dropped % 250 == 0 {
+                debug!("realtime audio: {dropped} datagrams did not decrypt");
+            }
+            continue;
+        };
+        match decoder.decode(&audio.payload) {
+            Ok(pcm) if !pcm.is_empty() => {
+                if player.pending_samples() > max_queued {
+                    let shed = stats.shed.fetch_add(1, Ordering::Relaxed) + 1;
+                    if shed <= 3 || shed % 250 == 0 {
+                        debug!("realtime audio: {shed} packets shed");
+                    }
+                } else {
+                    player.play(u64::from(audio.seq), audio.timestamp, pcm);
+                    stats.played.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let dropped =
+                    stats.undecodable.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped <= 3 || dropped % 250 == 0 {
+                    debug!("realtime audio: decode error ({dropped}): {e}");
+                }
+            }
+        }
+        if received == 1 {
+            debug!("realtime audio: first datagram, {n} bytes");
+        }
+    }
+}
+
 /// The `FLUSHBUFFERED` discard filter for still-arriving packets: skip while
 /// `seq` is below the boundary, and **clear the boundary the moment the
 /// stream reaches it** — the flush is then complete. A boundary that outlived
@@ -971,6 +1190,7 @@ fn skip_before_boundary(flush_until_seq: &AtomicU64, seq: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::AlacDecoder;
     use std::net::Ipv4Addr;
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -1172,6 +1392,333 @@ mod tests {
             why.contains("audioFormat=absent spf=absent shk=0 bytes"),
             "{why}"
         );
+    }
+
+    /// A capturing sink: everything the player writes, in order.
+    struct Capture(Arc<Mutex<Vec<i16>>>);
+
+    impl AudioSink for Capture {
+        fn write(&mut self, pcm: &[i16]) {
+            self.0.lock().unwrap().extend_from_slice(pcm);
+        }
+        fn flush(&mut self) {}
+    }
+
+    /// A session whose sink keeps what it is given.
+    fn session_capturing(
+    ) -> (Session, UnboundedReceiver<Event>, Arc<Mutex<Vec<i16>>>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let pcm = Arc::new(Mutex::new(Vec::new()));
+        let sink = pcm.clone();
+        let factory: SinkFactory =
+            Arc::new(move |_, _| Ok(Box::new(Capture(sink.clone()))));
+        let gate = Arc::new(crate::policy::SingleSession::new());
+        (Session::new(local(), peer(), factory, gate, tx), rx, pcm)
+    }
+
+    const REALTIME_KEY: [u8; 32] = [0x5a; 32];
+
+    /// One realtime datagram as a sender makes it: RTP header, sealed
+    /// payload, nonce suffix.
+    fn realtime_datagram(seq: u16, payload: &[u8]) -> Vec<u8> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+        let mut header = vec![0x80, 0x60];
+        header.extend_from_slice(&seq.to_be_bytes());
+        header.extend_from_slice(&(u32::from(seq) * 352).to_be_bytes());
+        header.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        let nonce8 = (u64::from(seq) + 1).to_le_bytes();
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&nonce8);
+        let sealed = ChaCha20Poly1305::new(Key::from_slice(&REALTIME_KEY))
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: payload,
+                    aad: &header[4..12],
+                },
+            )
+            .unwrap();
+        let mut datagram = header;
+        datagram.extend_from_slice(&sealed);
+        datagram.extend_from_slice(&nonce8);
+        datagram
+    }
+
+    /// The ports a SETUP answer names for its one stream.
+    fn answered_ports(answer: &[u8]) -> (u64, u64, u64, bool) {
+        let value = Value::from_reader(io::Cursor::new(answer)).unwrap();
+        let stream = value
+            .as_dictionary()
+            .unwrap()
+            .get("streams")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .as_dictionary()
+            .unwrap()
+            .clone();
+        let int = |k: &str| {
+            stream
+                .get(k)
+                .and_then(Value::as_unsigned_integer)
+                .unwrap_or(0)
+        };
+        (
+            int("type"),
+            int("dataPort"),
+            int("controlPort"),
+            stream.get("audioBufferSize").is_some(),
+        )
+    }
+
+    /// Wait for `check`, polling for up to five seconds.
+    async fn eventually(mut check: impl FnMut() -> bool) -> bool {
+        for _ in 0..250 {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_realtime_apple_lossless_stream_is_set_up_decrypted_decoded_and_played(
+    ) {
+        let (mut session, mut events, pcm) = session_capturing();
+        let body = stream_setup(
+            96,
+            Some(0x40000),
+            Some(352),
+            Some(REALTIME_KEY.to_vec()),
+        );
+        let answer = session
+            .handle_setup(&body)
+            .await
+            .expect("realtime Apple Lossless is accepted");
+        let (kind, data, control, buffer_ring) = answered_ports(&answer);
+        assert_eq!(kind, 96);
+        assert!(data > 0 && control > 0 && data != control);
+        assert!(!buffer_ring, "a realtime stream has no buffer ring");
+        assert_eq!(
+            events.try_recv(),
+            Ok(Event::SessionStarted {
+                rate: 44100,
+                channels: 2,
+                peer: peer(),
+                peer_scope: 0,
+            })
+        );
+        assert!(session.is_streaming());
+
+        // the sender's packets, in order, over UDP to the data port
+        let frames = include_bytes!("../tests/data/tone_lr_alac.frames");
+        let packets = crate::sender::parse_frames(frames);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (i, packet) in packets.iter().take(5).enumerate() {
+            let datagram = realtime_datagram(100 + i as u16, packet);
+            socket
+                .send_to(&datagram, ("127.0.0.1", data as u16))
+                .await
+                .unwrap();
+        }
+        let mut reference = AlacDecoder::new().unwrap();
+        let want: Vec<i16> = packets
+            .iter()
+            .take(5)
+            .flat_map(|p| reference.decode(p).unwrap())
+            .collect();
+        assert_eq!(want.len(), 5 * 352 * 2);
+        assert!(
+            eventually(|| pcm.lock().unwrap().len() >= want.len()).await,
+            "the audio reached the sink"
+        );
+        assert_eq!(*pcm.lock().unwrap(), want, "decoded, in packet order");
+    }
+
+    /// Seal `payload` as a realtime datagram with another key.
+    fn realtime_datagram_with_key(
+        key: &[u8; 32],
+        seq: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+        let mut header = vec![0x80, 0x60];
+        header.extend_from_slice(&seq.to_be_bytes());
+        header.extend_from_slice(&(u32::from(seq) * 352).to_be_bytes());
+        header.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        let nonce8 = (u64::from(seq) + 1).to_le_bytes();
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&nonce8);
+        let sealed = ChaCha20Poly1305::new(Key::from_slice(key))
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: payload,
+                    aad: &header[4..12],
+                },
+            )
+            .unwrap();
+        let mut datagram = header;
+        datagram.extend_from_slice(&sealed);
+        datagram.extend_from_slice(&nonce8);
+        datagram
+    }
+
+    #[tokio::test]
+    async fn a_realtime_datagram_that_does_not_open_or_decode_is_dropped_and_counted(
+    ) {
+        let (mut session, _events, pcm) = session_capturing();
+        let body = stream_setup(
+            96,
+            Some(0x40000),
+            Some(352),
+            Some(REALTIME_KEY.to_vec()),
+        );
+        let answer = session.handle_setup(&body).await.unwrap();
+        let (_, data, _, _) = answered_ports(&answer);
+        let frames = include_bytes!("../tests/data/tone_lr_alac.frames");
+        let packets = crate::sender::parse_frames(frames);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let send = |datagram: Vec<u8>| {
+            let socket = &socket;
+            async move {
+                socket
+                    .send_to(&datagram, ("127.0.0.1", data as u16))
+                    .await
+                    .unwrap();
+                // one at a time: the order they arrive in is the order sent
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let noise: Vec<u8> = (0..120u32).map(|i| (i * 7 + 3) as u8).collect();
+        send(realtime_datagram(1, packets[0])).await;
+        send(realtime_datagram(2, packets[1])).await;
+        send(noise.clone()).await; // not sealed at all
+        send(realtime_datagram_with_key(&[9; 32], 3, packets[2])).await; // another key
+        send(realtime_datagram(4, &noise)).await; // opens, is not a packet
+        send(vec![0x80, 0x60, 0, 5]).await; // too short to be anything
+        send(realtime_datagram(6, packets[2])).await;
+        send(realtime_datagram(7, packets[3])).await;
+
+        let mut reference = AlacDecoder::new().unwrap();
+        let want: Vec<i16> = [0, 1, 2, 3]
+            .iter()
+            .flat_map(|&i| reference.decode(packets[i]).unwrap())
+            .collect();
+        assert!(
+            eventually(|| pcm.lock().unwrap().len() >= want.len()).await,
+            "the good packets played"
+        );
+        assert_eq!(*pcm.lock().unwrap(), want, "only the good ones, in order");
+        assert_eq!(
+            session.realtime_counts(),
+            RealtimeCounts {
+                received: 8,
+                played: 4,
+                undecryptable: 3,
+                undecodable: 1,
+                shed: 0,
+            }
+        );
+        assert!(session.is_streaming(), "a bad datagram ends nothing");
+    }
+
+    #[tokio::test]
+    async fn a_realtime_packet_is_shed_when_the_player_is_far_behind() {
+        // a sink that does not take what it is given until it is let go
+        struct Held(Arc<std::sync::atomic::AtomicBool>);
+        impl AudioSink for Held {
+            fn write(&mut self, _pcm: &[i16]) {
+                while !self.0.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            fn flush(&mut self) {}
+            fn stop_signal(
+                &self,
+            ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+                Some(self.0.clone())
+            }
+        }
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = release.clone();
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        let factory: SinkFactory =
+            Arc::new(move |_, _| Ok(Box::new(Held(held.clone()))));
+        let gate = Arc::new(crate::policy::SingleSession::new());
+        let mut session = Session::new(local(), peer(), factory, gate, tx);
+        let body = stream_setup(
+            96,
+            Some(0x40000),
+            Some(352),
+            Some(REALTIME_KEY.to_vec()),
+        );
+        let answer = session.handle_setup(&body).await.unwrap();
+        let (_, data, _, _) = answered_ports(&answer);
+        let frames = include_bytes!("../tests/data/tone_lr_alac.frames");
+        let packets = crate::sender::parse_frames(frames);
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // two seconds of queue is 250 packets: send all 375 and more
+        for i in 0..375u16 {
+            let datagram = realtime_datagram(i, packets[usize::from(i)]);
+            socket
+                .send_to(&datagram, ("127.0.0.1", data as u16))
+                .await
+                .unwrap();
+            if i % 25 == 24 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        // (loopback UDP is not guaranteed to deliver a burst: wait for most
+        // of them, then account for every one that did arrive)
+        assert!(
+            eventually(|| session.realtime_counts().received >= 300).await,
+            "most arrived: {:?}",
+            session.realtime_counts()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let c = session.realtime_counts();
+        assert!(c.shed > 0, "the late ones were shed: {c:?}");
+        assert_eq!(c.played + c.shed, c.received, "{c:?}");
+        assert_eq!(c.undecryptable + c.undecodable, 0);
+        release.store(true, Ordering::Release);
+    }
+
+    #[tokio::test]
+    async fn a_realtime_stream_of_any_other_format_or_frame_size_is_still_refused(
+    ) {
+        let key = Some(REALTIME_KEY.to_vec());
+        for (format, spf) in [
+            (Some(0x400000), Some(352)), // AAC-LC
+            (Some(0x80000), Some(352)),  // Apple Lossless 24-bit
+            (Some(0x40000), Some(480)),  // another frame size
+            (Some(0x40000), None),
+            (None, Some(352)),
+        ] {
+            let (mut session, mut events, _pcm) = session_capturing();
+            let body = stream_setup(96, format, spf, key.clone());
+            let Err(SetupError::Invalid(why)) =
+                session.handle_setup(&body).await
+            else {
+                panic!("refused: {format:?} {spf:?}")
+            };
+            assert!(why.contains("stream type Some(96) is not supported"));
+            assert!(!session.is_streaming());
+            assert!(events.try_recv().is_err(), "nothing was announced");
+        }
+        // a realtime stream with no usable key is refused too
+        for shk in [None, Some(vec![1u8; 16])] {
+            let (mut session, mut events, _pcm) = session_capturing();
+            let body = stream_setup(96, Some(0x40000), Some(352), shk);
+            assert!(matches!(
+                session.handle_setup(&body).await,
+                Err(SetupError::Invalid(_))
+            ));
+            assert!(events.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

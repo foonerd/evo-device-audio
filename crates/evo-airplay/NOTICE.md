@@ -1,9 +1,9 @@
 # NOTICE — evo-airplay
 
 `evo-airplay` is the AirPlay 2 audio receiver library used by the AirPlay
-receiver plugin. It receives buffered AirPlay 2 audio and hands the decoded
-PCM and session events to its host. It is part of this repository and is
-maintained here.
+receiver plugin. It receives buffered and realtime AirPlay 2 audio and hands
+the decoded PCM and session events to its host. It is part of this repository
+and is maintained here.
 
 ## Where it comes from
 
@@ -25,6 +25,10 @@ released under the repository's Apache-2.0 licence.
 ### Changes made here
 
 - Builds and tests on the repository's pinned Rust toolchain (1.85).
+- Realtime audio (UDP, one datagram per Apple Lossless packet at 44.1 kHz,
+  16-bit, stereo) is played in addition to buffered audio: opened with the
+  stream key, decoded with the `symphonia` Apple Lossless codec and played in
+  arrival order; a damaged datagram is dropped and counted.
 - Logging uses `tracing`, as the rest of the repository does.
 - Public names, the default receiver name and the advertised model string are
   this project's.
@@ -35,7 +39,9 @@ released under the repository's Apache-2.0 licence.
   stream before anything for it exists, and end the running session. By
   default one stream at a time is admitted.
 - A stream is never accepted that cannot be played: an audio sink that cannot
-  be created, or a stream type other than buffered audio, is refused.
+  be created, or a stream of a type or format it does not play (anything but
+  buffered AAC-LC and realtime Apple Lossless at 44.1 kHz, 16-bit, stereo), is
+  refused.
 - A sink blocked on its device can be stopped, and ending a session never
   blocks the async runtime.
 - Pairing attempts are limited per peer; the pairing verifier checks the shape

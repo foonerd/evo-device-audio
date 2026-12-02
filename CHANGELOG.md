@@ -4,6 +4,20 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- AirPlay receiver 0.3.0: realtime audio is played, so an app that sends its
+  audio as a realtime stream (Spotify on an iPhone or iPad, for one) can be
+  AirPlayed to the receiver. A realtime stream is accepted in one format only:
+  Apple Lossless at 44.1 kHz, 16-bit, stereo, 352 frames to a packet
+  (`audioFormat` `0x40000`, `spf` 352, a 32-byte key); the receiver opens
+  each UDP datagram with the stream key, decodes it and plays it in the order
+  it arrives, with no clock of its own. A datagram that does not open or does
+  not decode is dropped, one that arrives while the player is two seconds
+  behind is shed, and the count is reported when the stream ends. A stream of
+  any other type or format is refused with `400 Bad Request` as before, and
+  the log line for the refusal names what it asked for. Buffered audio
+  (Apple Music) is unchanged. New dependency feature: `symphonia`'s `alac`
+  codec. The `airplay_sender` example gains `--realtime`.
+
 - AirPlay receiver 0.2.3: when a sender asks for a stream the receiver does not
   play (anything but buffered audio, such as the realtime audio some apps
   send), the refusal is unchanged (`400 Bad Request`) and the log line now also

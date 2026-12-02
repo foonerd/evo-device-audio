@@ -3,18 +3,24 @@
 //! An embeddable AirPlay 2 audio **receiver**: a real Mac/iPhone pairs with
 //! it and streams to it; the host application gets decoded PCM and session
 //! events. The library owns network → PCM (transient pairing, the encrypted
-//! control channel, the buffered-audio channel, decrypt, AAC decode, and the
-//! pause/seek/backpressure semantics); the host owns PCM → speaker via an
+//! control channel, the buffered-audio and realtime-audio channels, decrypt,
+//! AAC and Apple Lossless decode, and the pause/seek/backpressure semantics);
+//! the host owns PCM → speaker via an
 //! [`AudioSink`], mDNS registration (see [`Receiver::txt_records`] and
 //! [`Receiver::raop_txt_records`]) and the policy over who may stream (see
 //! [`SessionGate`] and [`SessionControl`]).
 //!
-//! Scope: AirPlay 2 **buffered** audio only (AAC-LC, 44.1 kHz stereo); a
-//! realtime or AirPlay 1 stream is refused. One sender → one stream → one
-//! output; the default gate refuses a second sender while one is streaming.
-//! No PTP — for a single output, the sender's buffering plus this library's
-//! backpressure suffice (blocking [`AudioSink::write`] paces playback). No
-//! AirPlay wire concepts (plists, `shk`, sequence numbers) appear in this API.
+//! Scope: AirPlay 2 **buffered** audio (AAC-LC, 44.1 kHz stereo) and
+//! **realtime** audio in one format (Apple Lossless, 44.1 kHz, 16-bit, stereo,
+//! 352 frames to a packet); a stream of any other type or format, and an
+//! AirPlay 1 stream, is refused. One sender → one stream → one output; the
+//! default gate refuses a second sender while one is streaming. No PTP — for a
+//! single output, the sender's buffering (buffered) or its own pacing
+//! (realtime: packets are played in the order they arrive, a damaged one is
+//! dropped and counted, and one that arrives with the player far behind is
+//! shed) plus this library's backpressure suffice (blocking
+//! [`AudioSink::write`] paces playback). No AirPlay wire concepts (plists,
+//! `shk`, sequence numbers) appear in this API.
 //!
 //! A stream is never accepted that cannot be played: if the sink cannot be
 //! created, the sender is refused and nothing is announced.

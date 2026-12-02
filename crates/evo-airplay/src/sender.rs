@@ -318,12 +318,36 @@ impl Sender {
         stream_type: u64,
         key: &[u8],
     ) -> io::Result<(Reply, Option<StreamPorts>)> {
+        self.setup_stream_as(stream_type, 0x40_0000, 1024, 4, key)
+            .await
+    }
+
+    /// `SETUP` phase 2 for a realtime (type 96) Apple Lossless stream, 44.1
+    /// kHz 16-bit stereo, 352 frames to a packet, keyed with `key`. The ports
+    /// are present when the answer is `200`.
+    pub async fn setup_realtime(
+        &mut self,
+        key: &[u8],
+    ) -> io::Result<(Reply, Option<StreamPorts>)> {
+        self.setup_stream_as(96, 0x4_0000, 352, 2, key).await
+    }
+
+    /// `SETUP` phase 2 for one stream of `stream_type`, in `audio_format`
+    /// with `spf` frames to a packet and compression type `ct`.
+    async fn setup_stream_as(
+        &mut self,
+        stream_type: u64,
+        audio_format: u64,
+        spf: u64,
+        ct: u64,
+        key: &[u8],
+    ) -> io::Result<(Reply, Option<StreamPorts>)> {
         let mut stream = Dictionary::new();
         stream.insert("type".into(), Value::Integer(stream_type.into()));
         stream
-            .insert("audioFormat".into(), Value::Integer(0x40_0000u64.into()));
-        stream.insert("spf".into(), Value::Integer(1024u64.into()));
-        stream.insert("ct".into(), Value::Integer(4u64.into()));
+            .insert("audioFormat".into(), Value::Integer(audio_format.into()));
+        stream.insert("spf".into(), Value::Integer(spf.into()));
+        stream.insert("ct".into(), Value::Integer(ct.into()));
         stream.insert("shk".into(), Value::Data(key.to_vec()));
         let mut dict = Dictionary::new();
         dict.insert(
@@ -454,6 +478,28 @@ impl Sender {
         })
     }
 
+    /// Open the realtime data channel the receiver announced, keyed with the
+    /// `key` given to [`setup_realtime`](Self::setup_realtime).
+    pub async fn open_realtime(
+        &self,
+        ports: StreamPorts,
+        key: &[u8; 32],
+    ) -> io::Result<RealtimeChannel> {
+        let mut to = self.addr;
+        to.set_port(ports.data);
+        let from: SocketAddr = match to {
+            SocketAddr::V4(_) => "0.0.0.0:0".parse().expect("address"),
+            SocketAddr::V6(_) => "[::]:0".parse().expect("address"),
+        };
+        let socket = tokio::net::UdpSocket::bind(from).await?;
+        socket.connect(to).await?;
+        Ok(RealtimeChannel {
+            socket,
+            cipher: ChaCha20Poly1305::new(Key::from_slice(key)),
+            seq: 0,
+        })
+    }
+
     /// The receiver's address.
     pub fn addr(&self) -> SocketAddr {
         self.addr
@@ -535,6 +581,54 @@ impl DataChannel {
 
     /// The sequence number the next packet will carry.
     pub fn next_seq(&self) -> u32 {
+        self.seq
+    }
+}
+
+/// The realtime audio data channel of one stream: one UDP datagram per
+/// packet.
+pub struct RealtimeChannel {
+    socket: tokio::net::UdpSocket,
+    cipher: ChaCha20Poly1305,
+    seq: u16,
+}
+
+impl RealtimeChannel {
+    /// Encrypt and send one raw Apple Lossless frame as the next packet: an
+    /// RTP header (version 2, payload type 96, the next 16-bit sequence
+    /// number, a timestamp 352 frames on from the last), the sealed frame,
+    /// and the 8-byte nonce suffix.
+    pub async fn send_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        let seq = self.seq;
+        self.seq = self.seq.wrapping_add(1);
+        let nonce8 = (u64::from(seq) + 1).to_le_bytes();
+        let timestamp = 1_000_000u32.wrapping_add(u32::from(seq) * 352);
+        let mut header = [0u8; 12];
+        header[0] = 0x80;
+        header[1] = 96;
+        header[2..4].copy_from_slice(&seq.to_be_bytes());
+        header[4..8].copy_from_slice(&timestamp.to_be_bytes());
+        header[8..12].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&nonce8);
+        let sealed = self
+            .cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: frame,
+                    aad: &header[4..12],
+                },
+            )
+            .map_err(|_| io::Error::other("audio packet encryption failed"))?;
+        let mut datagram = header.to_vec();
+        datagram.extend_from_slice(&sealed);
+        datagram.extend_from_slice(&nonce8);
+        self.socket.send(&datagram).await.map(|_| ())
+    }
+
+    /// The sequence number the next packet will carry.
+    pub fn next_seq(&self) -> u16 {
         self.seq
     }
 }

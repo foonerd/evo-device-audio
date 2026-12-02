@@ -1,14 +1,16 @@
 // Copyright (c) 2026 Stefan Arentz; modifications (c) 2026 Just a Nerd
 // SPDX-License-Identifier: Apache-2.0 AND MIT
-//! AAC-LC decoding via `symphonia`.
+//! AAC-LC and Apple Lossless decoding via `symphonia`.
 //!
 //! The buffered-audio payload is raw AAC-LC (no ADTS). We build the decoder
 //! from an AudioSpecificConfig for the negotiated format and feed each frame
-//! directly, converting the decoded samples to interleaved `i16` PCM.
+//! directly, converting the decoded samples to interleaved `i16` PCM. The
+//! realtime-audio payload is raw Apple Lossless, decoded the same way from
+//! its 24-byte configuration.
 
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{
-    CodecParameters, Decoder, DecoderOptions, CODEC_TYPE_AAC,
+    CodecParameters, Decoder, DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC,
 };
 use symphonia::core::formats::Packet;
 
@@ -87,17 +89,99 @@ impl AacDecoder {
     }
 
     fn decode_frame(&mut self, frame: &[u8]) -> Result<Vec<i16>, DecodeError> {
-        let packet = Packet::new_from_slice(0, 0, 0, frame);
-        let decoded = self
-            .decoder
-            .decode(&packet)
-            .map_err(|e| DecodeError::Decode(e.to_string()))?;
-        let mut samples = SampleBuffer::<i16>::new(
-            decoded.capacity() as u64,
-            *decoded.spec(),
-        );
-        samples.copy_interleaved_ref(decoded);
-        Ok(samples.samples().to_vec())
+        pcm_of(self.decoder.as_mut(), frame)
+    }
+}
+
+/// Decode one raw frame with `decoder` to interleaved `i16` PCM.
+fn pcm_of(
+    decoder: &mut dyn Decoder,
+    frame: &[u8],
+) -> Result<Vec<i16>, DecodeError> {
+    let packet = Packet::new_from_slice(0, 0, 0, frame);
+    let decoded = decoder
+        .decode(&packet)
+        .map_err(|e| DecodeError::Decode(e.to_string()))?;
+    let mut samples =
+        SampleBuffer::<i16>::new(decoded.capacity() as u64, *decoded.spec());
+    samples.copy_interleaved_ref(decoded);
+    Ok(samples.samples().to_vec())
+}
+
+/// Frames in one realtime-audio packet, as the sender says (`spf`) and as the
+/// decoder is configured: the only size accepted.
+pub const ALAC_FRAMES_PER_PACKET: u32 = 352;
+
+/// The 24-byte Apple Lossless configuration for 44.1 kHz, 16-bit stereo with
+/// `frame_length` frames per packet: frame length, compatible version 0, bit
+/// depth 16, the Rice parameters 40, 10 and 14, two channels, maximum run 255,
+/// maximum frame bytes and average bit rate 0 (unknown), and the sample rate.
+fn alac_config(frame_length: u32) -> [u8; 24] {
+    let mut config = [0u8; 24];
+    config[0..4].copy_from_slice(&frame_length.to_be_bytes());
+    config[5] = 16; // bit depth
+    config[6] = 40; // pb
+    config[7] = 10; // mb
+    config[8] = 14; // kb
+    config[9] = 2; // channels
+    config[10..12].copy_from_slice(&255u16.to_be_bytes()); // maxRun
+    config[20..24].copy_from_slice(&44_100u32.to_be_bytes());
+    config
+}
+
+fn make_alac_decoder(
+    frame_length: u32,
+) -> Result<Box<dyn Decoder>, DecodeError> {
+    let mut params = CodecParameters::new();
+    params
+        .for_codec(CODEC_TYPE_ALAC)
+        .with_sample_rate(44_100)
+        .with_extra_data(alac_config(frame_length).to_vec().into_boxed_slice());
+    symphonia::default::get_codecs()
+        .make(&params, &DecoderOptions::default())
+        .map_err(|e| DecodeError::Decode(e.to_string()))
+}
+
+/// Apple Lossless decoding for the realtime stream: 44.1 kHz, 16-bit, stereo,
+/// 352 frames per packet.
+pub struct AlacDecoder {
+    decoder: Box<dyn Decoder>,
+    frame_length: u32,
+}
+
+impl AlacDecoder {
+    /// A decoder for the realtime stream's format.
+    pub fn new() -> Result<AlacDecoder, DecodeError> {
+        Self::with_frame_length(ALAC_FRAMES_PER_PACKET)
+    }
+
+    /// A decoder for 44.1 kHz 16-bit stereo packets of `frame_length` frames.
+    fn with_frame_length(
+        frame_length: u32,
+    ) -> Result<AlacDecoder, DecodeError> {
+        Ok(AlacDecoder {
+            decoder: make_alac_decoder(frame_length)?,
+            frame_length,
+        })
+    }
+
+    /// Decode one raw Apple Lossless packet to interleaved `i16` PCM. As with
+    /// AAC, a malformed packet is an error and never a panic, and the decoder
+    /// is rebuilt after a failure of the library.
+    pub fn decode(&mut self, frame: &[u8]) -> Result<Vec<i16>, DecodeError> {
+        let attempt =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pcm_of(self.decoder.as_mut(), frame)
+            }));
+        match attempt {
+            Ok(result) => result,
+            Err(_) => {
+                self.decoder = make_alac_decoder(self.frame_length)?;
+                Err(DecodeError::Decode(
+                    "the decoder failed on a malformed packet".into(),
+                ))
+            }
+        }
     }
 }
 
@@ -202,5 +286,72 @@ mod tests {
         let good = include_bytes!("../tests/data/tone_lr.frames");
         let frames = crate::sender::parse_frames(good);
         assert!(decoder.decode(frames[5]).is_ok());
+    }
+    #[test]
+    fn the_apple_lossless_configuration_is_44100_16_bit_stereo_352_frames() {
+        assert_eq!(
+            alac_config(352),
+            [
+                0x00, 0x00, 0x01, 0x60, // frame length 352
+                0x00, // compatible version
+                16,   // bit depth
+                40, 10, 14, // Rice parameters pb, mb, kb
+                2,  // channels
+                0x00, 0xff, // maximum run 255
+                0, 0, 0, 0, // maximum frame bytes: unknown
+                0, 0, 0, 0, // average bit rate: unknown
+                0x00, 0x00, 0xac, 0x44, // 44100 Hz
+            ]
+        );
+    }
+
+    #[test]
+    fn apple_lossless_packets_decode_to_exactly_the_source_pcm() {
+        // 375 packets of 352 frames, encoded by ffmpeg (see
+        // tests/data/make_alac_frames.py). The codec is lossless: the PCM
+        // that comes out is the PCM that went in, bit for bit.
+        use sha2::{Digest, Sha256};
+        let frames_bin = include_bytes!("../tests/data/tone_lr_alac.frames");
+        let want = include_str!("../tests/data/tone_lr_alac.pcm.sha256");
+        let packets = crate::sender::parse_frames(frames_bin);
+        assert_eq!(packets.len(), 375);
+        let mut decoder = AlacDecoder::new().unwrap();
+        let mut hash = Sha256::new();
+        let mut samples = 0usize;
+        for packet in packets {
+            let pcm = decoder.decode(packet).expect("a good packet decodes");
+            assert_eq!(pcm.len(), 352 * 2, "352 stereo frames");
+            samples += pcm.len();
+            for s in &pcm {
+                hash.update(s.to_le_bytes());
+            }
+        }
+        assert_eq!(samples, 375 * 352 * 2);
+        let mut got = String::new();
+        for byte in hash.finalize() {
+            use std::fmt::Write;
+            write!(got, "{byte:02x}").unwrap();
+        }
+        assert_eq!(got, want.trim());
+    }
+
+    #[test]
+    fn a_malformed_apple_lossless_packet_is_an_error_and_decoding_goes_on() {
+        let frames = include_bytes!("../tests/data/tone_lr_alac.frames");
+        let packets = crate::sender::parse_frames(frames);
+        let mut decoder = AlacDecoder::new().unwrap();
+        // nothing, noise, and a good packet cut short and corrupted: none may
+        // panic, and a good packet decodes after each
+        let noise: Vec<u8> = (0..300u32).map(|i| (i * 37 + 11) as u8).collect();
+        let mut cut = packets[3].to_vec();
+        cut.truncate(cut.len() / 3);
+        let mut corrupt = packets[4].to_vec();
+        for b in corrupt.iter_mut().skip(8) {
+            *b = !*b;
+        }
+        for bad in [&[][..], &noise[..], &cut[..], &corrupt[..]] {
+            let _ = decoder.decode(bad);
+            assert!(decoder.decode(packets[5]).is_ok());
+        }
     }
 }
