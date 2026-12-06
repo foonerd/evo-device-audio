@@ -12,8 +12,12 @@ All notable changes to evo-device-audio are recorded here.
   station name (`wifi.ifname`) and a pinned access-point name
   (`fallback.hotspot_ifname`) stay where the operator put them. The
   plugin's own access-point interface and anything an apply itself makes are
-  not counted as a change. Nothing is re-applied while flight mode is on,
-  when no intent was saved, or when `iw` cannot say what the host has.
+  not counted as a change. Nothing is re-applied when no intent was saved or
+  when `iw` cannot say what the host has. While flight mode is on nothing is
+  applied and NetworkManager is not asked for anything, but the change is
+  held rather than forgotten: the first look after flight ends applies the
+  saved intent once. A re-apply that does not succeed is not retried until
+  the next change.
   Also fixed: with only the access point pinned, the station could be ranked
   onto the pinned radio when a better second radio appeared beside it; the
   station is now chosen from the other radios whenever there is one. No verb

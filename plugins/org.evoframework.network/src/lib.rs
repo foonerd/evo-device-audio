@@ -7177,9 +7177,17 @@ impl NmInner {
     ///
     /// Returns the apply report when a re-apply ran. Nothing runs
     /// on the first look (it is the baseline), when `iw` cannot
-    /// say what the host has, when no intent was ever saved, or
-    /// while flight mode is on — a radio the operator switched
-    /// off is not raised by a netdev appearing.
+    /// say what the host has, or when no intent was ever saved.
+    ///
+    /// Flight mode on holds the change back rather than spending
+    /// it: a radio the operator switched off is not raised by a
+    /// netdev appearing, and the difference is still there on the
+    /// first look after flight ends, which applies it once. While
+    /// the hold lasts nothing but `iw` is asked, and the reason is
+    /// logged once. A change that is dealt with — applied, or
+    /// skipped for want of an intent — is consumed even if the
+    /// apply does not succeed; the next try waits for the next
+    /// change in the inventory.
     pub(crate) async fn reapply_on_wifi_hotplug(&self) -> Option<ApplyReport> {
         let exec = self.effective_iw_exec();
         let timeout = Duration::from_millis(self.config.iw_timeout_ms);
@@ -7192,12 +7200,21 @@ impl NmInner {
         )
         .await
         .ok()?;
-        let changed = self
-            .wifi_netdevs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .observe(wifi_roles::wifi_netdev_set(&devs));
-        if !changed {
+        let now = wifi_roles::wifi_netdev_set(&devs);
+        if !self.netdev_watch().observe(&now) {
+            return None;
+        }
+
+        let hold = || {
+            if self.netdev_watch().first_hold() {
+                tracing::info!(
+                    plugin = PLUGIN_NAME,
+                    "wifi hotplug: flight mode is on; the saved intent is applied when it ends"
+                );
+            }
+        };
+        if self.wifi_flight_mode_enabled.load(Relaxed) {
+            hold();
             return None;
         }
 
@@ -7212,19 +7229,20 @@ impl NmInner {
                 plugin = PLUGIN_NAME,
                 "wifi hotplug: no saved intent; nothing to re-apply"
             );
+            self.netdev_watch().settle(now);
             return None;
         }
-        let intent = self.load_intent().await.ok()?;
-        if self.wifi_flight_mode_enabled.load(Relaxed)
-            || intent.radio_policy.flight_mode
-        {
-            tracing::info!(
-                plugin = PLUGIN_NAME,
-                "wifi hotplug: flight mode is on; the saved intent is not re-applied"
-            );
+        let Ok(intent) = self.load_intent().await else {
+            self.netdev_watch().settle(now);
+            return None;
+        };
+        if intent.radio_policy.flight_mode {
+            hold();
             return None;
         }
 
+        // From here the change is dealt with, whatever the apply says.
+        self.netdev_watch().settle(now);
         let sta_psk = match self.sta_psk_path() {
             Ok(p) => self.read_optional_secret(&p).await.ok().flatten(),
             Err(_) => None,
@@ -7263,12 +7281,18 @@ impl NmInner {
         )
         .await
         {
-            self.wifi_netdevs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            self.netdev_watch()
                 .settle(wifi_roles::wifi_netdev_set(&after));
         }
         report
+    }
+
+    fn netdev_watch(
+        &self,
+    ) -> std::sync::MutexGuard<'_, wifi_roles::NetdevWatch> {
+        self.wifi_netdevs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Autonomous STA-restore action invoked by the supervisor
@@ -17765,6 +17789,126 @@ exit 0\n",
     }
 
     #[tokio::test]
+    async fn a_radio_that_arrives_during_flight_is_applied_once_when_flight_ends(
+    ) {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        // Flight goes on, and a second radio arrives under it.
+        p.inner_mut().wifi_flight_mode_enabled.store(true, Relaxed);
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        for _ in 0..3 {
+            assert!(
+                p.reapply_on_wifi_hotplug().await.is_none(),
+                "nothing is applied while flight is on"
+            );
+        }
+        assert_eq!(
+            nmcli_hotplug_log(dir.path()),
+            "",
+            "NetworkManager is not asked for anything under flight"
+        );
+
+        // Flight goes off. The first look after it applies once.
+        p.wifi_flight_mode_enabled.store(false, Relaxed);
+        let report = p
+            .reapply_on_wifi_hotplug()
+            .await
+            .expect("the radio that arrived during flight is applied");
+        let step = assignment_step(&report);
+        assert!(
+            step.contains("STA on wlan1") && step.contains("AP on wlan0"),
+            "{step}"
+        );
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_radio_that_leaves_during_flight_is_applied_when_flight_ends() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        p.inner_mut().wifi_flight_mode_enabled.store(true, Relaxed);
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+
+        p.wifi_flight_mode_enabled.store(false, Relaxed);
+        let report = p.reapply_on_wifi_hotplug().await.expect("applied");
+        assert!(assignment_step(&report).contains("only one radio"));
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn flight_set_in_the_saved_intent_is_held_the_same_way() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        let mut intent = saved_roles_intent("", "");
+        intent.radio_policy.flight_mode = true;
+        p.save_intent(&intent).await.expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+
+        intent.radio_policy.flight_mode = false;
+        p.save_intent(&intent).await.expect("save");
+        assert!(p.reapply_on_wifi_hotplug().await.is_some());
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_re_apply_that_does_not_succeed_is_not_retried_on_every_look() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        // The radio is blocked in hardware, so the apply reports not ok.
+        let nmcli = dir.path().join("nmcli-hotplug.sh");
+        let script = std::fs::read_to_string(&nmcli).expect("read");
+        std::fs::write(
+            &nmcli,
+            script.replace(
+                "enabled:enabled:enabled:enabled",
+                "disabled:enabled:enabled:enabled",
+            ),
+        )
+        .expect("write");
+        let mut intent = saved_roles_intent("", "");
+        intent.wifi.sta_ssid = "Home".to_string();
+        intent.wifi.sta_open = true;
+        p.save_intent(&intent).await.expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        let report = p.reapply_on_wifi_hotplug().await.expect("tried once");
+        assert!(!report.ok, "{:?}", report.steps);
+        let after_first = nmcli_hotplug_log(dir.path());
+        for _ in 0..3 {
+            assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        }
+        assert_eq!(
+            nmcli_hotplug_log(dir.path()),
+            after_first,
+            "the unsuccessful apply stays consumed until the next change"
+        );
+    }
+
+    #[tokio::test]
     async fn the_flight_mode_in_the_saved_intent_alone_holds_the_radio_down() {
         let _exec_lock = MOCK_EXEC_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("temp dir");
@@ -17856,5 +18000,12 @@ exit 0\n",
         host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
         assert!(p.reapply_on_wifi_hotplug().await.is_none());
         assert_eq!(nmcli_hotplug_log(dir.path()), "");
+
+        // The change was dealt with (nothing to apply); an intent
+        // saved afterwards is not applied for it on the next look.
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
     }
 }

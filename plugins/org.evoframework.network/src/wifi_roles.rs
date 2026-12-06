@@ -342,27 +342,45 @@ pub fn wifi_netdev_set(devs: &[WifiDev]) -> BTreeSet<(String, String)> {
         .collect()
 }
 
-/// Remembers which Wi-Fi netdevs the host had at the last look and
-/// says when that set has changed. One change is reported once.
+/// Remembers which Wi-Fi netdevs the host had when the last change
+/// was dealt with, and says when the host differs from that.
+///
+/// A difference stays a difference until it is settled. `observe`
+/// only compares; the caller records the new set with `settle` once
+/// the change has been handled. A change that is held back (flight
+/// mode on) is therefore still there on the first look after the
+/// hold ends.
 #[derive(Debug, Default)]
 pub struct NetdevWatch {
     seen: Option<BTreeSet<(String, String)>>,
+    hold_said: bool,
 }
 
 impl NetdevWatch {
-    /// Record `now`. `true` when it differs from what was seen at
-    /// the last look; the first look only sets the baseline.
-    pub fn observe(&mut self, now: BTreeSet<(String, String)>) -> bool {
-        let changed = self.seen.as_ref().is_some_and(|was| *was != now);
-        self.seen = Some(now);
-        changed
+    /// `true` when `now` differs from the set last settled. The first
+    /// look has nothing to differ from: it becomes the baseline.
+    pub fn observe(&mut self, now: &BTreeSet<(String, String)>) -> bool {
+        match self.seen.as_ref() {
+            Some(was) => was != now,
+            None => {
+                self.seen = Some(now.clone());
+                false
+            }
+        }
     }
 
-    /// Record `now` without reporting. Used after the plugin's own
-    /// apply, so what the apply did to the inventory is not read
-    /// back as a second change.
+    /// Record `now` as dealt with. Used when a change has been
+    /// handled, and after the plugin's own apply so what the apply
+    /// did to the inventory is not read back as a second change.
     pub fn settle(&mut self, now: BTreeSet<(String, String)>) {
         self.seen = Some(now);
+        self.hold_said = false;
+    }
+
+    /// `true` the first time it is asked for a change that is being
+    /// held back, so the reason is said once and not on every look.
+    pub fn first_hold(&mut self) -> bool {
+        !std::mem::replace(&mut self.hold_said, true)
     }
 }
 
@@ -871,40 +889,66 @@ mod tests {
     #[test]
     fn the_first_look_is_a_baseline_not_a_change() {
         let mut w = NetdevWatch::default();
-        assert!(!w.observe(set_of(&[("wlan0", "phy0")])));
+        assert!(!w.observe(&set_of(&[("wlan0", "phy0")])));
+        assert!(!w.observe(&set_of(&[("wlan0", "phy0")])));
     }
 
     #[test]
-    fn a_netdev_that_appears_is_one_change_reported_once() {
+    fn a_netdev_that_appears_is_one_change_until_it_is_settled() {
         let mut w = NetdevWatch::default();
-        w.observe(set_of(&[("wlan0", "phy0")]));
+        w.observe(&set_of(&[("wlan0", "phy0")]));
         let two = set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]);
-        assert!(w.observe(two.clone()), "the second radio is a change");
-        assert!(!w.observe(two.clone()), "the same set is not another");
-        assert!(!w.observe(two), "nor on the look after that");
+        assert!(w.observe(&two), "the second radio is a change");
+        assert!(w.observe(&two), "and stays one until it is dealt with");
+        w.settle(two.clone());
+        assert!(!w.observe(&two), "dealt with: not another");
+        assert!(!w.observe(&two), "nor on the look after that");
     }
 
     #[test]
     fn a_netdev_that_disappears_is_a_change() {
         let mut w = NetdevWatch::default();
-        w.observe(set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]));
-        assert!(w.observe(set_of(&[("wlan0", "phy0")])));
-        assert!(!w.observe(set_of(&[("wlan0", "phy0")])));
+        let two = set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        let one = set_of(&[("wlan0", "phy0")]);
+        w.observe(&two);
+        assert!(w.observe(&one));
+        w.settle(one.clone());
+        assert!(!w.observe(&one));
     }
 
     #[test]
     fn a_radio_replugged_between_looks_is_still_a_change() {
         // Same name, new phy number: the kernel made a new radio.
         let mut w = NetdevWatch::default();
-        w.observe(set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]));
-        assert!(w.observe(set_of(&[("wlan0", "phy0"), ("wlan1", "phy2")])));
+        w.observe(&set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]));
+        assert!(w.observe(&set_of(&[("wlan0", "phy0"), ("wlan1", "phy2")])));
+    }
+
+    #[test]
+    fn a_held_change_is_not_the_baseline_and_says_why_once() {
+        let mut w = NetdevWatch::default();
+        let one = set_of(&[("wlan0", "phy0")]);
+        let two = set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        w.observe(&one);
+        for _ in 0..3 {
+            assert!(w.observe(&two), "held, not recorded: still a change");
+        }
+        assert!(w.first_hold(), "the reason is said the first time");
+        assert!(!w.first_hold(), "and not on the looks after it");
+        assert!(!w.first_hold());
+        w.settle(two.clone());
+        assert!(!w.observe(&two));
+        // The next change is a new hold with a new reason to say.
+        assert!(w.observe(&one));
+        assert!(w.first_hold());
     }
 
     #[test]
     fn what_the_plugins_own_apply_did_is_not_read_back_as_a_change() {
         let mut w = NetdevWatch::default();
-        w.observe(set_of(&[("wlan0", "phy0")]));
-        w.settle(set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]));
-        assert!(!w.observe(set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")])));
+        w.observe(&set_of(&[("wlan0", "phy0")]));
+        let two = set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        w.settle(two.clone());
+        assert!(!w.observe(&two));
     }
 }

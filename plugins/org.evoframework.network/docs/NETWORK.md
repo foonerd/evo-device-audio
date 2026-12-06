@@ -225,10 +225,17 @@ applied once more through the same pipeline as any apply, so
   any apply.
 - One change in the inventory is one re-apply. What the re-apply
   itself does to the inventory is not counted as a second change.
-- Nothing is re-applied when `iw` cannot say what the host has, when
-  no intent has been saved, or while flight mode is on (in the saved
-  intent or switched on since): a netdev appearing never raises a
-  radio the operator switched off.
+- Nothing is re-applied when `iw` cannot say what the host has or
+  when no intent has been saved.
+- While flight mode is on (in the saved intent or switched on since),
+  nothing is re-applied and NetworkManager is not asked for anything:
+  a netdev appearing never raises a radio the operator switched off.
+  The change is held, not forgotten. The first look after flight ends
+  sees the difference and applies the saved intent once; the new set
+  is the baseline from then on. The reason for the hold is logged once
+  per change, not on every look.
+- A re-apply that does not succeed is not retried on every look; the
+  next attempt waits for the next change in the inventory.
 
 No request, verb or setting is added.
 
