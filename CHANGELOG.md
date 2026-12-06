@@ -4,6 +4,18 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Artwork (online): a changed fanart.tv key takes effect without a restart.
+  The fanart.tv client is built from `fanart_tv_personal_api_key` when the
+  plugin loads, and until now stayed as it was built when that key was
+  stored, replaced or removed. The plugin now follows the credential vault:
+  a key with a value installs a client built from it, replacing the one
+  before; an empty or removed key clears the client, so the source is
+  skipped; a change to any other key leaves the client alone; and a vault
+  that cannot be read at that moment leaves the client as it is. The rate
+  limit on fanart.tv requests carries over across a change. The Discogs
+  client, the cascade order and the provider list are unchanged, and no verb
+  or schema changes.
+
 - Network: the saved hotspot comes back after a restart even when the
   access-point interface has been turned back into a station. Holding the
   interface off NetworkManager makes the supplicant let go of it, and the

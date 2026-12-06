@@ -82,6 +82,7 @@
 mod artist_cascade;
 mod artwork_caches;
 mod config;
+mod fanart_credential;
 mod provider_index;
 mod providers;
 mod reconcile_coalescer;
@@ -95,7 +96,6 @@ use std::time::Duration;
 use evo_online_providers::{
     deezer::DeezerClient,
     discogs::DiscogsClient,
-    fanart::FanartClient,
     musicbrainz::MusicBrainzClient,
     rate_limit::RateLimiter,
     theaudiodb::{TheAudioDbClient, THEAUDIODB_KEYLESS_API_KEY},
@@ -108,12 +108,7 @@ use evo_plugin_sdk::contract::{
 use evo_plugin_sdk::Manifest;
 
 use crate::config::PluginConfig;
-
-/// Vault key the operator's fanart.tv personal API key lives
-/// under. The framework credential vault owns the storage; this
-/// plugin fetches the value at load and passes it to the fanart
-/// client constructor.
-const FANART_VAULT_KEY: &str = "fanart_tv_personal_api_key";
+use crate::fanart_credential::{FanartKey, FanartSlot};
 
 /// Provider id this plugin names when asking the framework for
 /// the Discogs credential.
@@ -271,8 +266,10 @@ pub struct ArtworkOnlinePlugin {
     /// `fanart_tv_personal_api_key`). `None` when the vault has
     /// no key or the framework has no vault; the artist-artwork
     /// cascade treats the fanart source as disabled in that
-    /// case.
-    fanart_client: Option<Arc<FanartClient>>,
+    /// case. Built at load and rebuilt in place by the
+    /// credential reactor when that key changes; cleared on
+    /// unload.
+    fanart_client: FanartSlot,
     /// Discogs client for artist photography.
     ///
     /// The credential is the operator's Discogs Personal Access
@@ -367,7 +364,7 @@ impl ArtworkOnlinePlugin {
             http_client: None,
             theaudiodb_client: None,
             deezer_client: None,
-            fanart_client: None,
+            fanart_client: Arc::new(tokio::sync::RwLock::new(None)),
             discogs_client: None,
             online_provider_config: None,
             mb_client: None,
@@ -513,48 +510,38 @@ impl Plugin for ArtworkOnlinePlugin {
             // fanart.tv: fetch personal API key from the framework
             // credential vault. Absent key → client is None →
             // cascade treats fanart source as disabled (returns
-            // None on fetch; other providers still dispatch).
-            let fanart_key = match ctx.credential_vault.as_ref() {
-                Some(vault) => {
-                    match vault.fetch(FANART_VAULT_KEY.to_string()).await {
-                        Ok(Some(bytes)) => match String::from_utf8(bytes) {
-                            Ok(s) if !s.trim().is_empty() => Some(s),
-                            Ok(_) => None,
-                            Err(e) => {
-                                tracing::warn!(
-                                    plugin = PLUGIN_NAME,
-                                    key = FANART_VAULT_KEY,
-                                    error = %e,
-                                    "credential vault value is not valid \
-                                     UTF-8; fanart source stays disabled"
-                                );
-                                None
-                            }
-                        },
-                        Ok(None) => None,
-                        Err(e) => {
-                            tracing::warn!(
-                                plugin = PLUGIN_NAME,
-                                key = FANART_VAULT_KEY,
-                                error = %e,
-                                "credential vault fetch failed; fanart \
-                                 source stays disabled"
-                            );
-                            None
-                        }
-                    }
-                }
-                None => None,
+            // None on fetch; other providers still dispatch). The
+            // reactor spawned below rebuilds the client in place
+            // when the key later changes.
+            let fanart_rate = one_req_per_sec();
+            let fanart_key = match fanart_credential::fetch_fanart_key(
+                ctx.credential_vault.as_ref(),
+            )
+            .await
+            {
+                FanartKey::Present(key) => Some(key),
+                FanartKey::Absent | FanartKey::Unreadable => None,
             };
-            self.fanart_client = fanart_key.and_then(|key| {
-                FanartClient::new(
-                    http.clone(),
-                    one_req_per_sec(),
-                    ua.clone(),
+            *self.fanart_client.write().await = fanart_key.and_then(|key| {
+                fanart_credential::build_fanart_client(
+                    &http,
+                    &fanart_rate,
+                    &ua,
                     key,
                 )
-                .map(Arc::new)
             });
+            if let Some(vault) = ctx.credential_vault.as_ref() {
+                self.reactor_tasks.push(tokio::spawn(
+                    fanart_credential::fanart_credential_reactor(
+                        vault.subscribe_changes(),
+                        Arc::clone(vault),
+                        Arc::clone(&self.fanart_client),
+                        http.clone(),
+                        fanart_rate,
+                        ua.clone(),
+                    ),
+                ));
+            }
             // Discogs: the token is OWNED by
             // org.evoframework.metadata.online — the operator
             // entered it there for release-credits and artist-bio.
@@ -780,6 +767,7 @@ impl Plugin for ArtworkOnlinePlugin {
                     online_provider_config_reactor(rx, config_slot),
                 ));
             }
+            let fanart_wired = self.fanart_client.read().await.is_some();
             tracing::info!(
                 plugin = PLUGIN_NAME,
                 asset_cache_wired = self.asset_cache.is_some(),
@@ -788,7 +776,7 @@ impl Plugin for ArtworkOnlinePlugin {
                 lastfm_enabled = self.config.providers.lastfm.api_key.is_some(),
                 theaudiodb_wired = self.theaudiodb_client.is_some(),
                 deezer_wired = self.deezer_client.is_some(),
-                fanart_wired = self.fanart_client.is_some(),
+                fanart_wired = fanart_wired,
                 // Whether the framework's provider-credential
                 // grant handed us the operator's Discogs token.
                 // False means one of: no token stored, grant
@@ -816,7 +804,7 @@ impl Plugin for ArtworkOnlinePlugin {
             self.http_client = None;
             self.theaudiodb_client = None;
             self.deezer_client = None;
-            self.fanart_client = None;
+            *self.fanart_client.write().await = None;
             self.mb_client = None;
             // Drop the cache state and replace with a fresh
             // empty pair so a subsequent load() starts with
@@ -959,7 +947,7 @@ impl Respondent for ArtworkOnlinePlugin {
                         volumio_meta_variant: self.volumio_meta_variant.clone(),
                         theaudiodb: self.theaudiodb_client.clone(),
                         deezer: self.deezer_client.clone(),
-                        fanart: self.fanart_client.clone(),
+                        fanart: self.fanart_client.read().await.clone(),
                         discogs: self.discogs_client.clone(),
                         privacy_posture,
                         mb: self.mb_client.clone(),
@@ -996,7 +984,7 @@ impl Respondent for ArtworkOnlinePlugin {
                         volumio_meta_variant: self.volumio_meta_variant.clone(),
                         theaudiodb: self.theaudiodb_client.clone(),
                         deezer: self.deezer_client.clone(),
-                        fanart: self.fanart_client.clone(),
+                        fanart: self.fanart_client.read().await.clone(),
                         discogs: self.discogs_client.clone(),
                         privacy_posture,
                         mb: self.mb_client.clone(),
