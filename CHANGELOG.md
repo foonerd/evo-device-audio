@@ -23,8 +23,15 @@ All notable changes to evo-device-audio are recorded here.
   title until the sender named a new position. A position that arrives after
   the new title is that track's. The first title keeps a position named before
   it, and the same title said again, with another cover or album, or a
-  statement that names no title, is not another track. The `airplay_sender`
-  example gains `--next` for a realtime stream.
+  statement that names no title, is not another track. The position the
+  library works out from the audio follows the same rule: the track extent
+  the sender gave is dropped when a different title is named, so the old
+  length is not reported again as the audio plays. For a later track the
+  sender names the title first and then its extent (`progress:`); an extent
+  that arrives after the new title is that track's. A stream that ends or is
+  replaced takes the title with it, so the next stream's first title keeps the
+  extent named before it. The `airplay_sender` example gains `--next` for a
+  realtime stream.
 
 - AirPlay receiver 0.3.2: the length of a track is no longer lost when the
   stream starts. A sender says where its track starts and ends (`progress:`)

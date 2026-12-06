@@ -143,6 +143,10 @@ pub struct Session {
     /// `progress:` line. Shared with the playback thread, which turns it into
     /// a position that follows the audio.
     track: TrackAnchor,
+    /// The title the sender last named for the current track: what another
+    /// title is measured against. A stream that ends or is replaced takes it
+    /// with the track.
+    title: Option<String>,
 }
 
 /// A DACP identifier: one to 32 hexadecimal digits.
@@ -212,6 +216,7 @@ impl Session {
             player_control: None,
             flush_until_seq: Arc::new(AtomicU64::new(0)),
             track: TrackAnchor::default(),
+            title: None,
         }
     }
 
@@ -545,6 +550,7 @@ impl Session {
         // with it (see `close_stream`).
         if replacing {
             *self.track.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            self.title = None;
         }
         let position =
             Position::new(rate, self.events.clone(), self.track.clone());
@@ -798,6 +804,20 @@ impl Session {
             "SET_PARAMETER metadata: title={:?} artist={:?} album={:?}",
             meta.title, meta.artist, meta.album
         );
+        // A different title is another track, and the extent the sender gave
+        // for the last one is not its: the position follows the audio
+        // against that extent, so it would go on reporting the old length.
+        // The sender names a later track's extent after its title. A first
+        // title, the same title again and a statement with no title are not
+        // another track.
+        let another_track = matches!(
+            (&self.title, &meta.title),
+            (Some(last), Some(said)) if last != said
+        );
+        self.title.clone_from(&meta.title);
+        if another_track {
+            *self.track.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
         self.send_session_event(Event::Metadata {
             title: meta.title,
             artist: meta.artist,
@@ -891,6 +911,7 @@ impl Session {
         // the track that stream played is over: its extent is not the next
         // one's
         *self.track.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.title = None;
         for task in self.stream_tasks.drain(..) {
             task.abort();
         }
@@ -1745,10 +1766,9 @@ mod tests {
             .into_bytes()
     }
 
-    /// Set a realtime stream up in `session` and send it `count` packets of
-    /// the fixture, the first with sequence number `first` (its RTP
-    /// timestamp is `first * 352`).
-    async fn play_realtime(session: &mut Session, first: u16, count: usize) {
+    /// Set a realtime stream up in `session`: the socket to send from and the
+    /// port its packets go to.
+    async fn open_realtime(session: &mut Session) -> (UdpSocket, u16) {
         let body = stream_setup(
             96,
             Some(0x40000),
@@ -1765,17 +1785,36 @@ mod tests {
             answer = session.handle_setup(&body).await;
         }
         let (_, data, _, _) = answered_ports(&answer.unwrap());
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        (socket, data as u16)
+    }
+
+    /// Send `count` packets of the fixture to a stream opened by
+    /// [`open_realtime`], the first with sequence number `first` (its RTP
+    /// timestamp is `first * 352`).
+    async fn send_realtime(
+        (socket, port): &(UdpSocket, u16),
+        first: u16,
+        count: usize,
+    ) {
         let frames = include_bytes!("../tests/data/tone_lr_alac.frames");
         let packets = crate::sender::parse_frames(frames);
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         for (i, packet) in packets.iter().take(count).enumerate() {
             let datagram = realtime_datagram(first + i as u16, packet);
             socket
-                .send_to(&datagram, ("127.0.0.1", data as u16))
+                .send_to(&datagram, ("127.0.0.1", *port))
                 .await
                 .unwrap();
             tokio::time::sleep(Duration::from_millis(3)).await;
         }
+    }
+
+    /// Set a realtime stream up in `session` and send it `count` packets of
+    /// the fixture, the first with sequence number `first` (its RTP timestamp
+    /// is `first * 352`).
+    async fn play_realtime(session: &mut Session, first: u16, count: usize) {
+        let stream = open_realtime(session).await;
+        send_realtime(&stream, first, count).await;
     }
 
     /// The durations of the `Progress` events that arrive within `wait`.
@@ -1872,6 +1911,182 @@ mod tests {
             lengths.is_empty(),
             "a new stream starts with no extent: {lengths:?}"
         );
+    }
+
+    /// A track statement that names no title.
+    fn dmap_untitled() -> Vec<u8> {
+        dmap_entry(
+            b"mlit",
+            &[
+                dmap_entry(b"asar", b"Artist"),
+                dmap_entry(b"asal", b"Album"),
+            ]
+            .concat(),
+        )
+    }
+
+    /// A realtime stream playing a track of 200 s titled `title`, whose
+    /// length has been reported, and the events drained.
+    async fn playing_a_track_of_200_seconds(
+        session: &mut Session,
+        events: &mut UnboundedReceiver<Event>,
+        title: &str,
+    ) -> (UdpSocket, u16) {
+        session.set_parameter(Some("text/parameters"), &progress_line(0, 200));
+        session.set_parameter(Some(DMAP_CONTENT_TYPE), &dmap_track(title));
+        let stream = open_realtime(session).await;
+        send_realtime(&stream, 100, 4).await;
+        let lengths =
+            progress_lengths(events, Duration::from_millis(300)).await;
+        assert!(lengths.contains(&Duration::from_secs(200)), "{lengths:?}");
+        stream
+    }
+
+    /// What the stream reports of the track's length once it has played on,
+    /// past the next second, after `said` (a statement or two).
+    async fn lengths_after(
+        session: &mut Session,
+        events: &mut UnboundedReceiver<Event>,
+        stream: &(UdpSocket, u16),
+        said: &[(&str, Vec<u8>)],
+    ) -> Vec<Duration> {
+        for (content_type, body) in said {
+            session.set_parameter(Some(content_type), body);
+        }
+        // the statements' own events are not the question
+        let _ = progress_lengths(events, Duration::from_millis(50)).await;
+        send_realtime(stream, 200, 4).await;
+        progress_lengths(events, Duration::from_millis(300)).await
+    }
+
+    #[tokio::test]
+    async fn another_title_ends_the_extent_the_stream_reports() {
+        let (mut session, mut events, _pcm) = session_capturing();
+        let stream =
+            playing_a_track_of_200_seconds(&mut session, &mut events, "One")
+                .await;
+        let lengths = lengths_after(
+            &mut session,
+            &mut events,
+            &stream,
+            &[(DMAP_CONTENT_TYPE, dmap_track("Two"))],
+        )
+        .await;
+        assert!(
+            lengths.is_empty(),
+            "the last track's length is not the new one's: {lengths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_extent_sent_after_the_new_title_is_the_new_titles() {
+        let (mut session, mut events, _pcm) = session_capturing();
+        let stream =
+            playing_a_track_of_200_seconds(&mut session, &mut events, "One")
+                .await;
+        // the next track's extent, on the same timeline
+        let next = progress_line(0, 90);
+        let lengths = lengths_after(
+            &mut session,
+            &mut events,
+            &stream,
+            &[
+                (DMAP_CONTENT_TYPE, dmap_track("Two")),
+                ("text/parameters", next),
+            ],
+        )
+        .await;
+        assert!(lengths.contains(&Duration::from_secs(90)), "{lengths:?}");
+        assert!(
+            lengths.iter().all(|l| *l == Duration::from_secs(90)),
+            "{lengths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_first_title_keeps_an_extent_sent_before_it() {
+        let (mut session, mut events, _pcm) = session_capturing();
+        // the length was named, then the first title, then the stream: the
+        // title is the track the length belongs to
+        let stream =
+            playing_a_track_of_200_seconds(&mut session, &mut events, "One")
+                .await;
+        let lengths =
+            lengths_after(&mut session, &mut events, &stream, &[]).await;
+        assert!(lengths.contains(&Duration::from_secs(200)), "{lengths:?}");
+    }
+
+    #[tokio::test]
+    async fn the_same_title_again_keeps_the_extent() {
+        let (mut session, mut events, _pcm) = session_capturing();
+        let stream =
+            playing_a_track_of_200_seconds(&mut session, &mut events, "One")
+                .await;
+        let lengths = lengths_after(
+            &mut session,
+            &mut events,
+            &stream,
+            &[
+                (DMAP_CONTENT_TYPE, dmap_track("One")),
+                (DMAP_CONTENT_TYPE, dmap_track("One")),
+            ],
+        )
+        .await;
+        assert!(lengths.contains(&Duration::from_secs(200)), "{lengths:?}");
+    }
+
+    #[tokio::test]
+    async fn a_statement_with_no_title_keeps_the_extent() {
+        let (mut session, mut events, _pcm) = session_capturing();
+        let stream =
+            playing_a_track_of_200_seconds(&mut session, &mut events, "One")
+                .await;
+        let lengths = lengths_after(
+            &mut session,
+            &mut events,
+            &stream,
+            &[(DMAP_CONTENT_TYPE, dmap_untitled())],
+        )
+        .await;
+        assert!(lengths.contains(&Duration::from_secs(200)), "{lengths:?}");
+    }
+
+    #[tokio::test]
+    async fn a_title_after_the_last_streams_does_not_take_the_next_ones_extent()
+    {
+        let (mut session, mut events, _pcm) = session_capturing();
+        let _first =
+            playing_a_track_of_200_seconds(&mut session, &mut events, "One")
+                .await;
+        session.teardown();
+        let _ = progress_lengths(&mut events, Duration::from_millis(100)).await;
+        // the next track names its extent, then its title, then its stream
+        session.set_parameter(Some("text/parameters"), &progress_line(0, 90));
+        session.set_parameter(Some(DMAP_CONTENT_TYPE), &dmap_track("Two"));
+        play_realtime(&mut session, 100, 8).await;
+        let lengths =
+            progress_lengths(&mut events, Duration::from_millis(400)).await;
+        assert!(lengths.contains(&Duration::from_secs(90)), "{lengths:?}");
+    }
+
+    #[tokio::test]
+    async fn a_title_after_a_replaced_stream_does_not_take_the_new_ones_extent()
+    {
+        let (mut session, mut events, _pcm) = session_capturing();
+        let _first =
+            playing_a_track_of_200_seconds(&mut session, &mut events, "One")
+                .await;
+        // a new stream while the first still runs, and the next track's
+        // extent and title after it
+        let second = open_realtime(&mut session).await;
+        session.set_parameter(Some("text/parameters"), &progress_line(0, 90));
+        session.set_parameter(Some(DMAP_CONTENT_TYPE), &dmap_track("Two"));
+        // (the statement's own event is not the question: the audio is)
+        let _ = progress_lengths(&mut events, Duration::from_millis(50)).await;
+        send_realtime(&second, 200, 4).await;
+        let lengths =
+            progress_lengths(&mut events, Duration::from_millis(300)).await;
+        assert!(lengths.contains(&Duration::from_secs(90)), "{lengths:?}");
     }
 
     #[tokio::test]
