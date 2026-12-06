@@ -4,6 +4,21 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Network: a Wi-Fi radio that appears or disappears re-applies the saved
+  network intent once. The supervisor looks at the host's Wi-Fi netdevs after
+  each probe cycle; when one has appeared or gone, the saved intent goes
+  through role assignment again, so a second radio plugged in after boot is
+  put to work and a radio that leaves is dropped from the roles. A pinned
+  station name (`wifi.ifname`) and a pinned access-point name
+  (`fallback.hotspot_ifname`) stay where the operator put them. The
+  plugin's own access-point interface and anything an apply itself makes are
+  not counted as a change. Nothing is re-applied while flight mode is on,
+  when no intent was saved, or when `iw` cannot say what the host has.
+  Also fixed: with only the access point pinned, the station could be ranked
+  onto the pinned radio when a better second radio appeared beside it; the
+  station is now chosen from the other radios whenever there is one. No verb
+  or schema changes.
+
 - Player 0.1.8: another track ends the position held for a capture. A sender
   tells the player how far into its track it is and how long the track is;
   the player believed that for fifteen seconds after the last time it was

@@ -2086,6 +2086,9 @@ pub struct NmInner {
     /// Operator's per-radio Wi-Fi preference. Defaults to `true`
     /// so a fresh install matches "Wi-Fi on outside flight mode".
     pub(crate) wifi_preference_enabled: std::sync::atomic::AtomicBool,
+    /// The Wi-Fi netdevs the host had at the last look, for the
+    /// hotplug re-apply.
+    pub(crate) wifi_netdevs: std::sync::Mutex<wifi_roles::NetdevWatch>,
     /// Per-ifname scan cache. Reader / writer guarded by an
     /// async-friendly Mutex; entries expire after
     /// [`PluginConfig::scan_cache_ttl_ms`].
@@ -2161,6 +2164,7 @@ impl NmInner {
             loaded: std::sync::atomic::AtomicBool::new(false),
             wifi_flight_mode_enabled: std::sync::atomic::AtomicBool::new(false),
             wifi_preference_enabled: std::sync::atomic::AtomicBool::new(true),
+            wifi_netdevs: std::sync::Mutex::default(),
             happening_emitter: None,
             scan_cache: tokio::sync::Mutex::new(HashMap::new()),
             requests_handled: std::sync::atomic::AtomicU64::new(0),
@@ -2355,6 +2359,15 @@ impl NetworkPlugin {
                         let inner = inner.clone();
                         Box::pin(async move {
                             let _ = inner.autonomous_sta_restore().await;
+                        })
+                    })
+                },
+                wifi_hotplug: {
+                    let inner = self.inner.clone();
+                    Arc::new(move || {
+                        let inner = inner.clone();
+                        Box::pin(async move {
+                            inner.reapply_on_wifi_hotplug().await;
                         })
                     })
                 },
@@ -7149,6 +7162,115 @@ impl NmInner {
         }
     }
 
+    /// Re-apply the saved network intent when a Wi-Fi netdev has
+    /// appeared or disappeared since the last look.
+    ///
+    /// The role assigner chooses the station radio and the access
+    /// point radio from what the host has. An intent applied with
+    /// one radio present is out of date the moment a second one
+    /// arrives, and a pinned name that was missing at that apply
+    /// is present now. One change in the inventory is one pass
+    /// through [`Self::apply_intent`], which runs
+    /// `assign_wifi_roles` — an explicit `wifi.ifname` or
+    /// `fallback.hotspot_ifname` still wins there, so this decides
+    /// nothing about roles itself.
+    ///
+    /// Returns the apply report when a re-apply ran. Nothing runs
+    /// on the first look (it is the baseline), when `iw` cannot
+    /// say what the host has, when no intent was ever saved, or
+    /// while flight mode is on — a radio the operator switched
+    /// off is not raised by a netdev appearing.
+    pub(crate) async fn reapply_on_wifi_hotplug(&self) -> Option<ApplyReport> {
+        let exec = self.effective_iw_exec();
+        let timeout = Duration::from_millis(self.config.iw_timeout_ms);
+        // `iw` that cannot answer says nothing about the host; it
+        // must not read as "every radio left".
+        let devs = wifi_phy::list_wifi_devices(
+            exec.as_ref(),
+            &self.config.iw_path,
+            timeout,
+        )
+        .await
+        .ok()?;
+        let changed = self
+            .wifi_netdevs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .observe(wifi_roles::wifi_netdev_set(&devs));
+        if !changed {
+            return None;
+        }
+
+        let saved = {
+            let path = self.intent_path().ok()?;
+            let lkg = lkg_shadow_path(&path);
+            tokio::fs::try_exists(&path).await.unwrap_or(false)
+                || tokio::fs::try_exists(&lkg).await.unwrap_or(false)
+        };
+        if !saved {
+            tracing::debug!(
+                plugin = PLUGIN_NAME,
+                "wifi hotplug: no saved intent; nothing to re-apply"
+            );
+            return None;
+        }
+        let intent = self.load_intent().await.ok()?;
+        if self.wifi_flight_mode_enabled.load(Relaxed)
+            || intent.radio_policy.flight_mode
+        {
+            tracing::info!(
+                plugin = PLUGIN_NAME,
+                "wifi hotplug: flight mode is on; the saved intent is not re-applied"
+            );
+            return None;
+        }
+
+        let sta_psk = match self.sta_psk_path() {
+            Ok(p) => self.read_optional_secret(&p).await.ok().flatten(),
+            Err(_) => None,
+        };
+        let ap_psk = match self.ap_psk_path() {
+            Ok(p) => self.read_optional_secret(&p).await.ok().flatten(),
+            Err(_) => None,
+        };
+        let report = match self
+            .apply_intent(&intent, sta_psk.as_deref(), ap_psk.as_deref())
+            .await
+        {
+            Ok(report) => {
+                tracing::info!(
+                    plugin = PLUGIN_NAME,
+                    ok = report.ok,
+                    steps = ?report.steps,
+                    "wifi hotplug: saved intent re-applied"
+                );
+                Some(report)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    plugin = PLUGIN_NAME,
+                    error = %e,
+                    "wifi hotplug: re-apply ended with an error"
+                );
+                None
+            }
+        };
+        // What the apply did to the inventory is its own doing.
+        if let Ok(after) = wifi_phy::list_wifi_devices(
+            exec.as_ref(),
+            &self.config.iw_path,
+            timeout,
+        )
+        .await
+        {
+            self.wifi_netdevs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .settle(wifi_roles::wifi_netdev_set(&after));
+        }
+        report
+    }
+
     /// Autonomous STA-restore action invoked by the supervisor
     /// when reachability returns to serviceable for longer than
     /// `SupervisorConfig::restore_grace_ms` after a recovery
@@ -8556,6 +8678,7 @@ impl Plugin for NetworkPlugin {
                 wifi_preference_enabled: std::sync::atomic::AtomicBool::new(
                     true,
                 ),
+                wifi_netdevs: std::sync::Mutex::default(),
                 scan_cache: tokio::sync::Mutex::new(HashMap::new()),
                 requests_handled: std::sync::atomic::AtomicU64::new(0),
             };
@@ -17398,5 +17521,340 @@ exit 0\n",
                 );
             }
         }
+    }
+
+    // ---- Wi-Fi hotplug re-apply ----------------------------------
+
+    /// Plugin with a mock `iw` that reports whatever radios the
+    /// test last wrote to `iwdev.txt` (no file: `iw` itself fails),
+    /// and a mock `nmcli` that logs every argv line and answers
+    /// ok. `phy0` is a 2.4 GHz radio; any other phy is dual-band.
+    fn hotplug_plugin(
+        dir: &std::path::Path,
+    ) -> (NetworkPlugin, std::path::PathBuf) {
+        let devs = dir.join("iwdev.txt");
+        let iw_path = dir.join("iw-hotplug.sh");
+        std::fs::write(
+            &iw_path,
+            format!(
+                "#!/usr/bin/env bash\n\
+if [[ \"$1\" == \"dev\" ]]; then\n\
+  cat \"{devs}\" || exit 1\n\
+  exit 0\n\
+fi\n\
+if [[ \"$2\" == \"info\" ]]; then\n\
+  printf 'Wiphy %s\\n\\tSupported interface modes:\\n\\t\\t * managed\\n\\t\\t * AP\\n\\tBand 1:\\n\\t\\tFrequencies:\\n\\t\\t\\t* 2412 MHz [1] (20.0 dBm)\\n' \"$1\"\n\
+  if [[ \"$1\" != \"phy0\" ]]; then\n\
+    printf '\\tBand 2:\\n\\t\\tFrequencies:\\n\\t\\t\\t* 5180 MHz [36] (22.0 dBm)\\n'\n\
+  fi\n\
+  exit 0\n\
+fi\n\
+exit 0\n",
+                devs = devs.display()
+            ),
+        )
+        .expect("write iw mock");
+        let nmcli_path = dir.join("nmcli-hotplug.sh");
+        std::fs::write(
+            &nmcli_path,
+            format!(
+                "#!/usr/bin/env bash\n\
+echo \"$@\" >> \"{log}\"\n\
+if [[ -f \"{grow}\" ]]; then cat \"{grow}\" >> \"{devs}\"; rm \"{grow}\"; fi\n\
+if [[ \"$1\" == \"-t\" && \"$2\" == \"-f\" && \"$3\" == \"WIFI-HW,WIFI,WWAN-HW,WWAN\" && \"$4\" == \"radio\" ]]; then\n\
+  echo \"enabled:enabled:enabled:enabled\"\n\
+  exit 0\n\
+fi\n\
+exit 0\n",
+                log = dir.join("nmcli-hotplug.log").display(),
+                grow = dir.join("apply-adds-a-netdev.txt").display(),
+                devs = devs.display()
+            ),
+        )
+        .expect("write nmcli mock");
+        #[cfg(unix)]
+        for path in [&iw_path, &nmcli_path] {
+            std::fs::set_permissions(
+                path,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod");
+        }
+        let mut p = NetworkPlugin::new();
+        p.inner_mut().loaded.store(true, Relaxed);
+        p.inner_mut().state_dir = Some(dir.to_path_buf());
+        p.inner_mut().config = PluginConfig::defaults();
+        p.inner_mut().config.iw_path = iw_path.to_string_lossy().to_string();
+        p.inner_mut().config.nmcli_path =
+            nmcli_path.to_string_lossy().to_string();
+        (p, devs)
+    }
+
+    /// Write the `iw dev` listing for `radios` as `(ifname, phy)`.
+    fn host_has(devs: &std::path::Path, radios: &[(&str, &str)]) {
+        let mut out = String::new();
+        let mut last_phy = "";
+        for (ifname, phy) in radios {
+            if *phy != last_phy {
+                out.push_str(&format!(
+                    "phy#{}\n",
+                    phy.trim_start_matches("phy")
+                ));
+                last_phy = phy;
+            }
+            out.push_str(&format!(
+                "\tInterface {ifname}\n\t\tifindex 3\n\t\ttype managed\n"
+            ));
+        }
+        std::fs::write(devs, out).expect("write iw dev listing");
+    }
+
+    /// A saved intent that touches no station: role `sta`, no
+    /// SSID, no hotspot — an apply of it leaves a role-assignment
+    /// step and a `connection down` in the nmcli log, and nothing
+    /// slow.
+    fn saved_roles_intent(sta: &str, ap: &str) -> NetworkIntent {
+        let mut intent = NetworkIntent::default();
+        intent.ethernet.enabled = false;
+        intent.wifi.role = WifiRole::Sta;
+        intent.wifi.ifname = sta.to_string();
+        intent.wifi.sta_ssid = String::new();
+        intent.fallback.hotspot_enabled = false;
+        intent.fallback.hotspot_ifname = ap.to_string();
+        intent
+    }
+
+    fn assignment_step(report: &ApplyReport) -> String {
+        report
+            .steps
+            .iter()
+            .find(|s| s.starts_with("wifi role assignment"))
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("no role assignment step in {:?}", report.steps)
+            })
+    }
+
+    fn nmcli_hotplug_log(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("nmcli-hotplug.log"))
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_second_radio_with_no_pinned_name_runs_the_assigner_once() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(
+            p.reapply_on_wifi_hotplug().await.is_none(),
+            "the first look is a baseline, not a change"
+        );
+        assert!(nmcli_hotplug_log(dir.path()).is_empty());
+
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        let report = p
+            .reapply_on_wifi_hotplug()
+            .await
+            .expect("a second radio re-applies the saved intent");
+        let step = assignment_step(&report);
+        assert!(
+            step.contains("STA on wlan1") && step.contains("AP on wlan0"),
+            "the assigner ran over both radios: {step}"
+        );
+        assert!(!nmcli_hotplug_log(dir.path()).is_empty());
+
+        assert!(
+            p.reapply_on_wifi_hotplug().await.is_none(),
+            "one change is one re-apply"
+        );
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_second_radio_does_not_take_a_pinned_station_name() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("wlan0", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        let report = p.reapply_on_wifi_hotplug().await.expect("re-applied");
+        assert_eq!(
+            assignment_step(&report),
+            "wifi role assignment: STA pinned to wlan0 by operator; AP \
+             auto-assigned to wlan1 (2 radios in inventory)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_radio_does_not_take_a_pinned_access_point_name() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", "wlan1"))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        // The pinned radio is the better one and arrives second.
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        let report = p.reapply_on_wifi_hotplug().await.expect("re-applied");
+        assert_eq!(
+            assignment_step(&report),
+            "wifi role assignment: AP pinned to wlan1 by operator; STA \
+             auto-assigned to wlan0 (2 radios in inventory)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_radio_that_leaves_is_one_re_apply_too() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        host_has(&devs, &[("wlan0", "phy0")]);
+        let report = p.reapply_on_wifi_hotplug().await.expect("re-applied");
+        assert!(
+            assignment_step(&report).contains("only one radio"),
+            "{:?}",
+            report.steps
+        );
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn flight_mode_on_raises_no_radio_when_a_netdev_appears() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        for from_intent in [true, false] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (mut p, devs) = hotplug_plugin(dir.path());
+            let mut intent = saved_roles_intent("", "");
+            intent.fallback.hotspot_enabled = true;
+            intent.radio_policy.flight_mode = from_intent;
+            p.save_intent(&intent).await.expect("save");
+            p.inner_mut().wifi_flight_mode_enabled.store(true, Relaxed);
+            host_has(&devs, &[("wlan0", "phy0")]);
+            assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+            host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+            assert!(
+                p.reapply_on_wifi_hotplug().await.is_none(),
+                "flight mode on: nothing re-applied"
+            );
+            assert_eq!(
+                nmcli_hotplug_log(dir.path()),
+                "",
+                "flight mode on: NetworkManager is not asked for anything"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_flight_mode_in_the_saved_intent_alone_holds_the_radio_down() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        let mut intent = saved_roles_intent("", "");
+        intent.radio_policy.flight_mode = true;
+        p.save_intent(&intent).await.expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+    }
+
+    #[tokio::test]
+    async fn a_netdev_the_apply_itself_makes_is_not_a_second_hotplug() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        // The re-apply makes a netdev of its own (a vif under a
+        // name the operator chose); that is not another change.
+        std::fs::write(
+            dir.path().join("apply-adds-a-netdev.txt"),
+            "\tInterface evoap\n\t\tifindex 9\n\t\ttype AP\n",
+        )
+        .expect("write");
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_some());
+        assert!(
+            std::fs::read_to_string(&devs)
+                .expect("read")
+                .contains("evoap"),
+            "the apply did make the netdev"
+        );
+        assert!(
+            p.reapply_on_wifi_hotplug().await.is_none(),
+            "what the apply made is not read back as a change"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_plugins_own_access_point_vif_is_not_a_hotplug() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0"), ("ap0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+    }
+
+    #[tokio::test]
+    async fn an_iw_that_cannot_answer_is_not_every_radio_leaving() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        std::fs::remove_file(&devs).expect("iw goes quiet");
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(
+            p.reapply_on_wifi_hotplug().await.is_none(),
+            "the same radio again is not a change"
+        );
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+    }
+
+    #[tokio::test]
+    async fn no_saved_intent_means_nothing_to_re_apply() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
     }
 }

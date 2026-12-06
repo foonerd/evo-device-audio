@@ -188,6 +188,10 @@ Role assignment (`wifi_roles::assign_wifi_roles`) resolves
 - **Explicit overrides** win: `intent.wifi.ifname` pins STA;
   `intent.fallback.hotspot_ifname` pins AP. Both pinned at once
   yields a split-radio assignment with no further inference.
+- **A pinned access point keeps its radio**: with only
+  `fallback.hotspot_ifname` pinned, the auto-picked station is chosen
+  from the other radios; it shares the pinned radio only when no
+  other radio can carry a station.
 - **Auto-pick STA**: highest-priority band (per
   `radio_policy.band_priority`) that any PHY supports drives the
   score; ties broken by connection class (onboard > USB for
@@ -204,6 +208,29 @@ overridable via `EVO_NETWORK_AP_IFNAME`). The vif is created via
 `iw dev <sta> interface add ap0 type __ap`. AP channel follows
 STA on same-PHY because the kernel's `valid interface
 combinations` reports `#channels <= 1`.
+
+### Radios that come and go
+
+The supervisor looks at the host's Wi-Fi netdevs after every probe
+cycle, as `(ifname, phy)` pairs read from `iw dev`. The virtual
+access-point interface the plugin makes for itself (`ap`, `ap0`, …)
+is left out. The first look is the baseline. When a netdev has
+appeared or disappeared since the last look, the saved intent is
+applied once more through the same pipeline as any apply, so
+`assign_wifi_roles` runs over the new inventory:
+
+- An explicit `wifi.ifname` stays the station, and an explicit
+  `fallback.hotspot_ifname` stays the access point, whatever else
+  appears. With neither pinned, the assigner chooses as it does at
+  any apply.
+- One change in the inventory is one re-apply. What the re-apply
+  itself does to the inventory is not counted as a second change.
+- Nothing is re-applied when `iw` cannot say what the host has, when
+  no intent has been saved, or while flight mode is on (in the saved
+  intent or switched on since): a netdev appearing never raises a
+  radio the operator switched off.
+
+No request, verb or setting is added.
 
 ## Privileged execution
 

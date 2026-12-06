@@ -26,6 +26,8 @@
 //! plugin's `enumerate_wifi_radios` method, which feeds this
 //! module from the `wifi_phy` substrate.
 
+use std::collections::BTreeSet;
+
 use crate::wifi_phy::{PhyBandSupport, PhyCapability, WifiDev};
 
 /// Connection class for one Wi-Fi radio. Derived from the
@@ -253,7 +255,21 @@ pub fn assign_wifi_roles(
             .copied()
             .unwrap_or(sta_candidates[0])
     } else {
-        rank_for_sta(&sta_candidates, band_priority)
+        // The radio the operator pinned for the access point is
+        // not up for the station's ranking while another radio
+        // can carry the station. Ranking over every candidate
+        // moved the station onto the pinned radio the moment a
+        // second, lower-ranked one appeared beside it.
+        let off_the_pinned_ap: Vec<&WifiRadio> = sta_candidates
+            .iter()
+            .copied()
+            .filter(|r| explicit_ap.is_empty() || r.ifname != explicit_ap)
+            .collect();
+        if off_the_pinned_ap.is_empty() {
+            rank_for_sta(&sta_candidates, band_priority)
+        } else {
+            rank_for_sta(&off_the_pinned_ap, band_priority)
+        }
     };
 
     // AP pick: respect explicit override; otherwise pick a
@@ -312,6 +328,41 @@ pub fn assign_wifi_roles(
         same_iface,
         had_explicit_ap: !explicit_ap.is_empty(),
         rationale,
+    }
+}
+
+/// The Wi-Fi netdevs a host has, as `(ifname, phy)` pairs, with
+/// the virtual access-point interface left out. That interface is
+/// this plugin's own doing — an apply creates it and removes it —
+/// so counting it would make every apply look like a hotplug.
+pub fn wifi_netdev_set(devs: &[WifiDev]) -> BTreeSet<(String, String)> {
+    devs.iter()
+        .filter(|d| !is_virtual_ap_ifname(&d.ifname))
+        .map(|d| (d.ifname.clone(), d.phy.clone()))
+        .collect()
+}
+
+/// Remembers which Wi-Fi netdevs the host had at the last look and
+/// says when that set has changed. One change is reported once.
+#[derive(Debug, Default)]
+pub struct NetdevWatch {
+    seen: Option<BTreeSet<(String, String)>>,
+}
+
+impl NetdevWatch {
+    /// Record `now`. `true` when it differs from what was seen at
+    /// the last look; the first look only sets the baseline.
+    pub fn observe(&mut self, now: BTreeSet<(String, String)>) -> bool {
+        let changed = self.seen.as_ref().is_some_and(|was| *was != now);
+        self.seen = Some(now);
+        changed
+    }
+
+    /// Record `now` without reporting. Used after the plugin's own
+    /// apply, so what the apply did to the inventory is not read
+    /// back as a second change.
+    pub fn settle(&mut self, now: BTreeSet<(String, String)>) {
+        self.seen = Some(now);
     }
 }
 
@@ -664,5 +715,196 @@ mod tests {
         let r = assign_wifi_roles(&inv, &priority, RoleOverrides::default());
         assert_eq!(r.sta_ifname, "wlan0");
         assert_eq!(r.ap_ifname, "wlan1");
+    }
+
+    fn dual(ifname: &str, phy: &str, class: ConnectionClass) -> WifiRadio {
+        radio(
+            ifname,
+            phy,
+            PhyBandSupport {
+                ghz_2_4: true,
+                ghz_5: true,
+                ghz_6: false,
+            },
+            &["managed", "AP"],
+            class,
+            false,
+        )
+    }
+
+    fn only_2_4(ifname: &str, phy: &str) -> WifiRadio {
+        radio(
+            ifname,
+            phy,
+            PhyBandSupport {
+                ghz_2_4: true,
+                ghz_5: false,
+                ghz_6: false,
+            },
+            &["managed", "AP"],
+            ConnectionClass::Onboard,
+            false,
+        )
+    }
+
+    #[test]
+    fn a_second_radio_does_not_take_the_explicit_station_name() {
+        // wlan0 is pinned as the station. A better radio appears;
+        // the station stays where the operator put it and the new
+        // radio takes the access point.
+        let before = vec![only_2_4("wlan0", "phy0")];
+        let after = vec![
+            only_2_4("wlan0", "phy0"),
+            dual("wlan1", "phy1", ConnectionClass::Usb),
+        ];
+        let overrides = || RoleOverrides {
+            explicit_sta: "wlan0",
+            explicit_ap: "",
+            default_sta_fallback: "wlan0",
+        };
+        let was =
+            assign_wifi_roles(&before, &default_band_priority(), overrides());
+        let now =
+            assign_wifi_roles(&after, &default_band_priority(), overrides());
+        assert_eq!(was.sta_ifname, "wlan0");
+        assert_eq!(now.sta_ifname, "wlan0");
+        assert_eq!(now.ap_ifname, "wlan1");
+        assert!(!now.same_iface);
+    }
+
+    #[test]
+    fn a_second_radio_does_not_take_the_explicit_access_point_name() {
+        // wlan1 is pinned as the access point. It is the better
+        // radio, and it appears after wlan0. The station must not
+        // follow the band ranking onto the pinned radio: the
+        // access point's radio is not the station's.
+        let before = vec![only_2_4("wlan0", "phy0")];
+        let after = vec![
+            only_2_4("wlan0", "phy0"),
+            dual("wlan1", "phy1", ConnectionClass::Usb),
+        ];
+        let overrides = || RoleOverrides {
+            explicit_sta: "",
+            explicit_ap: "wlan1",
+            default_sta_fallback: "wlan0",
+        };
+        let was =
+            assign_wifi_roles(&before, &default_band_priority(), overrides());
+        let now =
+            assign_wifi_roles(&after, &default_band_priority(), overrides());
+        assert_eq!(was.sta_ifname, "wlan0");
+        assert_eq!(now.ap_ifname, "wlan1");
+        assert_eq!(
+            now.sta_ifname, "wlan0",
+            "the station stays off the radio pinned for the access point"
+        );
+        assert!(!now.same_iface);
+        assert!(now.had_explicit_ap);
+    }
+
+    #[test]
+    fn an_explicit_access_point_radio_still_serves_when_it_is_the_only_one() {
+        // Nothing else can carry the station, so the pinned radio
+        // is shared as it was.
+        let only = vec![dual("wlan1", "phy1", ConnectionClass::Onboard)];
+        let r = assign_wifi_roles(
+            &only,
+            &default_band_priority(),
+            RoleOverrides {
+                explicit_sta: "",
+                explicit_ap: "wlan1",
+                default_sta_fallback: "wlan0",
+            },
+        );
+        assert_eq!(r.sta_ifname, "wlan1");
+        assert_eq!(r.ap_ifname, "wlan1");
+        assert!(r.same_iface);
+    }
+
+    #[test]
+    fn with_no_explicit_name_a_second_radio_is_ranked_as_before() {
+        let after = vec![
+            only_2_4("wlan0", "phy0"),
+            dual("wlan1", "phy1", ConnectionClass::Usb),
+        ];
+        let r = assign_wifi_roles(
+            &after,
+            &default_band_priority(),
+            RoleOverrides::default(),
+        );
+        assert_eq!(r.sta_ifname, "wlan1");
+        assert_eq!(r.ap_ifname, "wlan0");
+    }
+
+    fn dev(ifname: &str, phy: &str, iftype: &str) -> WifiDev {
+        WifiDev {
+            ifname: ifname.into(),
+            phy: phy.into(),
+            iftype: iftype.into(),
+        }
+    }
+
+    #[test]
+    fn the_netdev_set_leaves_out_the_virtual_access_point() {
+        let set = wifi_netdev_set(&[
+            dev("wlan0", "phy0", "managed"),
+            dev("ap0", "phy0", "AP"),
+            dev("wlan1", "phy1", "managed"),
+        ]);
+        let names: Vec<&str> = set.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["wlan0", "wlan1"]);
+    }
+
+    #[test]
+    fn the_same_name_on_a_new_phy_is_a_different_netdev() {
+        let was = wifi_netdev_set(&[dev("wlan1", "phy1", "managed")]);
+        let now = wifi_netdev_set(&[dev("wlan1", "phy2", "managed")]);
+        assert_ne!(was, now);
+    }
+
+    fn set_of(devs: &[(&str, &str)]) -> BTreeSet<(String, String)> {
+        devs.iter()
+            .map(|(n, p)| ((*n).to_string(), (*p).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_first_look_is_a_baseline_not_a_change() {
+        let mut w = NetdevWatch::default();
+        assert!(!w.observe(set_of(&[("wlan0", "phy0")])));
+    }
+
+    #[test]
+    fn a_netdev_that_appears_is_one_change_reported_once() {
+        let mut w = NetdevWatch::default();
+        w.observe(set_of(&[("wlan0", "phy0")]));
+        let two = set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(w.observe(two.clone()), "the second radio is a change");
+        assert!(!w.observe(two.clone()), "the same set is not another");
+        assert!(!w.observe(two), "nor on the look after that");
+    }
+
+    #[test]
+    fn a_netdev_that_disappears_is_a_change() {
+        let mut w = NetdevWatch::default();
+        w.observe(set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]));
+        assert!(w.observe(set_of(&[("wlan0", "phy0")])));
+        assert!(!w.observe(set_of(&[("wlan0", "phy0")])));
+    }
+
+    #[test]
+    fn a_radio_replugged_between_looks_is_still_a_change() {
+        // Same name, new phy number: the kernel made a new radio.
+        let mut w = NetdevWatch::default();
+        w.observe(set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]));
+        assert!(w.observe(set_of(&[("wlan0", "phy0"), ("wlan1", "phy2")])));
+    }
+
+    #[test]
+    fn what_the_plugins_own_apply_did_is_not_read_back_as_a_change() {
+        let mut w = NetdevWatch::default();
+        w.observe(set_of(&[("wlan0", "phy0")]));
+        w.settle(set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")]));
+        assert!(!w.observe(set_of(&[("wlan0", "phy0"), ("wlan1", "phy1")])));
     }
 }
