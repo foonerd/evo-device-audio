@@ -248,7 +248,12 @@ pub(crate) async fn run(
             Ok(CaptureOutcome { queue_id: None })
         }
         CaptureRequest::SetTags { source, tags } => {
-            set_tags(conn, source, tags).await?;
+            if set_tags(conn, source, tags).await? {
+                // a different title is another track: the length the sender
+                // gave for the last one is not this one's, and the sender
+                // says this one's, if it knows it, after naming it
+                crate::capture_progress::clear();
+            }
             // the cover is the sender's latest statement, so its absence
             // takes the old one away
             crate::capture_art::set(source.uri, tags.artwork.as_deref());
@@ -326,16 +331,23 @@ async fn play(
     Ok(id)
 }
 
+/// Replace a capture's tags. Returns whether the statement names another
+/// track than the item has: both titles are named and they differ. A first
+/// title, the same title again and a statement with no title are not.
 async fn set_tags(
     conn: &mut MpdConnection,
     source: &CaptureSource,
     tags: &CaptureTags,
-) -> Result<(), CaptureFailure> {
+) -> Result<bool, CaptureFailure> {
     let Some(item) = find(conn, source).await? else {
         return Err(CaptureFailure::Absent);
     };
+    let another = matches!(
+        (item.title.as_deref(), tags.title.as_deref()),
+        (Some(have), Some(said)) if have != said
+    );
     apply_tags(conn, item.id, Some(&item), tags).await?;
-    Ok(())
+    Ok(another)
 }
 
 /// Whether `item` is the song the player is playing or has paused.
@@ -556,6 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_adds_to_the_end_tags_it_and_leaves_the_rest_alone() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         model.lock().unwrap().start_at(1);
         let mut conn = connect(&model).await;
@@ -594,6 +607,7 @@ mod tests {
 
     #[tokio::test]
     async fn play_again_is_the_same_item_with_the_new_tags() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         let mut conn = connect(&model).await;
         let play = |t: CaptureTags| CaptureRequest::Play {
@@ -627,6 +641,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_play_the_player_refuses_leaves_nothing_behind() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         model.lock().unwrap().refuse.push("playid");
         let mut conn = connect(&model).await;
@@ -650,6 +665,7 @@ mod tests {
 
     #[tokio::test]
     async fn tags_with_nothing_to_change_write_nothing() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         let mut conn = connect(&model).await;
         let t = tags("Song", "Band", "Disc");
@@ -683,6 +699,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_statement_replaces_and_clears_what_it_leaves_out() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         let mut conn = connect(&model).await;
         run(
@@ -714,6 +731,7 @@ mod tests {
 
     #[tokio::test]
     async fn tags_for_a_capture_that_is_not_there_are_refused() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         let mut conn = connect(&model).await;
         let r = run(
@@ -727,10 +745,146 @@ mod tests {
         assert!(matches!(r, Err(CaptureFailure::Absent)), "{r:?}");
     }
 
+    // ----- the held position and a change of track -----
+
+    fn held() -> Option<(u64, u64)> {
+        crate::capture_progress::for_song(AIRPLAY.uri)
+    }
+
+    fn say_progress(elapsed_ms: u64, duration_ms: u64) -> CaptureRequest {
+        CaptureRequest::SetProgress {
+            source: AIRPLAY,
+            elapsed_ms,
+            duration_ms,
+        }
+    }
+
+    fn say_tags(t: CaptureTags) -> CaptureRequest {
+        CaptureRequest::SetTags {
+            source: AIRPLAY,
+            tags: t,
+        }
+    }
+
+    async fn playing(
+        model: &Arc<Mutex<FakeMpd>>,
+        first: CaptureTags,
+    ) -> MpdConnection {
+        let mut conn = connect(model).await;
+        run(
+            &mut conn,
+            &CaptureRequest::Play {
+                source: AIRPLAY,
+                tags: first,
+            },
+        )
+        .await
+        .unwrap();
+        conn
+    }
+
+    #[tokio::test]
+    async fn another_title_drops_the_position_held_for_the_last_one() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
+        let model = FakeMpd::new(&MUSIC);
+        let mut conn = playing(&model, tags("One", "A", "X")).await;
+        run(&mut conn, &say_progress(60_000, 200_000))
+            .await
+            .unwrap();
+        assert_eq!(held(), Some((60_000, 200_000)));
+        run(&mut conn, &say_tags(tags("Two", "A", "X")))
+            .await
+            .unwrap();
+        assert_eq!(
+            held(),
+            None,
+            "the last track's length is not the new one's"
+        );
+        crate::capture_progress::clear();
+    }
+
+    #[tokio::test]
+    async fn a_position_stated_after_the_new_title_is_the_new_titles() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
+        let model = FakeMpd::new(&MUSIC);
+        let mut conn = playing(&model, tags("One", "A", "X")).await;
+        run(&mut conn, &say_progress(60_000, 200_000))
+            .await
+            .unwrap();
+        run(&mut conn, &say_tags(tags("Two", "A", "X")))
+            .await
+            .unwrap();
+        run(&mut conn, &say_progress(0, 120_000)).await.unwrap();
+        assert_eq!(held(), Some((0, 120_000)));
+        // and the same statement again does not take it away
+        run(&mut conn, &say_tags(tags("Two", "A", "X")))
+            .await
+            .unwrap();
+        assert_eq!(held(), Some((0, 120_000)));
+        crate::capture_progress::clear();
+    }
+
+    #[tokio::test]
+    async fn the_first_title_keeps_a_position_stated_before_it() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
+        let model = FakeMpd::new(&MUSIC);
+        let mut conn = playing(&model, CaptureTags::default()).await;
+        run(&mut conn, &say_progress(10_000, 200_000))
+            .await
+            .unwrap();
+        run(&mut conn, &say_tags(tags("One", "A", "X")))
+            .await
+            .unwrap();
+        assert_eq!(
+            held(),
+            Some((10_000, 200_000)),
+            "a length named before the first title belongs to it"
+        );
+        crate::capture_progress::clear();
+    }
+
+    #[tokio::test]
+    async fn the_same_title_again_keeps_the_position() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
+        let model = FakeMpd::new(&MUSIC);
+        let mut conn = playing(&model, tags("One", "A", "X")).await;
+        run(&mut conn, &say_progress(60_000, 200_000))
+            .await
+            .unwrap();
+        run(&mut conn, &say_tags(tags("One", "A", "X")))
+            .await
+            .unwrap();
+        run(&mut conn, &say_tags(tags("One", "B", "Y")))
+            .await
+            .unwrap();
+        assert_eq!(
+            held(),
+            Some((60_000, 200_000)),
+            "the same title with another artist or album is the same track"
+        );
+        crate::capture_progress::clear();
+    }
+
+    #[tokio::test]
+    async fn a_statement_with_no_title_keeps_the_position() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
+        let model = FakeMpd::new(&MUSIC);
+        let mut conn = playing(&model, tags("One", "A", "X")).await;
+        run(&mut conn, &say_progress(60_000, 200_000))
+            .await
+            .unwrap();
+        let untitled =
+            CaptureTags::checked(None, Some("A".into()), None).unwrap();
+        run(&mut conn, &say_tags(untitled)).await.unwrap();
+        assert_eq!(held(), Some((60_000, 200_000)));
+        crate::capture_progress::clear();
+    }
+
     // ----- end -----
 
     #[tokio::test]
     async fn ending_takes_out_only_the_capture_and_stops_the_player() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         model.lock().unwrap().start_at(0);
         let mut conn = connect(&model).await;
@@ -762,6 +916,7 @@ mod tests {
 
     #[tokio::test]
     async fn ending_a_capture_that_is_not_there_succeeds() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         model.lock().unwrap().start_at(2);
         let mut conn = connect(&model).await;
@@ -775,6 +930,7 @@ mod tests {
 
     #[tokio::test]
     async fn ending_a_capture_that_is_not_playing_does_not_stop_the_music() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         let mut conn = connect(&model).await;
         run(
@@ -801,6 +957,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_capture_that_is_not_the_item_playing_is_taken_out() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         for state in ["stop", "play-other"] {
             let model = FakeMpd::new(&MUSIC);
             let mut conn = connect(&model).await;
@@ -832,6 +989,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_playing_or_paused_capture_is_left_in_the_queue() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         let mut conn = connect(&model).await;
         run(
@@ -851,6 +1009,7 @@ mod tests {
 
     #[tokio::test]
     async fn any_live_says_whether_the_player_is_on_a_capture() {
+        let _g = crate::capture_progress::TEST_LOCK.lock().await;
         let model = FakeMpd::new(&MUSIC);
         let mut conn = connect(&model).await;
         assert!(!any_live(&mut conn).await.unwrap(), "no capture");

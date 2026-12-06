@@ -12,8 +12,9 @@
 //! report from MPD's status in [`PlaybackStateReport::from_mpd`], so the
 //! statement lives in one place for the whole plugin process and is read
 //! where the report is built. It is a statement and nothing more: it is
-//! dropped when the capture is played again or ended, and ignored once the
-//! sender has not repeated it for [`STALE_AFTER`].
+//! dropped when the capture is played again or ended, or when the sender
+//! names another track (a title that differs from the one the capture has),
+//! and ignored once the sender has not repeated it for [`STALE_AFTER`].
 //!
 //! [`PlaybackStateReport::from_mpd`]: crate::playback_supervisor::PlaybackStateReport::from_mpd
 

@@ -4,6 +4,17 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Player 0.1.8: another track ends the position held for a capture. A sender
+  tells the player how far into its track it is and how long the track is;
+  the player believed that for fifteen seconds after the last time it was
+  said, so a capture that moved on to another track showed the last track's
+  length until then. When the title a sender names for a capture differs from
+  the one the capture has, the held position and length are dropped at once.
+  A position stated after the new title is that track's. The first title
+  keeps a position stated before it, and the same title said again, or a
+  statement that names no title, is not another track. No verb or schema
+  changes.
+
 - AirPlay receiver 0.3.3: another track ends the last track's position. When
   a sender names a different title from the one it named before, the position
   and length stated for the last track are dropped, in the state shown (the
