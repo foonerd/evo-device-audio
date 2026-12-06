@@ -7,7 +7,8 @@
 //! afterwards, the framework publishes a credential-change event, and the
 //! reactor here rebuilds the client in place from what the vault then
 //! holds: a key with a value installs a client, an empty or removed key
-//! clears it, and an event for any other key leaves it as it is. Nothing
+//! clears it, and an event for any other key leaves it as it is. A removal
+//! by hash names no key, so it too is settled by reading the vault. Nothing
 //! restarts.
 
 use std::sync::Arc;
@@ -98,11 +99,16 @@ pub(crate) fn build_fanart_client(
 
 /// Apply one credential-change event to the fanart.tv client.
 ///
-/// Only an event that names [`FANART_VAULT_KEY`] does anything. A
-/// delete clears the client. A put re-reads the vault: a key with a
-/// value installs a new client, an empty or non-text value clears it,
-/// and a vault that cannot be read leaves the client as it was, since
-/// the read says nothing about the key.
+/// An event does something in three cases. It names [`FANART_VAULT_KEY`]:
+/// a delete clears the client, and a put re-reads the vault. Or it is a
+/// delete that names no key at all: the framework sends that when the
+/// credential was removed by its hash, so the raw key is not known and any
+/// key in this plugin's scope may have been the one removed. The vault is
+/// re-read, which settles it either way. In both re-reads a key with a
+/// value installs a new client, an empty or non-text value clears it, and a
+/// vault that cannot be read leaves the client as it was, since the read
+/// says nothing about the key. Any other event leaves the client alone and
+/// reads nothing.
 pub(crate) async fn apply_credential_change(
     event: &CredentialChangeEvent,
     vault: &Arc<dyn CredentialVaultHandle>,
@@ -111,12 +117,15 @@ pub(crate) async fn apply_credential_change(
     rate: &Arc<RateLimiter>,
     user_agent: &str,
 ) {
-    if !event.changed_keys.iter().any(|k| k == FANART_VAULT_KEY) {
+    let names_key = event.changed_keys.iter().any(|k| k == FANART_VAULT_KEY);
+    let removed_by_hash = event.kind == CredentialChangeKind::Delete
+        && event.changed_keys.is_empty();
+    if !names_key && !removed_by_hash {
         return;
     }
     let new_client = match event.kind {
-        CredentialChangeKind::Delete => None,
-        CredentialChangeKind::Put => {
+        CredentialChangeKind::Delete if names_key => None,
+        CredentialChangeKind::Put | CredentialChangeKind::Delete => {
             match fetch_fanart_key(Some(vault)).await {
                 FanartKey::Present(key) => {
                     build_fanart_client(http, rate, user_agent, key)
@@ -446,6 +455,128 @@ mod tests {
         .await;
         assert!(slot.read().await.is_some());
         assert_eq!(vault.fetched(), vec![FANART_VAULT_KEY.to_string()]);
+    }
+
+    /// The event the glass produces: a delete by hash, naming no key.
+    fn removed_by_hash() -> CredentialChangeEvent {
+        event(&[], CredentialChangeKind::Delete)
+    }
+
+    #[tokio::test]
+    async fn a_delete_naming_no_key_re_reads_and_clears_a_removed_key() {
+        // The glass removes the fanart key by its hash: the vault no longer
+        // holds it, so the client goes.
+        let vault = FakeVault::holding(None);
+        let slot = slot_holding("OLD_KEY");
+        apply(&removed_by_hash(), &vault, &slot).await;
+        assert!(slot.read().await.is_none(), "an absent key clears");
+        assert_eq!(
+            vault.fetched(),
+            vec![FANART_VAULT_KEY.to_string()],
+            "the vault is read, once, for the fanart key"
+        );
+
+        // Held empty, blank or not as text: cleared as well.
+        for held in [Some(""), Some("   "), Some("\n")] {
+            let vault = FakeVault::holding(held);
+            let slot = slot_holding("OLD_KEY");
+            apply(&removed_by_hash(), &vault, &slot).await;
+            assert!(
+                slot.read().await.is_none(),
+                "an empty key ({held:?}) clears"
+            );
+        }
+        let vault = FakeVault::holding(None);
+        vault.set(Ok(Some(vec![0xff, 0xfe])));
+        let slot = slot_holding("OLD_KEY");
+        apply(&removed_by_hash(), &vault, &slot).await;
+        assert!(
+            slot.read().await.is_none(),
+            "a value that is not text clears"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_naming_no_key_leaves_a_key_that_is_still_stored() {
+        // Another key in this plugin's scope was the one removed: the
+        // fanart key is still in the vault, so the source stays.
+        let vault = FakeVault::holding(Some("STILL_THERE"));
+        let slot = slot_holding("OLD_KEY");
+        apply(&removed_by_hash(), &vault, &slot).await;
+        assert!(
+            slot.read().await.is_some(),
+            "a key still stored is not cleared by an unnamed delete"
+        );
+        assert_eq!(vault.fetched(), vec![FANART_VAULT_KEY.to_string()]);
+
+        // And an empty slot with a key stored picks it up.
+        let empty: FanartSlot = Arc::new(RwLock::new(None));
+        apply(&removed_by_hash(), &vault, &empty).await;
+        assert!(empty.read().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_delete_naming_no_key_with_an_unreadable_vault_leaves_the_client()
+    {
+        let vault = FakeVault::holding(None);
+        vault.set(Err(CredentialVaultError::Persistence("busy".into())));
+        let slot = slot_holding("OLD_KEY");
+        let before = slot.read().await.clone().unwrap();
+        apply(&removed_by_hash(), &vault, &slot).await;
+        let after = slot.read().await.clone().unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+    }
+
+    #[tokio::test]
+    async fn a_delete_naming_only_other_keys_leaves_the_client() {
+        // Named keys, none of them the fanart key: not an unnamed delete.
+        let vault = FakeVault::holding(None);
+        let slot = slot_holding("OLD_KEY");
+        let before = slot.read().await.clone().unwrap();
+        for keys in [
+            &["lastfm_api_key"][..],
+            &["lastfm_api_key", "discogs_personal_access_token"][..],
+        ] {
+            apply(&event(keys, CredentialChangeKind::Delete), &vault, &slot)
+                .await;
+        }
+        let after = slot.read().await.clone().unwrap();
+        assert!(Arc::ptr_eq(&before, &after), "the client is untouched");
+        assert!(
+            vault.fetched().is_empty(),
+            "a delete of other named keys reads nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_put_naming_no_key_does_nothing() {
+        // Only a delete can arrive unnamed; an empty put is not one.
+        let vault = FakeVault::holding(Some("NEW_KEY"));
+        let slot = slot_holding("OLD_KEY");
+        let before = slot.read().await.clone().unwrap();
+        apply(&event(&[], CredentialChangeKind::Put), &vault, &slot).await;
+        let after = slot.read().await.clone().unwrap();
+        assert!(Arc::ptr_eq(&before, &after));
+        assert!(vault.fetched().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_reactor_clears_the_client_on_a_delete_by_hash() {
+        let vault = FakeVault::holding(None);
+        let slot = slot_holding("OLD_KEY");
+        let (http, rate) = rig();
+        let dynvault: Arc<dyn CredentialVaultHandle> = vault.clone();
+        let task = tokio::spawn(fanart_credential_reactor(
+            vault.subscribe_changes(),
+            dynvault,
+            Arc::clone(&slot),
+            http,
+            rate,
+            "evo/1.0 test".to_string(),
+        ));
+        vault.changes.send(removed_by_hash()).unwrap();
+        wait_for(|| slot.try_read().is_ok_and(|g| g.is_none())).await;
+        task.abort();
     }
 
     #[test]
