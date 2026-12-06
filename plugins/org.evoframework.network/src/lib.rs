@@ -6397,6 +6397,13 @@ impl NmInner {
                 return steps;
             }
         }
+        if ap_on_own_vif
+            && !self
+                .repair_ap_vif_type_at_load(&ap_ifname, &hs_name, &mut steps)
+                .await
+        {
+            return steps;
+        }
         if let Err(e) = self
             .gate_ap_vif_type(&ap_ifname, ap_on_own_vif, &hs_name, &mut steps)
             .await
@@ -6423,6 +6430,60 @@ impl NmInner {
                 .push(format!("load: saved hotspot {hs_name} did not come up")),
         }
         steps
+    }
+
+    /// One repair for an access-point vif that reads a station at
+    /// load. Returns `true` when the raise may go on to the gate.
+    ///
+    /// Holding a vif off NetworkManager that was serving the
+    /// hotspot makes wpa_supplicant let go of it, and the interface
+    /// type reads `managed` from then on. That can land after the
+    /// re-type [`Self::ensure_ap_vif_present`] has already made, so
+    /// the gate then finds a station and the hotspot stays down
+    /// until the next restart.
+    ///
+    /// When the type reads as anything but AP here, the vif is held
+    /// off NetworkManager again, re-typed once, and read once more.
+    /// Read as AP, the raise goes on; the gate reads it a last time
+    /// and hands it back. Read as anything else, the load stops with
+    /// the hotspot down and does not try again. A type that cannot
+    /// be read at all is the gate's to decline, not this repair's.
+    ///
+    /// Only the load calls this, and only after the flight check, so
+    /// flight mode never reaches it. The saved profile is not
+    /// retargeted and the hotspot is never raised on a vif that is
+    /// not an AP.
+    async fn repair_ap_vif_type_at_load(
+        &self,
+        ifname: &str,
+        hotspot_name: &str,
+        steps: &mut Vec<String>,
+    ) -> bool {
+        let Some(found) = self.iw_iftype(ifname).await else {
+            return true;
+        };
+        if found.eq_ignore_ascii_case("ap") {
+            return true;
+        }
+        self.hold_nm_off_ap_vif(ifname).await;
+        self.reassert_ap_vif_type(ifname).await;
+        match self.iw_iftype(ifname).await {
+            Some(ty) if ty.eq_ignore_ascii_case("ap") => {
+                steps.push(format!(
+                    "load: {ifname} read type {found}; repaired to AP once"
+                ));
+                true
+            }
+            now => {
+                let now = now.unwrap_or_else(|| "unreadable".to_string());
+                steps.push(format!(
+                    "load: saved hotspot {hotspot_name} not raised: \
+                     {ifname} read type {found} and, after one repair, \
+                     {now}, not AP; not tried again"
+                ));
+                false
+            }
+        }
     }
 
     /// The access point may not be raised on a station.
@@ -16158,6 +16219,295 @@ exit 0\n",
         assert!(
             !calls.contains("connection up"),
             "flight mode must raise nothing: {calls}"
+        );
+    }
+
+    /// An `iw` for the vif that is not an access point when the
+    /// load looks at it, on top of the `nmcli` from
+    /// [`load_raise_mocks`]. `start` is the type the vif reads
+    /// first; `mode` is what a re-type does:
+    ///
+    /// * `late`: the first re-type takes, and then the supplicant
+    ///   lets go of the interface and the type reads `managed`
+    ///   again on the next look. Later re-types hold.
+    /// * `stuck`: every re-type is refused as busy; the type never
+    ///   changes.
+    /// * `ok`: a re-type holds.
+    fn clobbered_vif_iw(dir: &Path, start: &str, mode: &str) -> PathBuf {
+        let log = dir.join("calls.log");
+        let state = dir.join("ap-iftype");
+        let count = dir.join("set-count");
+        let flip = dir.join("flip");
+        let iw = dir.join("iw-clobbered.sh");
+        std::fs::write(
+            &iw,
+            format!(
+                "#!/usr/bin/env bash\n\
+echo \"iw $*\" >> \"{log}\"\n\
+[ -f \"{state}\" ] || echo {start} > \"{state}\"\n\
+if [ \"$1\" = \"dev\" ] && [ \"$3\" = \"set\" ] && [ \"$4\" = \"type\" ]; then\n\
+  n=$(cat \"{count}\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"{count}\"\n\
+  case \"{mode}\" in\n\
+    late) echo AP > \"{state}\"; [ \"$n\" = 1 ] && touch \"{flip}\"; exit 0 ;;\n\
+    stuck) echo 'command failed: Device or resource busy (-16)' >&2; exit 240 ;;\n\
+    *) echo AP > \"{state}\"; exit 0 ;;\n\
+  esac\n\
+fi\n\
+if [ -f \"{flip}\" ] && [ \"$1\" = \"dev\" ] && {{ [ -z \"$2\" ] || [ \"$3\" = \"info\" ]; }}; then\n\
+  echo managed > \"{state}\"; rm -f \"{flip}\"\n\
+fi\n\
+TY=\"$(cat \"{state}\")\"\n\
+if [ \"$1\" = \"dev\" ] && [ -z \"$2\" ]; then\n\
+  printf 'phy#0\\n\\tInterface wlan0\\n\\t\\tifindex 3\\n\\t\\ttype managed\\n\\tInterface ap0\\n\\t\\tifindex 4\\n\\t\\ttype %s\\n' \"$TY\"\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"dev\" ] && [ \"$3\" = \"info\" ]; then\n\
+  printf 'Interface %s\\n\\tifindex 8\\n\\taddr aa:11:22:33:44:66\\n\\ttype %s\\n' \"$2\" \"$TY\"\n\
+  exit 0\n\
+fi\n\
+exit 0\n",
+                log = log.display(),
+                state = state.display(),
+                count = count.display(),
+                flip = flip.display(),
+                start = start,
+                mode = mode,
+            ),
+        )
+        .expect("write iw mock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                &iw,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod mock");
+        }
+        iw
+    }
+
+    fn saved_hotspot_intent() -> NetworkIntent {
+        NetworkIntent {
+            wifi: WifiIntent {
+                ifname: "wlan0".to_string(),
+                ap_ssid: "evo-4466".to_string(),
+                ..WifiIntent::default()
+            },
+            fallback: FallbackIntent {
+                hotspot_enabled: true,
+                ..FallbackIntent::default()
+            },
+            ..NetworkIntent::default()
+        }
+    }
+
+    fn call_lines(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A steward restart on a hotspot that was up: holding the vif
+    /// off NetworkManager makes the supplicant let go of it, and
+    /// that puts the type back to `managed` after the load's first
+    /// re-type has already run. The gate then found a station and
+    /// the hotspot stayed down until the next restart.
+    ///
+    /// The gate still refuses a station. What changes is that the
+    /// load, finding the vif not an AP, holds it again, re-types it
+    /// once, reads it again, and raises once when it reads AP.
+    #[tokio::test]
+    async fn a_restart_repairs_a_vif_the_supplicant_turned_back() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (nmcli, _) = load_raise_mocks(dir.path(), "ap0");
+        let iw = clobbered_vif_iw(dir.path(), "managed", "late");
+        let mut p = recovery_plugin(dir.path(), &nmcli);
+        p.inner_mut().config.iw_path = iw.to_string_lossy().into_owned();
+        p.inner_mut().config.iw_timeout_ms = 2_000;
+
+        let steps =
+            p.raise_saved_hotspot_at_load(&saved_hotspot_intent()).await;
+        let calls = call_lines(dir.path());
+
+        let ups: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.starts_with("nmcli connection up"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ups.len(), 1, "raised once: {calls:?}");
+        assert_eq!(
+            calls[ups[0]], "nmcli connection up evo-network-hotspot ifname ap0",
+            "raised on ap0, as the profile names it: {calls:?}"
+        );
+        let retypes: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.starts_with("iw dev ap0 set type __ap"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            retypes.len(),
+            2,
+            "the load's own re-type, and the one repair: {calls:?}"
+        );
+        let holds_after_first_retype = calls[retypes[0]..retypes[1]]
+            .iter()
+            .filter(|c| c.starts_with("nmcli device set ap0 managed no"))
+            .count();
+        assert_eq!(
+            holds_after_first_retype, 1,
+            "the repair holds the vif off NetworkManager before it re-types: \
+             {calls:?}"
+        );
+        let handed_back = calls
+            .iter()
+            .rposition(|c| c.starts_with("nmcli device set ap0 managed yes"))
+            .expect("handed back");
+        assert!(
+            retypes[1] < handed_back && handed_back < ups[0],
+            "the vif is read as AP again, then handed back, then raised: \
+             {calls:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s.contains("raised the saved hotspot")),
+            "the raise is recorded: {steps:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.contains("ap0") && s.contains("repair")),
+            "the repair is recorded: {steps:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("wlan0 managed")
+                || c.contains("up evo-network-hotspot ifname wlan0")),
+            "nothing is retargeted onto the station: {calls:?}"
+        );
+    }
+
+    /// The repair is one try. A vif that still reads a station after
+    /// it stops the load there: hotspot down, no second re-type, no
+    /// activation on a station, nothing handed back to NetworkManager.
+    #[tokio::test]
+    async fn a_vif_the_repair_cannot_turn_back_stops_the_load_there() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (nmcli, _) = load_raise_mocks(dir.path(), "ap0");
+        let iw = clobbered_vif_iw(dir.path(), "managed", "stuck");
+        let mut p = recovery_plugin(dir.path(), &nmcli);
+        p.inner_mut().config.iw_path = iw.to_string_lossy().into_owned();
+        p.inner_mut().config.iw_timeout_ms = 2_000;
+
+        let steps =
+            p.raise_saved_hotspot_at_load(&saved_hotspot_intent()).await;
+        let calls = call_lines(dir.path());
+
+        assert!(
+            !calls.iter().any(|c| c.contains("connection up")),
+            "no activation on a vif that is not an AP: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("nmcli device set ap0 managed yes")),
+            "a vif that is not an AP is not handed back: {calls:?}"
+        );
+        let retypes = calls
+            .iter()
+            .filter(|c| c.starts_with("iw dev ap0 set type __ap"))
+            .count();
+        assert_eq!(
+            retypes, 2,
+            "the load's own re-type and the repair's one, no third: {calls:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s.contains("ap0")
+                && s.contains("not AP")
+                && s.contains("not tried again")),
+            "the stop says what it found and that it does not retry: \
+             {steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|s| s.contains("claimed the vif")),
+            "the repair's stop ends the load; the gate is not asked after \
+             it: {steps:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("wlan0 managed")
+                || c.contains("up evo-network-hotspot ifname wlan0")),
+            "nothing is retargeted onto the station: {calls:?}"
+        );
+    }
+
+    /// A vif that is already an AP is not touched by the repair: the
+    /// hold and the raise are the same calls as before it existed.
+    #[tokio::test]
+    async fn a_vif_that_is_already_an_ap_is_not_repaired() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (nmcli, _) = load_raise_mocks(dir.path(), "ap0");
+        let iw = clobbered_vif_iw(dir.path(), "AP", "ok");
+        let mut p = recovery_plugin(dir.path(), &nmcli);
+        p.inner_mut().config.iw_path = iw.to_string_lossy().into_owned();
+        p.inner_mut().config.iw_timeout_ms = 2_000;
+
+        let steps =
+            p.raise_saved_hotspot_at_load(&saved_hotspot_intent()).await;
+        let calls = call_lines(dir.path());
+
+        assert!(
+            !calls.iter().any(|c| c.contains("set type")),
+            "an AP is not re-typed: {calls:?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.starts_with("nmcli device set ap0 managed no"))
+                .count(),
+            2,
+            "the holds are the two the vif path already makes: {calls:?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.starts_with("nmcli connection up"))
+                .count(),
+            1,
+            "raised once: {calls:?}"
+        );
+        assert!(
+            !steps.iter().any(|s| s.contains("repair")),
+            "nothing to repair, nothing recorded: {steps:?}"
+        );
+    }
+
+    /// Flight mode is still flight mode: the repair does not run, and
+    /// the vif is not touched.
+    #[tokio::test]
+    async fn a_restart_in_flight_mode_repairs_nothing() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (nmcli, _) = load_raise_mocks(dir.path(), "ap0");
+        let iw = clobbered_vif_iw(dir.path(), "managed", "ok");
+        let mut p = recovery_plugin(dir.path(), &nmcli);
+        p.inner_mut().config.iw_path = iw.to_string_lossy().into_owned();
+        p.inner_mut().config.iw_timeout_ms = 2_000;
+
+        let mut intent = saved_hotspot_intent();
+        intent.radio_policy.flight_mode = true;
+        let _ = p.raise_saved_hotspot_at_load(&intent).await;
+        let calls = call_lines(dir.path());
+
+        assert!(
+            !calls.iter().any(|c| c.contains("set type")
+                || c.contains("device set")
+                || c.contains("connection up")),
+            "flight mode touches nothing: {calls:?}"
         );
     }
 

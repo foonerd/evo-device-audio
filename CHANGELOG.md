@@ -4,6 +4,19 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Network: the saved hotspot comes back after a restart even when the
+  access-point interface has been turned back into a station. Holding the
+  interface off NetworkManager makes the supplicant let go of it, and the
+  interface can read `managed` after the load has already set it to AP; the
+  raise then declined and the hotspot stayed down until the next restart.
+  When the load finds the interface is not an access point it now holds it
+  off NetworkManager again, sets it to AP once, and reads it again: read as
+  AP, the hotspot is raised once; read as anything else, the load stops with
+  the hotspot down and does not try again. The hotspot is never raised on an
+  interface that is not an access point, the saved profile is not moved onto
+  the station radio, and nothing is raised or repaired while flight mode is
+  on. No verb or schema changes.
+
 - Network: a Wi-Fi radio that appears or disappears re-applies the saved
   network intent once. The supervisor looks at the host's Wi-Fi netdevs after
   each probe cycle; when one has appeared or gone, the saved intent goes
