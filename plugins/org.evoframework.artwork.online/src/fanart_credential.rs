@@ -30,6 +30,13 @@ pub(crate) const FANART_VAULT_KEY: &str = "fanart_tv_personal_api_key";
 /// resolve. `None` while no usable key is stored.
 pub(crate) type FanartSlot = Arc<RwLock<Option<Arc<FanartClient>>>>;
 
+/// Logged when the vault cannot be read. It says only that the read failed:
+/// at load there is no client and the source stays off, but on a change the
+/// client already installed is left as it was, so the line must not say the
+/// source is disabled.
+const VAULT_READ_FAILED: &str = "credential vault read failed; the fanart.tv \
+     key could not be read, so the client is left as it was";
+
 /// What the vault held under [`FANART_VAULT_KEY`] when asked.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FanartKey {
@@ -70,8 +77,7 @@ pub(crate) async fn fetch_fanart_key(
                 plugin = PLUGIN_NAME,
                 key = FANART_VAULT_KEY,
                 error = %e,
-                "credential vault fetch failed; fanart \
-                 source stays disabled"
+                "{VAULT_READ_FAILED}"
             );
             FanartKey::Unreadable
         }
@@ -440,6 +446,16 @@ mod tests {
         .await;
         assert!(slot.read().await.is_some());
         assert_eq!(vault.fetched(), vec![FANART_VAULT_KEY.to_string()]);
+    }
+
+    #[test]
+    fn the_failed_read_warning_does_not_claim_the_source_is_disabled() {
+        assert!(VAULT_READ_FAILED.contains("vault read failed"));
+        assert!(VAULT_READ_FAILED.contains("left as it was"));
+        assert!(
+            !VAULT_READ_FAILED.contains("disabled"),
+            "with a client installed the source is not disabled"
+        );
     }
 
     #[tokio::test]
