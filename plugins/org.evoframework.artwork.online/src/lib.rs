@@ -82,6 +82,7 @@
 mod artist_cascade;
 mod artwork_caches;
 mod config;
+mod discogs_credential;
 mod fanart_credential;
 mod provider_index;
 mod providers;
@@ -95,7 +96,6 @@ use std::time::Duration;
 
 use evo_online_providers::{
     deezer::DeezerClient,
-    discogs::DiscogsClient,
     musicbrainz::MusicBrainzClient,
     rate_limit::RateLimiter,
     theaudiodb::{TheAudioDbClient, THEAUDIODB_KEYLESS_API_KEY},
@@ -108,17 +108,8 @@ use evo_plugin_sdk::contract::{
 use evo_plugin_sdk::Manifest;
 
 use crate::config::PluginConfig;
+use crate::discogs_credential::DiscogsSource;
 use crate::fanart_credential::{FanartKey, FanartSlot};
-
-/// Provider id this plugin names when asking the framework for
-/// the Discogs credential.
-///
-/// Deliberately a PROVIDER id, not a vault key: the token lives
-/// in `org.evoframework.metadata.online`'s scope and this plugin
-/// cannot address that scope directly. It names the provider and
-/// the framework's registry decides — see
-/// `CredentialVaultHandle::fetch_for_provider`.
-const DISCOGS_PROVIDER_ID: &str = "discogs";
 
 /// Embedded manifest.
 pub const MANIFEST_TOML: &str = include_str!("../manifest.toml");
@@ -270,7 +261,9 @@ pub struct ArtworkOnlinePlugin {
     /// credential reactor when that key changes; cleared on
     /// unload.
     fanart_client: FanartSlot,
-    /// Discogs client for artist photography.
+    /// What an artist-artwork resolve needs to build its Discogs client
+    /// for artist photography; `None` until load, and when the
+    /// framework has no vault.
     ///
     /// The credential is the operator's Discogs Personal Access
     /// Token, which is OWNED by
@@ -278,13 +271,13 @@ pub struct ArtworkOnlinePlugin {
     /// for release-credits and artist-bio). This plugin reads it
     /// through the framework's governed provider-credential
     /// grant rather than holding a second copy — the operator
-    /// enters the key once and both surfaces work.
-    ///
-    /// `None` when the operator has stored no Discogs token, the
-    /// framework has no vault, or the grant is refused; the
-    /// artist-artwork cascade treats the Discogs source as
-    /// disabled in every one of those cases and walks on.
-    discogs_client: Option<Arc<DiscogsClient>>,
+    /// enters the key once and both surfaces work. The grant's
+    /// changes are published to the owner and not to this plugin,
+    /// so no token and no client is kept: each resolve reads the
+    /// grant and builds a client for itself, and an absent, empty,
+    /// non-text or unreadable token means Discogs is not called
+    /// for that resolve.
+    discogs_source: Option<DiscogsSource>,
     /// Framework handle used to read the device's privacy posture
     /// at the start of each resolve.
     ///
@@ -365,7 +358,7 @@ impl ArtworkOnlinePlugin {
             theaudiodb_client: None,
             deezer_client: None,
             fanart_client: Arc::new(tokio::sync::RwLock::new(None)),
-            discogs_client: None,
+            discogs_source: None,
             online_provider_config: None,
             mb_client: None,
             artist_provider_config: Arc::new(tokio::sync::RwLock::new(
@@ -545,57 +538,20 @@ impl Plugin for ArtworkOnlinePlugin {
             // Discogs: the token is OWNED by
             // org.evoframework.metadata.online — the operator
             // entered it there for release-credits and artist-bio.
-            // Rather than making them paste it a second time into
-            // this plugin's scope, read it through the framework's
-            // governed provider-credential grant. We name the
-            // provider, never a scope or a key; the framework's
-            // registry decides whether this plugin may read it and
-            // fetches from the owner's scope, so the secret exists
-            // in exactly one place.
-            //
-            // A refused grant, an absent token, and an unknown
-            // provider are indistinguishable here — all three
-            // yield None and the cascade treats Discogs as
-            // disabled, exactly as it treats fanart without a key.
-            let discogs_token = match ctx.credential_vault.as_ref() {
-                Some(vault) => {
-                    match vault
-                        .fetch_for_provider(DISCOGS_PROVIDER_ID.to_string())
-                        .await
-                    {
-                        Ok(Some(bytes)) => match String::from_utf8(bytes) {
-                            Ok(s) if !s.trim().is_empty() => Some(s),
-                            Ok(_) => None,
-                            Err(e) => {
-                                tracing::warn!(
-                                    plugin = PLUGIN_NAME,
-                                    provider_id = DISCOGS_PROVIDER_ID,
-                                    error = %e,
-                                    "provider credential is not valid UTF-8; \
-                                     Discogs artist-image source stays \
-                                     disabled"
-                                );
-                                None
-                            }
-                        },
-                        Ok(None) => None,
-                        Err(e) => {
-                            tracing::warn!(
-                                plugin = PLUGIN_NAME,
-                                provider_id = DISCOGS_PROVIDER_ID,
-                                error = %e,
-                                "provider-credential fetch failed; Discogs \
-                                 artist-image source stays disabled"
-                            );
-                            None
-                        }
-                    }
-                }
-                None => None,
-            };
-            self.discogs_client = discogs_token.and_then(|token| {
-                DiscogsClient::new(http.clone(), one_req_per_sec(), ua, token)
-                    .map(Arc::new)
+            // It is read through the framework's governed
+            // provider-credential grant on each artist-artwork
+            // resolve (see `discogs_credential`), never here: a
+            // change to it is published to the owner, not to this
+            // plugin, so nothing kept from load could follow it.
+            // What is made here is the one rate limiter every
+            // resolve's client shares.
+            self.discogs_source = ctx.credential_vault.as_ref().map(|vault| {
+                DiscogsSource::new(
+                    Arc::clone(vault),
+                    http.clone(),
+                    one_req_per_sec(),
+                    ua,
+                )
             });
             // Runtime-store overlay for the artist-artwork
             // cascade's per-provider enable / priority. Same
@@ -777,16 +733,12 @@ impl Plugin for ArtworkOnlinePlugin {
                 theaudiodb_wired = self.theaudiodb_client.is_some(),
                 deezer_wired = self.deezer_client.is_some(),
                 fanart_wired = fanart_wired,
-                // Whether the framework's provider-credential
-                // grant handed us the operator's Discogs token.
-                // False means one of: no token stored, grant
-                // refused, or no vault — the three are
-                // deliberately indistinguishable to this plugin,
-                // and all three disable the source. Reported here
-                // because without it there is no way to tell a
-                // wiring failure from a provider that simply had
-                // nothing for the artist.
-                discogs_wired = self.discogs_client.is_some(),
+                // Whether the plugin can read the framework's
+                // provider-credential grant for the Discogs token:
+                // false only when the framework has no vault. The
+                // token itself is read on each resolve, so whether
+                // one is stored is not known here.
+                discogs_grant_readable = self.discogs_source.is_some(),
                 "load complete"
             );
             self.loaded = true;
@@ -805,6 +757,7 @@ impl Plugin for ArtworkOnlinePlugin {
             self.theaudiodb_client = None;
             self.deezer_client = None;
             *self.fanart_client.write().await = None;
+            self.discogs_source = None;
             self.mb_client = None;
             // Drop the cache state and replace with a fresh
             // empty pair so a subsequent load() starts with
@@ -948,7 +901,7 @@ impl Respondent for ArtworkOnlinePlugin {
                         theaudiodb: self.theaudiodb_client.clone(),
                         deezer: self.deezer_client.clone(),
                         fanart: self.fanart_client.read().await.clone(),
-                        discogs: self.discogs_client.clone(),
+                        discogs: self.discogs_for_resolve().await,
                         privacy_posture,
                         mb: self.mb_client.clone(),
                         caches: Arc::clone(&self.artwork_caches),
@@ -985,7 +938,7 @@ impl Respondent for ArtworkOnlinePlugin {
                         theaudiodb: self.theaudiodb_client.clone(),
                         deezer: self.deezer_client.clone(),
                         fanart: self.fanart_client.read().await.clone(),
-                        discogs: self.discogs_client.clone(),
+                        discogs: self.discogs_for_resolve().await,
                         privacy_posture,
                         mb: self.mb_client.clone(),
                         caches: Arc::clone(&self.artwork_caches),

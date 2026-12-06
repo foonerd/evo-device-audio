@@ -4,6 +4,20 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Artwork (online): the Discogs token is read again on each artist-artwork
+  resolve. The token is the operator's Discogs Personal Access Token, owned
+  by the metadata plugin, and was read once when the plugin loaded, so a
+  token stored, replaced or removed afterwards was not seen until a reload.
+  Each artist-artwork resolve now reads it through the framework's
+  provider-credential grant and uses it for that resolve alone: a token with
+  a value is used; an absent, empty or non-text token means Discogs is not
+  called for that resolve; and a read that fails skips Discogs for that
+  resolve only, so the next one reads again. Nothing is kept from one
+  resolve to the next. One rate limit on Discogs requests, made at load, is
+  shared by every resolve. The cascade order, the provider list and the
+  metadata plugin's own Discogs client are unchanged, and no verb or schema
+  changes.
+
 - Artwork (online): a changed fanart.tv key takes effect without a restart.
   The fanart.tv client is built from `fanart_tv_personal_api_key` when the
   plugin loads, and until now stayed as it was built when that key was
