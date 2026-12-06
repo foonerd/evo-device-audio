@@ -9,7 +9,7 @@
 //! airplay_sender HOST PORT FRAMES [--password PW] [--pause] [--seek]
 //!     [--loop N] [--meta "TITLE|ARTIST|ALBUM"] [--volume DB] [--hold SECS]
 //!     [--no-teardown] [--dacp DACP-ID/ACTIVE-REMOTE]
-//!     [--progress ELAPSED_S/TOTAL_S] [--artwork FILE] [--realtime] [--flush]
+//!     [--progress ELAPSED_S/TOTAL_S] [--artwork FILE] [--realtime] [--flush] [--next "T|A|B[@SECONDS]"]
 //! ```
 //!
 //! `--pause` pauses two seconds in for three seconds, then resumes; `--seek`
@@ -25,7 +25,9 @@
 //! packet, UDP, paced as the audio plays — so FRAMES must be Apple Lossless
 //! frames (`tests/data/tone_lr_alac.frames`), not AAC. With `--realtime`,
 //! `--flush` sends a plain `FLUSH` a third of the way through, naming the
-//! timestamp of the next packet, and reports the answer.
+//! timestamp of the next packet, and reports the answer. With `--realtime`,
+//! `--next` names another track half way through (its title, artist and
+//! album, and with `@SECONDS` its length, as a new `progress:`).
 
 use std::net::ToSocketAddrs;
 use std::time::Duration;
@@ -163,6 +165,38 @@ async fn main() -> std::io::Result<()> {
                 tick.tick().await;
                 channel.send_frame(frame).await?;
                 sent += 1;
+                if let (Some(next), true) = (value("--next"), sent == total / 2)
+                {
+                    let (names, length) = match next.split_once('@') {
+                        Some((names, secs)) => {
+                            (names, secs.parse::<u32>().ok())
+                        }
+                        None => (next.as_str(), None),
+                    };
+                    let mut parts = names.splitn(3, '|');
+                    let (title, artist, album) = (
+                        parts.next().unwrap_or_default(),
+                        parts.next().unwrap_or_default(),
+                        parts.next().unwrap_or_default(),
+                    );
+                    step(
+                        "next track",
+                        &sender.set_metadata(title, artist, album).await?,
+                    )?;
+                    if let Some(secs) = length {
+                        let start = channel.next_timestamp();
+                        step(
+                            "next progress",
+                            &sender
+                                .set_progress(
+                                    start,
+                                    start,
+                                    start + secs * 44_100,
+                                )
+                                .await?,
+                        )?;
+                    }
+                }
                 if flag("--flush") && sent == total / 3 {
                     let reply = sender
                         .flush(channel.next_seq(), channel.next_timestamp())

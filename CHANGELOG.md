@@ -4,6 +4,17 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- AirPlay receiver 0.3.3: another track ends the last track's position. When
+  a sender names a different title from the one it named before, the position
+  and length stated for the last track are dropped, in the state shown (the
+  `remote` object's length and position) and in what the receiver keeps
+  telling the player; before, the receiver went on restating them for the new
+  title until the sender named a new position. A position that arrives after
+  the new title is that track's. The first title keeps a position named before
+  it, and the same title said again, with another cover or album, or a
+  statement that names no title, is not another track. The `airplay_sender`
+  example gains `--next` for a realtime stream.
+
 - AirPlay receiver 0.3.2: the length of a track is no longer lost when the
   stream starts. A sender says where its track starts and ends (`progress:`)
   and then sets the stream up; the receiver kept that extent, and then

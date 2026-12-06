@@ -78,7 +78,16 @@ impl Conduct {
     /// The sender's statement about the current track. A capture that is
     /// not there is the watch's to find, not an error here.
     pub async fn tags(&self, tags: Tags) {
-        *self.tags.lock().unwrap_or_else(|e| e.into_inner()) = tags.clone();
+        let another_track = {
+            let mut stored =
+                self.tags.lock().unwrap_or_else(|e| e.into_inner());
+            let another = tags.is_another_track_than(&stored);
+            *stored = tags.clone();
+            another
+        };
+        if another_track {
+            self.forget_progress();
+        }
         if let Err(e) = self.player.set_capture_tags(&tags).await {
             tracing::debug!(error = %e, "the capture's tags were not set");
         }
@@ -104,7 +113,9 @@ impl Conduct {
         }
     }
 
-    /// A new track: what was said of the last one's position is over.
+    /// A new track: what was said of the last one's position is over, and the
+    /// watch no longer restates it. The position of the new track is whatever
+    /// the sender says of it next; a track it names none for has none.
     pub fn forget_progress(&self) {
         *self.progress.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -270,5 +281,90 @@ mod tests {
             "a session that never muted never unmutes"
         );
         assert_eq!(player.count(|c| *c == Call::End), 1);
+    }
+    fn song(title: &str) -> Tags {
+        Tags::from_metadata(Some(title), Some("Band"), Some("Disc"))
+    }
+
+    /// How many times the player was told this position.
+    fn told(player: &FakePlayer, elapsed: u64, duration: u64) -> usize {
+        player.count(|c| *c == Call::Progress(elapsed, duration))
+    }
+
+    #[tokio::test]
+    async fn a_different_title_drops_the_last_tracks_position_and_the_watch_stops_restating_it(
+    ) {
+        let player = FakePlayer::new();
+        let c = Conduct::start(player.clone(), SessionControl::new(), FAST);
+        c.tags(song("First")).await;
+        c.progress(5_000, 200_000).await;
+        tokio::time::sleep(FAST * 4).await;
+        assert!(
+            told(&player, 5_000, 200_000) >= 3,
+            "while the track plays its position is restated"
+        );
+
+        // the sender names another track
+        c.tags(song("Second")).await;
+        let at_change = told(&player, 5_000, 200_000);
+        tokio::time::sleep(FAST * 6).await;
+        assert_eq!(
+            told(&player, 5_000, 200_000),
+            at_change,
+            "the old position is not stated for the new title"
+        );
+        assert_eq!(*c.progress.lock().unwrap(), None);
+
+        // a position that arrives after the new title is that title's
+        c.progress(1_000, 180_000).await;
+        tokio::time::sleep(FAST * 4).await;
+        assert!(told(&player, 1_000, 180_000) >= 3, "kept and restated");
+        assert_eq!(told(&player, 5_000, 200_000), at_change);
+        c.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_first_title_keeps_a_position_that_arrived_before_it() {
+        let player = FakePlayer::new();
+        let c = Conduct::start(player.clone(), SessionControl::new(), FAST);
+        c.progress(2_000, 200_000).await;
+        c.tags(song("First")).await;
+        tokio::time::sleep(FAST * 5).await;
+        assert!(
+            told(&player, 2_000, 200_000) >= 3,
+            "a position named before the first title stays"
+        );
+        assert_eq!(*c.progress.lock().unwrap(), Some((2_000, 200_000)));
+        c.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_same_title_again_keeps_the_position() {
+        let player = FakePlayer::new();
+        let c = Conduct::start(player.clone(), SessionControl::new(), FAST);
+        c.tags(song("First")).await;
+        c.progress(5_000, 200_000).await;
+        // the sender says it again, and then adds a cover, and then says a
+        // title it did not have a moment ago it still has: none of that is
+        // another track
+        c.tags(song("First")).await;
+        c.tags(song("First").with_artwork(Some("a".repeat(64))))
+            .await;
+        c.tags(Tags::from_metadata(Some("First"), None, None)).await;
+        tokio::time::sleep(FAST * 4).await;
+        assert_eq!(*c.progress.lock().unwrap(), Some((5_000, 200_000)));
+        assert!(told(&player, 5_000, 200_000) >= 3);
+        c.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_statement_with_no_title_is_not_another_track() {
+        let player = FakePlayer::new();
+        let c = Conduct::start(player.clone(), SessionControl::new(), FAST);
+        c.tags(song("First")).await;
+        c.progress(5_000, 200_000).await;
+        c.tags(Tags::from_metadata(None, Some("Band"), None)).await;
+        assert_eq!(*c.progress.lock().unwrap(), Some((5_000, 200_000)));
+        c.finish().await;
     }
 }

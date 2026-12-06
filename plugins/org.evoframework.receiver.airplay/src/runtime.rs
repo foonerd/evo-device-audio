@@ -1094,6 +1094,12 @@ impl ReceiverRuntime {
                         album.as_deref(),
                     );
                     let Some(r) = g.remote.as_mut() else { return };
+                    if said.is_another_track_than(&r.tags) {
+                        // the last track's position and length are over;
+                        // the sender names this one's next
+                        r.elapsed_ms = None;
+                        r.duration_ms = None;
+                    }
                     let cover = r.tags.artwork.clone();
                     r.tags = said.with_artwork(cover);
                     let tags = r.tags.clone();
@@ -2675,6 +2681,105 @@ mod tests {
         })
         .await;
         assert!(remote_of(&r).await.is_null());
+    }
+
+    #[tokio::test]
+    async fn another_title_ends_the_last_tracks_position_everywhere_it_is_kept()
+    {
+        use crate::player::fake::Call;
+        let r = rig();
+        let mut s = streaming(&r, true).await;
+        s.set_metadata("First", "A Band", "A Disc").await.unwrap();
+        s.set_progress(0, 5 * 44_100, 200 * 44_100).await.unwrap();
+        eventually("the first track's length is shown", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote.as_ref().is_some_and(|x| {
+                    x.duration_ms == Some(200_000)
+                        && x.tags.title.as_deref() == Some("First")
+                })
+            })
+        })
+        .await;
+        // the same title again, as a sender does: nothing changes
+        s.set_metadata("First", "A Band", "A Disc").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            remote_of(&r).await["player"]["track"]["duration_ms"],
+            200_000
+        );
+
+        // another track
+        s.set_metadata("Second", "A Band", "A Disc").await.unwrap();
+        eventually("the second title is shown, with no length", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote.as_ref().is_some_and(|x| {
+                    x.tags.title.as_deref() == Some("Second")
+                        && x.duration_ms.is_none()
+                        && x.elapsed_ms.is_none()
+                })
+            })
+        })
+        .await;
+        let rem = remote_of(&r).await;
+        assert_eq!(rem["player"]["track"]["title"], "Second");
+        assert!(rem["player"]["track"]["duration_ms"].is_null(), "{rem}");
+        assert!(rem["player"]["position_ms"].is_null(), "{rem}");
+        // and the player is not told the old position again
+        let at_change =
+            r.player.count(|c| matches!(c, Call::Progress(_, 200_000)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            r.player.count(|c| matches!(c, Call::Progress(_, 200_000))),
+            at_change,
+            "the first track's position is not restated for the second"
+        );
+        // a seek is bounded by a length the sender has named for this track,
+        // and by none it has not
+        assert!(call(
+            &r,
+            "receiver.airplay.seek",
+            r#"{"v":1,"position_ms":999999}"#
+        )
+        .await
+        .is_ok());
+
+        // the position of the second track arrives after its title: kept
+        s.set_progress(0, 44_100, 180 * 44_100).await.unwrap();
+        eventually("the second track's length is shown and restated", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote
+                    .as_ref()
+                    .is_some_and(|x| x.duration_ms == Some(180_000))
+            }) && r.player.count(|c| *c == Call::Progress(1_000, 180_000)) >= 3
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_first_title_keeps_a_length_named_before_it() {
+        let r = rig();
+        let mut s = streaming(&r, true).await;
+        s.set_progress(0, 5 * 44_100, 200 * 44_100).await.unwrap();
+        eventually("the length is shown", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote
+                    .as_ref()
+                    .is_some_and(|x| x.duration_ms == Some(200_000))
+            })
+        })
+        .await;
+        s.set_metadata("First", "A Band", "A Disc").await.unwrap();
+        eventually("the title is shown", || {
+            r.rt.inner.try_lock().is_ok_and(|g| {
+                g.remote
+                    .as_ref()
+                    .is_some_and(|x| x.tags.title.as_deref() == Some("First"))
+            })
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let rem = remote_of(&r).await;
+        assert_eq!(rem["player"]["track"]["duration_ms"], 200_000, "{rem}");
     }
 
     #[tokio::test]

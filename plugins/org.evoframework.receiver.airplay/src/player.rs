@@ -65,6 +65,14 @@ impl Tags {
         }
     }
 
+    /// Whether these tags name another track than `last` did: both name a
+    /// title, and it is not the same one. A statement that names none, or
+    /// that follows one that named none, is not a change of track, and nor is
+    /// the same title said again with another cover or another album.
+    pub fn is_another_track_than(&self, last: &Tags) -> bool {
+        matches!((&last.title, &self.title), (Some(a), Some(b)) if a != b)
+    }
+
     /// These tags with `artwork` as the cover.
     pub fn with_artwork(mut self, artwork: Option<String>) -> Tags {
         self.artwork = artwork;
@@ -382,6 +390,28 @@ pub(crate) mod fake {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn only_a_different_title_after_a_title_is_another_track() {
+        let said = |t: Option<&str>| Tags::from_metadata(t, Some("B"), None);
+        let (none, a, b) = (said(None), said(Some("A")), said(Some("B")));
+        // another title after one
+        assert!(b.is_another_track_than(&a));
+        assert!(a.is_another_track_than(&b));
+        // the same title, whatever else changed or was added
+        assert!(!a.is_another_track_than(&a));
+        let album = Tags::from_metadata(Some("A"), Some("X"), Some("Y"));
+        assert!(!album.is_another_track_than(&a));
+        assert!(!a
+            .clone()
+            .with_artwork(Some("c".repeat(64)))
+            .is_another_track_than(&a));
+        // the first title, and a statement with none
+        assert!(!a.is_another_track_than(&none));
+        assert!(!none.is_another_track_than(&a));
+        assert!(!none.is_another_track_than(&none));
+        assert!(!Tags::default().is_another_track_than(&Tags::default()));
+    }
 
     /// Records what was dispatched and answers as told.
     struct Recorder {
