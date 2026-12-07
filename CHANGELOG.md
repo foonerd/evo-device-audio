@@ -4,6 +4,12 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Metadata (online): when the file named by `lastfm.api_key_path` cannot be
+  read, the plugin now logs that the file could not be read and is not used.
+  The line used to say the provider stays disabled, which was untrue: a Last.fm
+  key stored in the credential vault or set inline as `lastfm.api_key` still
+  gives the provider a client. Behaviour is unchanged: an unreadable file
+  contributes no key, a readable one is used, and an inline key overrides it.
 - Artwork (online): a stored fanart.tv value that is not text now logs that
   the value is not text and that the fanart.tv client is cleared. The line
   used to say the fanart.tv source stays disabled, which was untrue when a
