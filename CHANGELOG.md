@@ -14,7 +14,9 @@ All notable changes to evo-device-audio are recorded here.
   cannot be read at that moment leaves its client as it was. A key that is
   still stored is not cleared, and the on or off the operator chose for a
   provider is kept. A removal that names a key still affects only that key.
-  No verb or schema changes.
+  A key stored or replaced is read the same way: a key that cannot be read
+  at that moment leaves its client as it was, where before it was taken for
+  an absent key and the client was cleared. No verb or schema changes.
 
 - Artwork (online): the Discogs token is read again on each artist-artwork
   resolve. The token is the operator's Discogs Personal Access Token, owned

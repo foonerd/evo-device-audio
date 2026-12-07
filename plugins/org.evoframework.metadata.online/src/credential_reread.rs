@@ -1,19 +1,23 @@
 // Copyright (c) 2026 Just a Nerd
 // SPDX-License-Identifier: Apache-2.0
-//! Re-reading the three keyed-provider credentials after a delete that
-//! names no key.
+//! Reading the three keyed-provider credentials from the vault.
 //!
-//! The credential screen removes a credential by its hash, and the
+//! A key is read three ways: it holds a value, it is absent (no row, an
+//! empty or blank value, or a value that is not text), or the vault could
+//! not be read. A failed read says nothing about the key, so it is never
+//! reported as an absent one: the client is left as it was.
+//!
+//! Two paths use this. A put that names one of the keys reads that key.
+//! And the credential screen removes a credential by its hash, so the
 //! framework then publishes a delete with an empty list of changed keys,
-//! because the raw key is not recoverable. Any of this plugin's three keys
-//! — Last.fm, Discogs, Genius — may have been the one removed, so each is
-//! read from the vault again: an absent, empty or non-text key clears that
-//! client, a key with a value installs one, and a key that cannot be read
-//! leaves its client as it was. A key that is still stored is not cleared.
+//! because the raw key is not recoverable: any of the three may have been
+//! the one removed, so each is read again. In both an absent, empty or
+//! non-text key clears that client, a key with a value installs one, and a
+//! key that cannot be read leaves its client alone. A key that is still
+//! stored is not cleared.
 //!
-//! A read that fails is not reported as "no key". That is what
-//! `resolve_credential_from_vault` does, and it is right for a put (the
-//! key was just written), but here nothing says the key is gone.
+//! This is not `resolve_credential_from_vault`, which turns a failed read
+//! into "no key" and is used at load.
 
 use std::sync::Arc;
 
@@ -473,6 +477,147 @@ mod tests {
             (true, false, true),
             "the enable bits follow the clients"
         );
+        task.abort();
+    }
+
+    const PROVIDERS: [ProviderId; 3] =
+        [ProviderId::Lastfm, ProviderId::Discogs, ProviderId::Genius];
+
+    async fn set_bit(
+        cfg: &Arc<RwLock<ProviderConfig>>,
+        provider: ProviderId,
+        on: bool,
+    ) {
+        let mut g = cfg.write().await;
+        let mut f = g.flags(provider);
+        f.enabled = on;
+        g.set_flags(provider, f);
+    }
+
+    fn bit(tuple: (bool, bool, bool), i: usize) -> bool {
+        [tuple.0, tuple.1, tuple.2][i]
+    }
+
+    fn put_naming(key: &str) -> CredentialChangeEvent {
+        CredentialChangeEvent {
+            changed_keys: vec![key.to_string()],
+            kind: CredentialChangeKind::Put,
+        }
+    }
+
+    fn vault_holding_all() -> Arc<FakeVault> {
+        FakeVault::holding(&[
+            (LASTFM_VAULT_KEY, "L"),
+            (DISCOGS_VAULT_KEY, "D"),
+            (GENIUS_VAULT_KEY, "G"),
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_on_a_named_put_leaves_that_client_and_the_other_two()
+    {
+        for (i, key) in ALL.iter().enumerate() {
+            let vault = vault_holding_all();
+            vault.set(
+                key,
+                Err(CredentialVaultError::Persistence("busy".into())),
+            );
+            let slots = Slots::all_wired();
+            let (task, cfg) = reactor_over(&vault, &slots, &[]).await;
+            // The reactor re-applies credential authority after the put. If
+            // the client is left, that turns this bit back on; if it were
+            // cleared, the bit would stay off. That is the signal.
+            set_bit(&cfg, PROVIDERS[i], false).await;
+            vault.changes.send(put_naming(key)).unwrap();
+            wait_for(|| async { bit(enabled(&cfg).await, i) }).await;
+            assert_eq!(
+                slots.wired().await,
+                (true, true, true),
+                "a failed read of {key} clears no client"
+            );
+            assert_eq!(
+                vault.fetched(),
+                vec![(*key).to_string()],
+                "only {key} was read; the other two are untouched"
+            );
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_absent_empty_blank_or_non_text_value_on_a_named_put_clears_only_that_client(
+    ) {
+        for (label, held) in [
+            ("absent", None),
+            ("empty", Some(Vec::new())),
+            ("blank", Some(b"   ".to_vec())),
+            ("non-text", Some(vec![0xff, 0xfe])),
+        ] {
+            for (i, key) in ALL.iter().enumerate() {
+                let vault = vault_holding_all();
+                match &held {
+                    Some(bytes) => vault.set(key, Ok(Some(bytes.clone()))),
+                    None => vault.remove(key),
+                }
+                let slots = Slots::all_wired();
+                let (task, cfg) = reactor_over(&vault, &slots, &[]).await;
+                vault.changes.send(put_naming(key)).unwrap();
+                wait_for(|| async { !bit(enabled(&cfg).await, i) }).await;
+                let mut expect = [true, true, true];
+                expect[i] = false;
+                assert_eq!(
+                    slots.wired().await,
+                    (expect[0], expect[1], expect[2]),
+                    "a {label} {key} on a put clears only that client"
+                );
+                assert_eq!(vault.fetched(), vec![(*key).to_string()]);
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_value_on_a_named_put_installs_that_client() {
+        for (i, key) in ALL.iter().enumerate() {
+            let vault = vault_holding_all();
+            let slots = Slots::all_wired();
+            match i {
+                0 => *slots.lastfm.write().await = None,
+                1 => *slots.discogs.write().await = None,
+                _ => *slots.genius.write().await = None,
+            }
+            let (task, cfg) = reactor_over(&vault, &slots, &[]).await;
+            set_bit(&cfg, PROVIDERS[i], false).await;
+            vault.changes.send(put_naming(key)).unwrap();
+            wait_for(|| async { bit(enabled(&cfg).await, i) }).await;
+            assert_eq!(
+                slots.wired().await,
+                (true, true, true),
+                "a value for {key} installs its client"
+            );
+            assert_eq!(vault.fetched(), vec![(*key).to_string()]);
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_off_stays_off_on_a_named_put_with_a_value() {
+        let vault = vault_holding_all();
+        let slots = Slots::all_wired();
+        let (task, cfg) =
+            reactor_over(&vault, &slots, &[ProviderId::Discogs]).await;
+        set_bit(&cfg, ProviderId::Discogs, false).await;
+        // Last.fm's bit is the signal that the reactor has re-applied
+        // authority after the put: it is off here and a wired client turns
+        // it on.
+        set_bit(&cfg, ProviderId::Lastfm, false).await;
+        vault.changes.send(put_naming(DISCOGS_VAULT_KEY)).unwrap();
+        wait_for(|| async { enabled(&cfg).await.0 }).await;
+        assert!(
+            !enabled(&cfg).await.1,
+            "Discogs stays off by the operator's choice"
+        );
+        assert!(slots.discogs.read().await.is_some(), "its client is kept");
         task.abort();
     }
 

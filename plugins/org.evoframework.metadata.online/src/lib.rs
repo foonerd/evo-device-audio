@@ -1525,74 +1525,114 @@ async fn credential_reactor(
                 }
                 for key in &event.changed_keys {
                     match key.as_str() {
+                        // A named key is settled the way an unnamed delete
+                        // settles all three (see `credential_reread`): a
+                        // delete clears, and a put reads the key three ways
+                        // — a value installs a client, an absent, empty or
+                        // non-text key clears it, and a key that cannot be
+                        // read leaves the client as it was.
                         LASTFM_VAULT_KEY => {
-                            let new_client =
-                                match event.kind {
-                                    CredentialChangeKind::Delete => None,
-                                    CredentialChangeKind::Put => {
-                                        resolve_credential_from_vault(
-                                            Some(&vault),
-                                            LASTFM_VAULT_KEY,
-                                        )
-                                        .await
-                                        .map(|k| {
-                                            build_lastfm_client(
-                                                &http, &config, k,
-                                            )
-                                        })
-                                    }
-                                };
-                            *lastfm_slot.write().await = new_client;
-                            tracing::info!(
-                                plugin = PLUGIN_NAME,
-                                key = LASTFM_VAULT_KEY,
-                                kind = ?event.kind,
-                                "reactor: re-resolved Last.fm client"
-                            );
+                            let read = match event.kind {
+                                CredentialChangeKind::Delete => {
+                                    credential_reread::KeyRead::Absent
+                                }
+                                CredentialChangeKind::Put => {
+                                    credential_reread::read_key(
+                                        &vault,
+                                        LASTFM_VAULT_KEY,
+                                    )
+                                    .await
+                                }
+                            };
+                            let settled = match read {
+                                credential_reread::KeyRead::Present(k) => {
+                                    *lastfm_slot.write().await = Some(
+                                        build_lastfm_client(&http, &config, k),
+                                    );
+                                    true
+                                }
+                                credential_reread::KeyRead::Absent => {
+                                    *lastfm_slot.write().await = None;
+                                    true
+                                }
+                                credential_reread::KeyRead::Unreadable => false,
+                            };
+                            if settled {
+                                tracing::info!(
+                                    plugin = PLUGIN_NAME,
+                                    key = LASTFM_VAULT_KEY,
+                                    kind = ?event.kind,
+                                    "reactor: re-resolved Last.fm client"
+                                );
+                            }
                         }
                         DISCOGS_VAULT_KEY => {
-                            let new_client = match event.kind {
-                                CredentialChangeKind::Delete => None,
+                            let read = match event.kind {
+                                CredentialChangeKind::Delete => {
+                                    credential_reread::KeyRead::Absent
+                                }
                                 CredentialChangeKind::Put => {
-                                    resolve_credential_from_vault(
-                                        Some(&vault),
+                                    credential_reread::read_key(
+                                        &vault,
                                         DISCOGS_VAULT_KEY,
                                     )
                                     .await
-                                    .and_then(|t| {
-                                        build_discogs_client(&http, &config, t)
-                                    })
                                 }
                             };
-                            *discogs_slot.write().await = new_client;
-                            tracing::info!(
-                                plugin = PLUGIN_NAME,
-                                key = DISCOGS_VAULT_KEY,
-                                kind = ?event.kind,
-                                "reactor: re-resolved Discogs client"
-                            );
+                            let settled = match read {
+                                credential_reread::KeyRead::Present(t) => {
+                                    *discogs_slot.write().await =
+                                        build_discogs_client(&http, &config, t);
+                                    true
+                                }
+                                credential_reread::KeyRead::Absent => {
+                                    *discogs_slot.write().await = None;
+                                    true
+                                }
+                                credential_reread::KeyRead::Unreadable => false,
+                            };
+                            if settled {
+                                tracing::info!(
+                                    plugin = PLUGIN_NAME,
+                                    key = DISCOGS_VAULT_KEY,
+                                    kind = ?event.kind,
+                                    "reactor: re-resolved Discogs client"
+                                );
+                            }
                         }
                         GENIUS_VAULT_KEY => {
-                            let new_client = match event.kind {
-                                CredentialChangeKind::Delete => None,
+                            let read = match event.kind {
+                                CredentialChangeKind::Delete => {
+                                    credential_reread::KeyRead::Absent
+                                }
                                 CredentialChangeKind::Put => {
-                                    resolve_credential_from_vault(
-                                        Some(&vault),
+                                    credential_reread::read_key(
+                                        &vault,
                                         GENIUS_VAULT_KEY,
                                     )
                                     .await
-                                    .and_then(|t| {
-                                        build_genius_client(&http, &config, t)
-                                    })
                                 }
                             };
-                            *genius_slot.write().await = new_client;
-                            tracing::info!(
-                                plugin = PLUGIN_NAME,
-                                key = GENIUS_VAULT_KEY,
-                                kind = ?event.kind,
-                                "reactor: re-resolved Genius client"
-                            );
+                            let settled = match read {
+                                credential_reread::KeyRead::Present(t) => {
+                                    *genius_slot.write().await =
+                                        build_genius_client(&http, &config, t);
+                                    true
+                                }
+                                credential_reread::KeyRead::Absent => {
+                                    *genius_slot.write().await = None;
+                                    true
+                                }
+                                credential_reread::KeyRead::Unreadable => false,
+                            };
+                            if settled {
+                                tracing::info!(
+                                    plugin = PLUGIN_NAME,
+                                    key = GENIUS_VAULT_KEY,
+                                    kind = ?event.kind,
+                                    "reactor: re-resolved Genius client"
+                                );
+                            }
                         }
                         _other => {
                             // Event touched a key this plugin does
