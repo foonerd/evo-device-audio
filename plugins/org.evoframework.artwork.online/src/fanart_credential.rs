@@ -38,6 +38,12 @@ pub(crate) type FanartSlot = Arc<RwLock<Option<Arc<FanartClient>>>>;
 const VAULT_READ_FAILED: &str = "credential vault read failed; the fanart.tv \
      key could not be read, so the client is left as it was";
 
+/// Logged when the stored value is not text. The value cannot be a key, so
+/// the client is cleared, and the line says so: it does not say the key is
+/// absent or the source disabled.
+const VALUE_NOT_TEXT: &str = "credential vault value is not text; the \
+     fanart.tv client is cleared";
+
 /// What the vault held under [`FANART_VAULT_KEY`] when asked.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FanartKey {
@@ -66,8 +72,7 @@ pub(crate) async fn fetch_fanart_key(
                     plugin = PLUGIN_NAME,
                     key = FANART_VAULT_KEY,
                     error = %e,
-                    "credential vault value is not valid \
-                     UTF-8; fanart source stays disabled"
+                    "{VALUE_NOT_TEXT}"
                 );
                 FanartKey::Absent
             }
@@ -577,6 +582,111 @@ mod tests {
         vault.changes.send(removed_by_hash()).unwrap();
         wait_for(|| slot.try_read().is_ok_and(|g| g.is_none())).await;
         task.abort();
+    }
+
+    /// Records the WARN events a closure emits, as their message text.
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    struct MessageOf(String);
+    impl tracing::field::Visit for MessageOf {
+        fn record_debug(
+            &mut self,
+            field: &tracing::field::Field,
+            value: &dyn std::fmt::Debug,
+        ) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(
+            &self,
+            _: &tracing::span::Attributes<'_>,
+        ) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {
+        }
+        fn record_follows_from(
+            &self,
+            _: &tracing::span::Id,
+            _: &tracing::span::Id,
+        ) {
+        }
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut m = MessageOf(String::new());
+                event.record(&mut m);
+                self.0.lock().unwrap().push(m.0);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn capture_warnings(
+    ) -> (Arc<Mutex<Vec<String>>>, tracing::subscriber::DefaultGuard) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let guard =
+            tracing::subscriber::set_default(Warnings(Arc::clone(&seen)));
+        (seen, guard)
+    }
+
+    #[test]
+    fn the_not_text_warning_says_the_value_is_not_text_and_the_client_is_cleared(
+    ) {
+        assert!(VALUE_NOT_TEXT.contains("not text"));
+        assert!(VALUE_NOT_TEXT.contains("cleared"));
+        assert!(!VALUE_NOT_TEXT.contains("disabled"));
+        assert!(!VALUE_NOT_TEXT.contains("absent"));
+        assert!(!VALUE_NOT_TEXT.contains("stays"));
+    }
+
+    #[tokio::test]
+    async fn a_non_text_value_warns_that_it_is_not_text_and_clears_a_live_client(
+    ) {
+        let (seen, _guard) = capture_warnings();
+        let vault = FakeVault::holding(None);
+        vault.set(Ok(Some(vec![0xff, 0xfe])));
+        let slot = slot_holding("OLD_KEY");
+        apply(
+            &event(&[FANART_VAULT_KEY], CredentialChangeKind::Put),
+            &vault,
+            &slot,
+        )
+        .await;
+        assert!(slot.read().await.is_none(), "a non-text value clears");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![VALUE_NOT_TEXT.to_string()],
+            "exactly the not-text warning, worded as pinned"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_vault_leaves_the_client_and_does_not_warn_not_text()
+    {
+        let (seen, _guard) = capture_warnings();
+        let vault = FakeVault::holding(None);
+        vault.set(Err(CredentialVaultError::Persistence("busy".into())));
+        let slot = slot_holding("OLD_KEY");
+        apply(
+            &event(&[FANART_VAULT_KEY], CredentialChangeKind::Put),
+            &vault,
+            &slot,
+        )
+        .await;
+        assert!(slot.read().await.is_some(), "an unreadable vault leaves it");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![VAULT_READ_FAILED.to_string()],
+            "the failed-read warning, not the not-text one"
+        );
     }
 
     #[test]

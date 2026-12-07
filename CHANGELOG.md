@@ -4,6 +4,12 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Artwork (online): a stored fanart.tv value that is not text now logs that
+  the value is not text and that the fanart.tv client is cleared. The line
+  used to say the fanart.tv source stays disabled, which was untrue when a
+  client was already installed. Behaviour is unchanged: a value that is not
+  text still clears the client, and a vault that cannot be read still leaves
+  it as it was.
 - Metadata (online): a Last.fm key that cannot be read when the plugin
   loads no longer causes the old config-file key to be stored over it. A
   failed read says nothing about the key, so it now produces no Last.fm
