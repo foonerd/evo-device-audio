@@ -4,6 +4,12 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Metadata (online): a Last.fm key that cannot be read when the plugin
+  loads no longer causes the old config-file key to be stored over it. A
+  failed read says nothing about the key, so it now produces no Last.fm
+  client and stores nothing; the same holds for a row that is blank or not
+  text. A load that finds no row still moves a config-file key into the
+  vault, and a row with a value is used as it is.
 - Metadata (online): a Last.fm, Discogs or Genius key removed from the
   credential screen takes effect without a restart. The credential screen
   removes a credential by its hash, so the change names no key, and the
