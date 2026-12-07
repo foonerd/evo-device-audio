@@ -4,6 +4,18 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Metadata (online): a Last.fm, Discogs or Genius key removed from the
+  credential screen takes effect without a restart. The credential screen
+  removes a credential by its hash, so the change names no key, and the
+  plugin only acted on a change that named one, which left the removed key's
+  client in place until a reload. A removal that names no key now reads the
+  three keys from the vault again: a key that is absent, empty or not text
+  clears its client, a key with a value gets a client, and a key that
+  cannot be read at that moment leaves its client as it was. A key that is
+  still stored is not cleared, and the on or off the operator chose for a
+  provider is kept. A removal that names a key still affects only that key.
+  No verb or schema changes.
+
 - Artwork (online): the Discogs token is read again on each artist-artwork
   resolve. The token is the operator's Discogs Personal Access Token, owned
   by the metadata plugin, and was read once when the plugin loaded, so a

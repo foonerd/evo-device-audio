@@ -87,6 +87,7 @@ mod browse_recording_type;
 mod cache;
 mod cascade;
 mod config;
+mod credential_reread;
 mod enrichment;
 mod enrichment_cache;
 mod locale;
@@ -1505,6 +1506,23 @@ async fn credential_reactor(
     loop {
         match rx.recv().await {
             Ok(event) => {
+                // A delete by hash names no key: the framework cannot
+                // recover which of this plugin's keys went, so all three
+                // are read again (see `credential_reread`). Credential
+                // authority is re-applied below, as for every event.
+                if event.kind == CredentialChangeKind::Delete
+                    && event.changed_keys.is_empty()
+                {
+                    credential_reread::reconcile_after_unnamed_delete(
+                        &vault,
+                        &lastfm_slot,
+                        &discogs_slot,
+                        &genius_slot,
+                        &http,
+                        &config,
+                    )
+                    .await;
+                }
                 for key in &event.changed_keys {
                     match key.as_str() {
                         LASTFM_VAULT_KEY => {
