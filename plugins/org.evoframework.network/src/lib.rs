@@ -6399,7 +6399,9 @@ impl NmInner {
         }
         if ap_on_own_vif
             && !self
-                .repair_ap_vif_type_at_load(&ap_ifname, &hs_name, &mut steps)
+                .repair_ap_vif_type_at_load(
+                    "load", &ap_ifname, &hs_name, &mut steps,
+                )
                 .await
         {
             return steps;
@@ -6449,12 +6451,15 @@ impl NmInner {
     /// the hotspot down and does not try again. A type that cannot
     /// be read at all is the gate's to decline, not this repair's.
     ///
-    /// Only the load calls this, and only after the flight check, so
-    /// flight mode never reaches it. The saved profile is not
+    /// Two callers: the load, after its flight check, and
+    /// [`Self::ensure_wifi_ap`], which the operator's raise goes
+    /// through and which flight mode never reaches. `when` names
+    /// the caller in the steps it records. The saved profile is not
     /// retargeted and the hotspot is never raised on a vif that is
     /// not an AP.
     async fn repair_ap_vif_type_at_load(
         &self,
+        when: &str,
         ifname: &str,
         hotspot_name: &str,
         steps: &mut Vec<String>,
@@ -6470,14 +6475,14 @@ impl NmInner {
         match self.iw_iftype(ifname).await {
             Some(ty) if ty.eq_ignore_ascii_case("ap") => {
                 steps.push(format!(
-                    "load: {ifname} read type {found}; repaired to AP once"
+                    "{when}: {ifname} read type {found}; repaired to AP once"
                 ));
                 true
             }
             now => {
                 let now = now.unwrap_or_else(|| "unreadable".to_string());
                 steps.push(format!(
-                    "load: saved hotspot {hotspot_name} not raised: \
+                    "{when}: saved hotspot {hotspot_name} not raised: \
                      {ifname} read type {found} and, after one repair, \
                      {now}, not AP; not tried again"
                 ));
@@ -6801,6 +6806,29 @@ impl NmInner {
             steps.push(format!("added hotspot profile {hotspot_name}"));
         }
 
+        // On a radio that can be a station and an access point the
+        // access point has a vif of its own, and that vif can be claimed
+        // as a station between the re-type that made it and this raise
+        // (the apply waits for the station in between). The operator's
+        // raise sets it to an access point once, as the load does, and
+        // raises the saved hotspot on it. A vif that cannot be set is one
+        // error that says so, and nothing is activated or tried again.
+        // A one-role access point has no vif of its own to set.
+        if ap_on_own_vif
+            && !self
+                .repair_ap_vif_type_at_load(
+                    "apply",
+                    ifname,
+                    hotspot_name,
+                    steps,
+                )
+                .await
+        {
+            return Err(PluginError::Permanent(format!(
+                "the access point interface {ifname} could not be set to \
+                 access point mode; the hotspot was not raised"
+            )));
+        }
         self.gate_ap_vif_type(ifname, ap_on_own_vif, hotspot_name, steps)
             .await?;
 
@@ -16729,10 +16757,11 @@ exit 0\n",
                 && s.contains("managed")),
             "the reason must be recorded for the operator: {steps:?}"
         );
-        // The repair is not this path's to make. The profile is
-        // still written to point at the vif it belongs on — what
-        // must not happen is a retarget onto the station radio to
-        // get an access point up by another route.
+        // The raise sets the vif once and it still reads a station,
+        // so nothing is raised. The profile is still written to point
+        // at the vif it belongs on — what must not happen is a
+        // retarget onto the station radio to get an access point up
+        // by another route.
         assert!(
             !calls.contains("connection.interface-name wlan0"),
             "the hotspot must not be retargeted onto the station \
@@ -16760,6 +16789,187 @@ exit 0\n",
         assert!(
             calls.contains("connection up"),
             "the hotspot must actually be raised on an AP vif: {calls}"
+        );
+    }
+
+    /// Drive the operator's raise (`ensure_hotspot_profile`) with the
+    /// access point's vif reading `start` and a re-type doing `mode`
+    /// (see [`clobbered_vif_iw`]). `own_vif` is whether the access
+    /// point has a vif of its own. Returns the result, the recorded
+    /// steps, and every `nmcli` and `iw` call in order.
+    async fn operator_raise_on_vif(
+        start: &str,
+        mode: &str,
+        own_vif: bool,
+    ) -> (Result<(), PluginError>, Vec<String>, Vec<String>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (nmcli, _) = load_raise_mocks(dir.path(), "ap0");
+        let iw = clobbered_vif_iw(dir.path(), start, mode);
+        let mut p = recovery_plugin(dir.path(), &nmcli);
+        p.inner_mut().config.iw_path = iw.to_string_lossy().into_owned();
+        p.inner_mut().config.iw_timeout_ms = 2_000;
+        let wifi = WifiIntent {
+            ifname: "wlan0".to_string(),
+            ap_ssid: "evo-4466".to_string(),
+            ..WifiIntent::default()
+        };
+        let fallback = FallbackIntent {
+            hotspot_enabled: true,
+            ..FallbackIntent::default()
+        };
+        let mut steps = Vec::new();
+        let got = p
+            .ensure_hotspot_profile(
+                "ap0", &wifi, None, &fallback, own_vif, &mut steps,
+            )
+            .await;
+        (got, steps, call_lines(dir.path()))
+    }
+
+    fn count_calls(calls: &[String], prefix: &str) -> usize {
+        calls.iter().filter(|c| c.starts_with(prefix)).count()
+    }
+
+    /// The access-point vif reads `managed` (claimed as a station since it
+    /// was made) on a radio that can be a station and an access point.
+    /// The operator's raise sets it to an access point once and raises the
+    /// saved hotspot on it. The operator does not get the refusal that
+    /// calls the access point's own vif a station interface.
+    #[tokio::test]
+    async fn an_operator_raise_sets_a_claimed_own_vif_to_an_access_point_and_raises_it(
+    ) {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let (got, steps, calls) =
+            operator_raise_on_vif("managed", "ok", true).await;
+
+        assert!(got.is_ok(), "the raise must succeed, got {got:?}");
+        assert_eq!(
+            count_calls(&calls, "iw dev ap0 set type __ap"),
+            1,
+            "set once: {calls:?}"
+        );
+        let set = calls
+            .iter()
+            .position(|c| c.starts_with("iw dev ap0 set type __ap"))
+            .unwrap();
+        let handed_back = calls
+            .iter()
+            .rposition(|c| c.starts_with("nmcli device set ap0 managed yes"))
+            .expect("a vif read as AP is handed back");
+        let ups: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.starts_with("nmcli connection up"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ups.len(), 1, "one activation: {calls:?}");
+        assert_eq!(
+            calls[ups[0]], "nmcli connection up evo-network-hotspot ifname ap0",
+            "raised on ap0, as the profile names it: {calls:?}"
+        );
+        assert!(
+            set < handed_back && handed_back < ups[0],
+            "set to AP, then handed back, then raised: {calls:?}"
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s.contains("refusing")
+                    || s.contains("station interface")),
+            "the old refusal is not what the operator receives: {steps:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("wlan0 managed")
+                || c.contains("up evo-network-hotspot ifname wlan0")),
+            "nothing is moved onto the station radio: {calls:?}"
+        );
+    }
+
+    /// A vif that cannot be set is one error and no activation. The error
+    /// says the access-point interface could not be set; it does not call
+    /// it a station interface, and nothing is tried a second time.
+    #[tokio::test]
+    async fn an_operator_raise_on_a_vif_that_cannot_be_set_is_one_error_and_no_activation(
+    ) {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let (got, steps, calls) =
+            operator_raise_on_vif("managed", "stuck", true).await;
+
+        match &got {
+            Err(PluginError::Permanent(m)) => {
+                assert!(
+                    m.contains("access point interface ap0")
+                        && m.contains("could not be set"),
+                    "says the access-point interface could not be set: {m}"
+                );
+                assert!(
+                    !m.contains("station") && !m.contains("refusing"),
+                    "does not call the vif a station or refuse on that \
+                     ground: {m}"
+                );
+            }
+            other => panic!("expected one permanent error: {other:?}"),
+        }
+        assert_eq!(
+            count_calls(&calls, "iw dev ap0 set type __ap"),
+            1,
+            "one try, no second: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("connection up")),
+            "no activation: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("nmcli device set ap0 managed yes")),
+            "not handed back: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("wlan0 managed")
+                || c.contains("up evo-network-hotspot ifname wlan0")),
+            "nothing is moved onto the station radio: {calls:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s.contains("not tried again")),
+            "the stop is recorded as not retried: {steps:?}"
+        );
+    }
+
+    /// A vif that already reads AP is not touched.
+    #[tokio::test]
+    async fn an_operator_raise_does_not_set_a_vif_that_is_already_an_ap() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let (got, _steps, calls) =
+            operator_raise_on_vif("AP", "ok", true).await;
+
+        assert!(got.is_ok(), "an AP vif raises, got {got:?}");
+        assert_eq!(count_calls(&calls, "iw dev ap0 set type"), 0, "{calls:?}");
+        assert_eq!(
+            count_calls(&calls, "nmcli device set ap0 managed no"),
+            0,
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.starts_with("nmcli connection up")),
+            "and it is raised: {calls:?}"
+        );
+    }
+
+    /// A one-role access point has no vif of its own and reads `managed`
+    /// until its profile activates, so it is neither set nor gated here.
+    #[tokio::test]
+    async fn an_operator_raise_without_its_own_vif_is_not_set() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let (got, _steps, calls) =
+            operator_raise_on_vif("managed", "ok", false).await;
+
+        assert!(got.is_ok(), "a one-role raise goes ahead, got {got:?}");
+        assert_eq!(count_calls(&calls, "iw dev ap0 set type"), 0, "{calls:?}");
+        assert_eq!(
+            count_calls(&calls, "nmcli device set ap0 managed no"),
+            0,
+            "{calls:?}"
         );
     }
 

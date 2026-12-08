@@ -4,6 +4,16 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Network: the operator's raise of the hotspot on a radio that can be a
+  station and an access point no longer ends in "refusing to raise the
+  hotspot on a station interface" when the access point's own interface has
+  been claimed as a station since it was made. The raise now sets that
+  interface to access point mode once, as the start-up raise does, and
+  raises the saved hotspot on it. An interface that cannot be set is one
+  error that says the access point interface could not be set; nothing is
+  activated and nothing is tried again. An interface that already reads as an
+  access point is not touched, a hotspot sharing the station's interface is
+  not set, and the hotspot is never moved onto the station radio.
 - Metadata (online): when the file named by `lastfm.api_key_path` cannot be
   read, the plugin now logs that the file could not be read and is not used.
   The line used to say the provider stays disabled, which was untrue: a Last.fm
