@@ -49,7 +49,7 @@ pub const SUBJECT_SCHEME: &str = "evo.audio.receiver.bluetooth";
 pub const SUBJECT_VALUE: &str = "local";
 
 /// The verbs this plugin answers.
-pub const VERBS: [&str; 11] = [
+pub const VERBS: [&str; 12] = [
     "receiver.bluetooth.get_state",
     "receiver.bluetooth.enable",
     "receiver.bluetooth.disable",
@@ -58,6 +58,7 @@ pub const VERBS: [&str; 11] = [
     "receiver.bluetooth.forget_device",
     "receiver.bluetooth.control",
     "receiver.bluetooth.set_volume",
+    "receiver.bluetooth.seek",
     "receiver.bluetooth.list_items",
     "receiver.bluetooth.open_folder",
     "receiver.bluetooth.play_item",
@@ -310,7 +311,55 @@ struct Inner {
     /// The entries of the phone's library that listings have handed out, by
     /// handle: only these are opened or played. Dropped with the phone.
     library: std::collections::HashMap<String, (ItemKind, bool)>,
+    /// The seek in progress: the phone's player is being held on a key until
+    /// it reports the position that was asked for.
+    seek: Option<SeekHold>,
+    /// Numbers the seeks, so a chase that has been taken over stops.
+    seek_seq: u64,
 }
+
+/// A fast forward or a rewind the phone's player is being held on.
+struct SeekHold {
+    /// Which seek holds it.
+    seq: u64,
+    /// The phone.
+    address: String,
+}
+
+/// Which way a seek goes, and so which key it holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    Forward,
+    Back,
+}
+
+impl Way {
+    fn key(self) -> PlayerCommand {
+        match self {
+            Way::Forward => PlayerCommand::FastForward,
+            Way::Back => PlayerCommand::Rewind,
+        }
+    }
+
+    /// Whether the phone is at the target or past it, the way this seek
+    /// goes.
+    fn reached(self, position_ms: u32, target_ms: u32) -> bool {
+        match self {
+            Way::Forward => position_ms >= target_ms,
+            Way::Back => position_ms <= target_ms,
+        }
+    }
+}
+
+/// How often a seek asks the phone where it is.
+const SEEK_POLL: Duration = Duration::from_millis(250);
+/// How long a held key may leave the position where it was before it is
+/// pressed again: a phone that steps once for each press does not move the
+/// position while the key is down.
+const SEEK_STALL: Duration = Duration::from_secs(1);
+/// The longest a seek holds the phone's player. The key is let go then
+/// whether or not the position was reached.
+const SEEK_LIMIT: Duration = Duration::from_secs(60);
 
 /// A connected phone and what the stack knows of its controls.
 struct Remote {
@@ -404,6 +453,13 @@ struct VolumePayload {
 }
 
 #[derive(Deserialize)]
+struct SeekPayload {
+    #[serde(default)]
+    v: Option<u32>,
+    position_ms: i64,
+}
+
+#[derive(Deserialize)]
 struct PathPayload {
     #[serde(default)]
     v: Option<u32>,
@@ -472,6 +528,17 @@ fn parse_volume(payload: &[u8]) -> Result<u8, VerbError> {
         .ok_or_else(|| VerbError::Invalid("the volume must be 0 to 100".into()))
 }
 
+fn parse_seek(payload: &[u8]) -> Result<u32, VerbError> {
+    let parsed: SeekPayload =
+        serde_json::from_slice(payload).map_err(|_| {
+            VerbError::Invalid("the payload is not a valid seek request".into())
+        })?;
+    check_version(parsed.v)?;
+    u32::try_from(parsed.position_ms).map_err(|_| {
+        VerbError::Invalid("the position must be 0 or more milliseconds".into())
+    })
+}
+
 fn parse_path(payload: &[u8], verb: &str) -> Result<String, VerbError> {
     let parsed: PathPayload =
         serde_json::from_slice(payload).map_err(|_| {
@@ -538,6 +605,8 @@ impl BluetoothRuntime {
                 remote: None,
                 volume_seen: None,
                 library: std::collections::HashMap::new(),
+                seek: None,
+                seek_seq: 0,
             }),
             publisher: StdMutex::new(None),
         }
@@ -1191,6 +1260,154 @@ impl BluetoothRuntime {
         Ok(env)
     }
 
+    /// Let go of the key a seek holds the phone's player on, if one does.
+    /// The seek in progress is over: its chase stops at its next look.
+    async fn release_seek(&self, g: &mut Inner) {
+        let Some(hold) = g.seek.take() else {
+            return;
+        };
+        let Some(bluez) = g.bluez.clone() else {
+            return;
+        };
+        if let Err(e) =
+            bluez.control(&hold.address, PlayerCommand::Release).await
+        {
+            tracing::warn!(error = %e, "the phone's player could not be let go of after a seek");
+        }
+    }
+
+    /// Take the phone's player to `position_ms` in its track. The way is the
+    /// phone's own: the player holds a fast forward when the position is
+    /// ahead and a rewind when it is behind, and lets go when the phone
+    /// reports the position or one past it. A seek in progress is let go of
+    /// first. The answer is that the phone took the key; the rest goes on
+    /// in the background, and what the phone reports on the way reaches the
+    /// player as it always does.
+    pub async fn seek(
+        self: &Arc<Self>,
+        position_ms: u32,
+    ) -> Result<Envelope, VerbError> {
+        let env = {
+            let mut g = self.inner.lock().await;
+            let bluez = g.bluez.clone();
+            let (true, Some(bluez)) = (g.base == Base::Running, bluez) else {
+                return Err(VerbError::Invalid(
+                    "the Bluetooth receiver is not running; enable it first"
+                        .into(),
+                ));
+            };
+            // The seek before this one is over before anything is asked of
+            // the phone: it is never left in forward-seek or reverse-seek.
+            self.release_seek(&mut g).await;
+            self.follow_remote(&mut g).await;
+            let Some((address, player)) = g.remote.as_ref().and_then(|r| {
+                Some((r.device.address.clone(), r.info.player.clone()?))
+            }) else {
+                return Err(VerbError::Invalid(
+                    "no connected device has a player to control".into(),
+                ));
+            };
+            let Some(now) = player.position_ms else {
+                return Err(VerbError::Invalid(
+                    "the device does not say where it is in the track".into(),
+                ));
+            };
+            if player
+                .track
+                .duration_ms
+                .is_some_and(|length| position_ms > length)
+            {
+                return Err(VerbError::Invalid(
+                    "the position is past the end of the track".into(),
+                ));
+            }
+            let way = match position_ms.cmp(&now) {
+                std::cmp::Ordering::Greater => Way::Forward,
+                std::cmp::Ordering::Less => Way::Back,
+                // Already there: nothing to hold.
+                std::cmp::Ordering::Equal => return Ok(self.envelope_of(&g)),
+            };
+            bluez.control(&address, way.key()).await.map_err(|e| match e {
+                BtError::NotFound => VerbError::Invalid(
+                    "no connected device has a player to control".into(),
+                ),
+                other => VerbError::Remote(format!(
+                    "the device or the Bluetooth stack did not take the seek: {other}"
+                )),
+            })?;
+            g.seek_seq += 1;
+            let seq = g.seek_seq;
+            g.seek = Some(SeekHold { seq, address });
+            let this = Arc::clone(self);
+            tokio::spawn(async move {
+                this.chase(seq, way, position_ms).await;
+            });
+            self.envelope_of(&g)
+        };
+        self.publish(&env).await;
+        Ok(env)
+    }
+
+    /// Hold the key until the phone reports `target_ms` or a position past
+    /// it, then let go. Presses again when the position does not move while
+    /// the key is down. Lets go, and ends, when the phone or its player is
+    /// gone, when the key cannot be pressed again, and at [`SEEK_LIMIT`].
+    /// Ends without a word when another seek or a stop has taken over.
+    async fn chase(self: Arc<Self>, seq: u64, way: Way, target_ms: u32) {
+        let started = tokio::time::Instant::now();
+        let mut last: Option<u32> = None;
+        let mut moved_at = started;
+        loop {
+            tokio::time::sleep(SEEK_POLL).await;
+            let mut g = self.inner.lock().await;
+            let Some(address) = g
+                .seek
+                .as_ref()
+                .filter(|h| h.seq == seq)
+                .map(|h| h.address.clone())
+            else {
+                return;
+            };
+            self.follow_remote(&mut g).await;
+            let position = g
+                .remote
+                .as_ref()
+                .filter(|r| r.device.address.eq_ignore_ascii_case(&address))
+                .and_then(|r| r.info.player.as_ref())
+                .and_then(|p| p.position_ms);
+            let Some(position) = position else {
+                tracing::warn!(
+                    "the phone stopped saying where it is during a seek"
+                );
+                self.release_seek(&mut g).await;
+                return;
+            };
+            if way.reached(position, target_ms) {
+                self.release_seek(&mut g).await;
+                return;
+            }
+            if started.elapsed() >= SEEK_LIMIT {
+                tracing::warn!("a seek did not reach its position in time");
+                self.release_seek(&mut g).await;
+                return;
+            }
+            if last != Some(position) {
+                last = Some(position);
+                moved_at = tokio::time::Instant::now();
+            } else if moved_at.elapsed() >= SEEK_STALL {
+                let Some(bluez) = g.bluez.clone() else {
+                    return;
+                };
+                if let Err(e) = bluez.control(&address, way.key()).await {
+                    tracing::warn!(error = %e, "the phone did not take a seek key again");
+                    self.release_seek(&mut g).await;
+                    return;
+                }
+                moved_at = tokio::time::Instant::now();
+            }
+        }
+    }
+
     /// Set the phone's volume, 0 to 100 on the player's scale. The phone is
     /// told through the stack; what the stack then reports back is not taken
     /// for the phone moving its own slider.
@@ -1579,6 +1796,8 @@ impl BluetoothRuntime {
         if let Some(retry) = g.stream_retry.take() {
             retry.abort();
         }
+        // A key the phone's player is held on is let go before the stack is.
+        self.release_seek(g).await;
         // A stream in progress is given back and taken out of the player
         // before anything is withdrawn.
         self.end_stream(g, false).await;
@@ -1669,6 +1888,9 @@ impl BluetoothRuntime {
                     }
                     "receiver.bluetooth.set_volume" => {
                         self.set_volume(parse_volume(payload)?).await?
+                    }
+                    "receiver.bluetooth.seek" => {
+                        self.seek(parse_seek(payload)?).await?
                     }
                     "receiver.bluetooth.play_item" => {
                         self.play_item(&parse_path(payload, "play_item")?)
@@ -3673,7 +3895,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn seeking_is_a_start_and_a_release_sent_to_the_phones_player() {
+    async fn the_keys_of_a_seek_are_a_start_and_a_release_and_a_position_goes_to_the_seek_verb(
+    ) {
         let r = rig().await;
         r.bt.add_paired(PHONE, "Test phone");
         r.rt.enable().await.unwrap();
@@ -3699,7 +3922,8 @@ mod tests {
             );
         }
         assert_eq!(r.bt.commands().len(), 4);
-        // there is no way to name a position
+        // `control` names a key, never a position: a position is the seek
+        // verb's, and that one holds a key and lets go of it
         for bad in [
             &br#"{"v":1,"action":"seek"}"#[..],
             br#"{"v":1,"action":"seek_to","position_ms":5000}"#,
@@ -3712,6 +3936,281 @@ mod tests {
             ));
         }
         assert_eq!(r.bt.commands().len(), 4);
+        r.rt.dispatch_verb(
+            "receiver.bluetooth.seek",
+            br#"{"v":1,"position_ms":60000}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r.bt.commands().last(),
+            Some(&(PHONE.to_string(), PlayerCommand::FastForward))
+        );
+    }
+
+    // ----- a position: hold a key until the phone reports it, then let go -----
+
+    fn at(position_ms: u32) -> RemoteInfo {
+        let mut info =
+            remote(Some(50), PlayStatus::Playing, track("A", "B", "C"));
+        info.player.as_mut().unwrap().position_ms = Some(position_ms);
+        info
+    }
+
+    async fn seek_rig(position_ms: u32) -> Rig {
+        let r = rig().await;
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        r.bt.set_connected(PHONE, true);
+        r.bt.set_remote(PHONE, at(position_ms));
+        settle().await;
+        r
+    }
+
+    async fn seek_to(r: &Rig, position_ms: u32) -> Result<Vec<u8>, VerbError> {
+        let body = format!(r#"{{"v":1,"position_ms":{position_ms}}}"#);
+        r.rt.dispatch_verb("receiver.bluetooth.seek", body.as_bytes())
+            .await
+    }
+
+    fn keys(r: &Rig) -> Vec<PlayerCommand> {
+        r.bt.commands().into_iter().map(|c| c.1).collect()
+    }
+
+    /// The phone reports `position_ms`; the seek looks a few times.
+    async fn phone_is_at(r: &Rig, position_ms: u32) {
+        r.bt.set_remote(PHONE, at(position_ms));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_position_ahead_holds_a_fast_forward_until_the_phone_reports_it_then_lets_go(
+    ) {
+        let r = seek_rig(1_500).await;
+        seek_to(&r, 60_000).await.unwrap();
+        assert_eq!(keys(&r), [PlayerCommand::FastForward]);
+        phone_is_at(&r, 30_000).await;
+        phone_is_at(&r, 59_000).await;
+        assert_eq!(
+            keys(&r),
+            [PlayerCommand::FastForward],
+            "short of the position the key stays down"
+        );
+        phone_is_at(&r, 60_400).await;
+        assert_eq!(
+            keys(&r),
+            [PlayerCommand::FastForward, PlayerCommand::Release]
+        );
+        // and it is over: nothing more is sent
+        phone_is_at(&r, 70_000).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(keys(&r).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_position_behind_holds_a_rewind_and_lets_go_at_the_position_or_past_it(
+    ) {
+        let r = seek_rig(100_000).await;
+        seek_to(&r, 40_000).await.unwrap();
+        assert_eq!(keys(&r), [PlayerCommand::Rewind]);
+        phone_is_at(&r, 60_000).await;
+        assert_eq!(keys(&r), [PlayerCommand::Rewind]);
+        phone_is_at(&r, 38_000).await;
+        assert_eq!(keys(&r), [PlayerCommand::Rewind, PlayerCommand::Release]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_position_the_phone_is_already_at_holds_nothing() {
+        let r = seek_rig(30_000).await;
+        seek_to(&r, 30_000).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(keys(&r).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_seek_lets_go_of_the_one_in_progress_before_it_starts_another(
+    ) {
+        let r = seek_rig(1_500).await;
+        seek_to(&r, 120_000).await.unwrap();
+        phone_is_at(&r, 30_000).await;
+        seek_to(&r, 5_000).await.unwrap();
+        assert_eq!(
+            keys(&r),
+            [
+                PlayerCommand::FastForward,
+                PlayerCommand::Release,
+                PlayerCommand::Rewind
+            ],
+            "the forward seek is let go of before the rewind starts"
+        );
+        // the first seek's position is reached now: it has been taken over
+        // and says nothing
+        phone_is_at(&r, 130_000).await;
+        assert_eq!(keys(&r).len(), 3);
+        phone_is_at(&r, 4_000).await;
+        assert_eq!(
+            keys(&r),
+            [
+                PlayerCommand::FastForward,
+                PlayerCommand::Release,
+                PlayerCommand::Rewind,
+                PlayerCommand::Release
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_that_does_not_move_the_position_is_pressed_again_until_the_position_then_let_go(
+    ) {
+        let r = seek_rig(1_500).await;
+        seek_to(&r, 50_000).await.unwrap();
+        // a phone that steps for each press: the position stays where it
+        // was while the key is down
+        tokio::time::sleep(Duration::from_millis(1_300)).await;
+        let pressed = keys(&r)
+            .iter()
+            .filter(|k| **k == PlayerCommand::FastForward)
+            .count();
+        assert!(pressed >= 2, "{:?}", keys(&r));
+        assert!(!keys(&r).contains(&PlayerCommand::Release));
+        r.bt.set_remote(PHONE, at(21_500));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!keys(&r).contains(&PlayerCommand::Release));
+        phone_is_at(&r, 51_500).await;
+        assert_eq!(keys(&r).last(), Some(&PlayerCommand::Release));
+        assert_eq!(
+            keys(&r)
+                .iter()
+                .filter(|k| **k == PlayerCommand::Release)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_phone_that_does_not_take_the_key_is_a_failure_and_nothing_is_held(
+    ) {
+        let r = seek_rig(1_500).await;
+        r.bt.st.lock().unwrap().refuse_control =
+            Some(BtError::Refused("NotSupported".into()));
+        match seek_to(&r, 60_000).await {
+            Err(VerbError::Remote(text)) => {
+                assert!(text.contains("did not take the seek"), "{text}")
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        r.bt.st.lock().unwrap().refuse_control = None;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(keys(&r).is_empty(), "no key was pressed and none is let go");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_that_never_arrives_lets_go_at_its_limit() {
+        let r = seek_rig(1_500).await;
+        seek_to(&r, 60_000).await.unwrap();
+        tokio::time::sleep(SEEK_LIMIT + Duration::from_secs(2)).await;
+        assert_eq!(keys(&r).last(), Some(&PlayerCommand::Release));
+        let held = keys(&r).len();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(keys(&r).len(), held, "it is over");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turning_the_receiver_off_during_a_seek_lets_go_of_the_key() {
+        let r = seek_rig(1_500).await;
+        seek_to(&r, 60_000).await.unwrap();
+        r.rt.disable().await.unwrap();
+        assert_eq!(
+            keys(&r),
+            [PlayerCommand::FastForward, PlayerCommand::Release]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_seek_is_refused_without_a_position_to_seek_from_or_to_and_presses_nothing(
+    ) {
+        let r = rig().await;
+        // not running
+        assert!(matches!(
+            seek_to(&r, 1_000).await,
+            Err(VerbError::Invalid(_))
+        ));
+        r.bt.add_paired(PHONE, "Test phone");
+        r.rt.enable().await.unwrap();
+        // nobody connected
+        assert!(matches!(
+            seek_to(&r, 1_000).await,
+            Err(VerbError::Invalid(_))
+        ));
+        r.bt.set_connected(PHONE, true);
+        // a phone that does not say where it is
+        let mut blank = at(0);
+        blank.player.as_mut().unwrap().position_ms = None;
+        r.bt.set_remote(PHONE, blank);
+        settle().await;
+        assert!(matches!(
+            seek_to(&r, 1_000).await,
+            Err(VerbError::Invalid(_))
+        ));
+        r.bt.set_remote(PHONE, at(1_500));
+        settle().await;
+        // past the end of the track (224173 ms)
+        assert!(matches!(
+            seek_to(&r, 224_174).await,
+            Err(VerbError::Invalid(_))
+        ));
+        for bad in [
+            &br#"{"v":1}"#[..],
+            br#"{"v":1,"position_ms":-1}"#,
+            br#"{"v":1,"position_ms":"soon"}"#,
+            br#"{"v":1,"position_ms":4294967296}"#,
+            br#"{"v":2,"position_ms":5000}"#,
+            b"not json SECRETWORD",
+            b"",
+        ] {
+            match r.rt.dispatch_verb("receiver.bluetooth.seek", bad).await {
+                Err(VerbError::Invalid(text)) => {
+                    assert!(!text.contains("SECRETWORD"), "{text}")
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
+        assert!(keys(&r).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_position_the_phone_reports_during_a_seek_still_reaches_the_player(
+    ) {
+        let (r, _link) = stream_rig().await;
+        r.bt.set_connected(PHONE, true);
+        let mut info = at(10_000);
+        info.player.as_mut().unwrap().track.duration_ms = Some(200_000);
+        r.bt.set_remote(PHONE, info.clone());
+        r.bt.transport_is(TPATH, TransportState::Pending);
+        word_is(&r, "streaming").await;
+        seek_to(&r, 150_000).await.unwrap();
+        info.player.as_mut().unwrap().position_ms = Some(90_000);
+        r.bt.set_remote(PHONE, info.clone());
+        player_told(&r, |c| {
+            c.iter().any(|x| {
+                matches!(x, Call::Progress(e, 200_000)
+                if (90_000..95_000).contains(e))
+            })
+        })
+        .await;
+        assert_eq!(keys(&r), [PlayerCommand::FastForward]);
+        info.player.as_mut().unwrap().position_ms = Some(150_200);
+        r.bt.set_remote(PHONE, info);
+        for _ in 0..500 {
+            if keys(&r).contains(&PlayerCommand::Release) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            keys(&r),
+            [PlayerCommand::FastForward, PlayerCommand::Release]
+        );
     }
 
     #[tokio::test(start_paused = true)]

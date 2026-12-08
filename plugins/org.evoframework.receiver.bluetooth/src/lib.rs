@@ -261,6 +261,7 @@ mod tests {
             let operated_from_the_player = [
                 "control",
                 "set_volume",
+                "seek",
                 "list_items",
                 "open_folder",
                 "play_item",

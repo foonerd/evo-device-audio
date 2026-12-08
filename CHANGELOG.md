@@ -4,6 +4,21 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Bluetooth sink: `receiver.bluetooth.seek` (`{ v: 1, position_ms }`) takes
+  a phone's player to a position in its track while the phone's own stream
+  is the one being played. The sink presses the phone's fast forward when the
+  position is ahead of where the phone says it is and its rewind when it is
+  behind, holds the key until the phone reports the position or one past it,
+  and then lets go. A hold that does not move the position is pressed again
+  each second, for phones that step once per press, and no hold lasts longer
+  than a minute. A new seek lets go of the one in progress before it starts,
+  and turning the receiver off lets go of the key; the phone is not left
+  seeking. A phone that does not take the key is an error, not a success. A
+  position the phone does not report, one past the end of the track, and a
+  phone with no player are refused and press nothing. The position the phone
+  reports while the key is held reaches the player as it always has. The
+  verb carries no scope, like the player's other transport verbs.
+  `receiver.bluetooth.control` still names a key and never a position.
 - Network: the operator's raise of the hotspot on a radio that can be a
   station and an access point no longer ends in "refusing to raise the
   hotspot on a station interface" when the access point's own interface has
