@@ -1806,6 +1806,127 @@ mod tests {
         assert_eq!(b.attempts_used(), RECONNECT_MAX_ATTEMPTS);
     }
 
+    // ----- seek of the current song -----
+
+    /// `handle_command` over a model MPD whose queue is `queue` and whose
+    /// player is `state` on `current`. Returns the outcome and every
+    /// command line the model was sent.
+    async fn seek_command(
+        queue: &[&str],
+        current: usize,
+        state: &'static str,
+        cmd: PlaybackCommand,
+    ) -> (Result<(), PlaybackError>, Vec<String>) {
+        use super::super::test_mock::FakeMpd;
+        let model = FakeMpd::new(queue);
+        {
+            let mut m = model.lock().unwrap();
+            m.start_at(current);
+            m.state = state;
+        }
+        let (endpoint, _task) =
+            spawn_mock_mpd(vec![ConnBehaviour::Model(model.clone())]).await;
+        let mut conn = MpdConnection::connect_with_timeouts(
+            endpoint.clone(),
+            short_timeouts(),
+        )
+        .await
+        .expect("connect to the model");
+        let muted = crate::mute_cell::MuteCell::new();
+        let mut pre_mute = 50u8;
+        let got = handle_command(
+            cmd,
+            &mut conn,
+            &endpoint,
+            short_timeouts(),
+            &muted,
+            &mut pre_mute,
+        )
+        .await;
+        let log = model.lock().unwrap().log.clone();
+        (got, log)
+    }
+
+    fn seekcurs(log: &[String]) -> Vec<&String> {
+        log.iter().filter(|l| l.starts_with("seekcur")).collect()
+    }
+
+    const FILES: [&str; 2] = ["a/1.flac", "b/2.flac"];
+
+    /// A file that is the current song seeks with `seekcur`, and a capture
+    /// that is only sitting in the queue, the Bluetooth one or the AirPlay
+    /// one or both, does not refuse it.
+    #[tokio::test]
+    async fn a_file_that_is_the_current_song_seeks_with_a_capture_elsewhere_in_the_queue(
+    ) {
+        let bt = capture::BLUETOOTH.uri;
+        let air = capture::AIRPLAY.uri;
+        for (label, queue) in [
+            ("no capture", vec![FILES[0], FILES[1]]),
+            ("bluetooth after", vec![FILES[0], FILES[1], bt]),
+            ("bluetooth before", vec![bt, FILES[0], FILES[1]]),
+            ("airplay after", vec![FILES[0], FILES[1], air]),
+            ("both after", vec![FILES[0], FILES[1], bt, air]),
+        ] {
+            let file_at = queue.iter().position(|u| *u == FILES[0]).unwrap();
+            for state in ["play", "pause"] {
+                let (got, log) = seek_command(
+                    &queue,
+                    file_at,
+                    state,
+                    PlaybackCommand::Seek(Duration::from_millis(5_000)),
+                )
+                .await;
+                assert!(got.is_ok(), "{label}/{state}: {got:?}");
+                assert_eq!(
+                    seekcurs(&log),
+                    vec![&"seekcur \"5.000\"".to_string()],
+                    "{label}/{state}: {log:?}"
+                );
+                let (got, log) = seek_command(
+                    &queue,
+                    file_at,
+                    state,
+                    PlaybackCommand::SeekRelative(-3_000),
+                )
+                .await;
+                assert!(got.is_ok(), "{label}/{state} delta: {got:?}");
+                assert_eq!(
+                    seekcurs(&log),
+                    vec![&"seekcur \"-3.000\"".to_string()],
+                    "{label}/{state} delta: {log:?}"
+                );
+            }
+        }
+    }
+
+    /// The refusal stays: a capture that IS the current song is a live
+    /// source and is not seeked, for a position and for a delta, and no
+    /// `seekcur` reaches MPD.
+    #[tokio::test]
+    async fn a_capture_that_is_the_current_song_is_not_seeked() {
+        for src in [capture::BLUETOOTH.uri, capture::AIRPLAY.uri] {
+            let queue = [FILES[0], FILES[1], src];
+            for state in ["play", "pause"] {
+                for cmd in [
+                    PlaybackCommand::Seek(Duration::from_millis(5_000)),
+                    PlaybackCommand::SeekRelative(5_000),
+                ] {
+                    let (got, log) =
+                        seek_command(&queue, 2, state, cmd.clone()).await;
+                    assert!(
+                        matches!(got, Err(PlaybackError::CaptureNotSeekable)),
+                        "{src}/{state}/{cmd:?}: {got:?}"
+                    );
+                    assert!(
+                        seekcurs(&log).is_empty(),
+                        "{src}/{state}/{cmd:?}: {log:?}"
+                    );
+                }
+            }
+        }
+    }
+
     // ----- integration tests -----
 
     /// Test helper: default-valued audio_protocol_settings_rx for
