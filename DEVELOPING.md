@@ -733,7 +733,7 @@ The framework runtime does NOT consume the schemas at admission — the steward 
     - `/usr/share/evo-catalogue-schemas/` if present
     - Error with guidance to install a schemas package or pass `--schemas-path`
 
-2.  **Pin a specific schemas version** in your distribution's package manifest. Bumping the schemas pin is a deliberate distribution release decision, not an auto-update. The pinned version must be compatible with the evo-core version your distribution ships (the schemas repo's CHANGELOG.md documents per-version evo-core compatibility).
+2.  **Pin a specific schemas version** in your distribution's package manifest. Bumping the schemas pin is a deliberate distribution release decision, not an auto-update. The schemas changelog records the shelf changes for that pinned version.
 3.  **Track schemas-repo releases independently of evo-core.** A schemas-repo patch release (new shelf added, new acceptance criterion) doesn't require an evo-core version bump; a schemas-repo minor release (new shape version) typically aligns with framework-tier feature work the audio reference is shipping anyway.
 
 **Distribution-specific shelves do NOT belong in `foonerd/evo-catalogue-schemas`.** Vendor distributions adopting the audio reference can author their own schemas under their own namespace (`com.<vendor>.*`) and publish them in their own schemas repository. The brand-neutral repo hosts contracts shared across the audio reference and any distribution adopting it.
