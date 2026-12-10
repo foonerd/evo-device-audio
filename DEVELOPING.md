@@ -721,7 +721,7 @@ The framework runtime does NOT consume the schemas at admission — the steward 
 
 3.  **Read the schemas as your code contract.** When implementing a plugin claiming `target.shelf = "audio.delivery"`, `target.shape = 2`, the schema TOML at `schemas/org.evoframework/audio/delivery.v2.toml` documents:
     - The request types your plugin's `handle_request` must accept.
-    - The payload shape (in-bytes / out-bytes layout) for each request type.
+    - Where a request names `payload_in` and `payload_out`, the value in this file is `tbd-review`. The other requests state their payload in their description.
     - The acceptance criteria your plugin must satisfy (testable behaviours).
 4.  **When a shelf shape needs to change**, open a PR against `foonerd/evo-catalogue-schemas` adding a new shape version (v2 alongside v1). Plugins targeting v1 keep working through the framework's `shape_supports` migration window. See the schemas repo's CONTRIBUTING.md for the review process.
 
