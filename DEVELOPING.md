@@ -711,13 +711,12 @@ The framework runtime does NOT consume the schemas at admission — the steward 
 **For audio reference plugin authors:**
 
 1.  **Reference the schemas repo by pinned version** in your plugin's CI configuration. Pin the `evo-catalogue-schemas` git tag matching the shelf shape you target (e.g., your plugin claims `org.evoframework.audio.delivery` shape v1; pin the schemas-repo tag that ships that shape).
-2.  **Validate locally before shipping.** Once evo-core a prior release ships:
+2.  **Validate locally before shipping.** Check the pinned schemas:
 
     ```sh
-    git clone -b v<X.Y.Z> https://github.com/foonerd/evo-catalogue-schemas /tmp/schemas
-    evo-plugin-tool validate-shelf-schema \
-      --schemas-path=/tmp/schemas/schemas \
-      --plugin=path/to/your/plugin.toml
+    git clone -b v0.1.13.3 https://github.com/foonerd/evo-catalogue-schemas /tmp/schemas
+    evo-plugin-tool catalogue validate-shelf-schema \
+      --schemas-path=/tmp/schemas/schemas/org.evoframework
     ```
 
 3.  **Read the schemas as your code contract.** When implementing a plugin claiming `target.shelf = "audio.delivery"`, `target.shape = 1`, the schema TOML at `schemas/org.evoframework/audio/delivery.v1.toml` documents:
@@ -741,7 +740,7 @@ The framework runtime does NOT consume the schemas at admission — the steward 
 
 **Validation tooling on the audio reference's CI:**
 
-Once `evo-plugin-tool validate-shelf-schema` ships in a framework release, the audio reference's CI workflow adds a step that validates each plugin's manifest against the pinned schemas-repo version. The check runs on every PR and gates merge.
+`evo-plugin-tool catalogue validate-shelf-schema` checks every per-shelf schema file under a schemas directory and exits non-zero when any file fails. It checks the schema files, not a plugin's manifest.
 
 ## Cross-compiling for the target hardware
 
