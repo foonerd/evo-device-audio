@@ -719,7 +719,7 @@ The framework runtime does NOT consume the schemas at admission — the steward 
       --schemas-path=/tmp/schemas/schemas/org.evoframework
     ```
 
-3.  **Read the schemas as your code contract.** When implementing a plugin claiming `target.shelf = "audio.delivery"`, `target.shape = 1`, the schema TOML at `schemas/org.evoframework/audio/delivery.v1.toml` documents:
+3.  **Read the schemas as your code contract.** When implementing a plugin claiming `target.shelf = "audio.delivery"`, `target.shape = 2`, the schema TOML at `schemas/org.evoframework/audio/delivery.v2.toml` documents:
     - The request types your plugin's `handle_request` must accept.
     - The payload shape (in-bytes / out-bytes layout) for each request type.
     - The acceptance criteria your plugin must satisfy (testable behaviours).
