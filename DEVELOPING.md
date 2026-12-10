@@ -710,7 +710,7 @@ The framework runtime does NOT consume the schemas at admission — the steward 
 
 **For audio reference plugin authors:**
 
-1.  **Reference the schemas repo by pinned version** in your plugin's CI configuration. Pin the `evo-catalogue-schemas` git tag matching the shelf shape you target (e.g., your plugin claims `org.evoframework.audio.delivery` shape v1; pin the schemas-repo tag that ships that shape).
+1.  **Reference the schemas repo by pinned version** in your plugin's CI configuration. Pin the `evo-catalogue-schemas` branch `v0.1.13.3`, the ref the example below clones.
 2.  **Validate locally before shipping.** Check the pinned schemas:
 
     ```sh
