@@ -710,11 +710,12 @@ The framework runtime does NOT consume the schemas at admission — the steward 
 
 **For audio reference plugin authors:**
 
-1.  **Reference the schemas repo by pinned version** in your plugin's CI configuration. Pin the `evo-catalogue-schemas` branch `v0.1.13.3`, the ref the example below clones.
+1.  **Reference the schemas repo by pinned version** in your plugin's CI configuration. Pin a release tag of `evo-catalogue-schemas`, the ref the example below checks out.
 2.  **Validate locally before shipping.** Check the pinned schemas:
 
     ```sh
-    git clone -b v0.1.13.3 https://github.com/foonerd/evo-catalogue-schemas /tmp/schemas
+    git clone https://github.com/foonerd/evo-catalogue-schemas /tmp/schemas
+    git -C /tmp/schemas checkout <release-tag>
     evo-plugin-tool catalogue validate-shelf-schema \
       --schemas-path=/tmp/schemas/schemas/org.evoframework
     ```
