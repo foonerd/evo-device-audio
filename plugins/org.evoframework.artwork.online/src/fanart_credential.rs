@@ -647,7 +647,9 @@ mod tests {
         assert!(!VALUE_NOT_TEXT.contains("stays"));
     }
 
-    #[tokio::test]
+    // set_default is thread-local. A multi-thread runtime can emit the
+    // warning on a worker that does not have this subscriber.
+    #[tokio::test(flavor = "current_thread")]
     async fn a_non_text_value_warns_that_it_is_not_text_and_clears_a_live_client(
     ) {
         let (seen, _guard) = capture_warnings();
@@ -668,7 +670,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    // set_default is thread-local. A multi-thread runtime can emit the
+    // warning on a worker that does not have this subscriber.
+    #[tokio::test(flavor = "current_thread")]
     async fn an_unreadable_vault_leaves_the_client_and_does_not_warn_not_text()
     {
         let (seen, _guard) = capture_warnings();
