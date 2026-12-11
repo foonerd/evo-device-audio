@@ -65,6 +65,7 @@ use evo_plugin_sdk::contract::{
     CustodyHandle, CustodyStateReporter, HealthStatus,
 };
 
+use crate::capture::{self, CaptureFailure, CaptureOutcome, CaptureRequest};
 use crate::mpd::{
     ConnectTimeouts, IdleSubsystem, MpdConnection, MpdEndpoint, MpdError,
     MpdSong, PlayState,
@@ -151,6 +152,18 @@ impl SupervisorHandle {
         .await
     }
 
+    /// Run a capture request. See [`SupervisorCommandSender::capture`].
+    pub(crate) async fn capture(
+        &self,
+        request: CaptureRequest,
+    ) -> Result<CaptureOutcome, PlaybackError> {
+        SupervisorCommandSender {
+            command_tx: self.command_tx.clone(),
+        }
+        .capture(request)
+        .await
+    }
+
     /// Return a cloneable command-side view of this handle.
     /// The returned [`SupervisorCommandSender`] can dispatch
     /// commands to the same supervisor but cannot initiate
@@ -228,6 +241,26 @@ impl SupervisorCommandSender {
         }
     }
 
+    /// Run a capture request on the supervisor's command
+    /// connection, serialised with every other command.
+    pub(crate) async fn capture(
+        &self,
+        request: CaptureRequest,
+    ) -> Result<CaptureOutcome, PlaybackError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.command_tx
+            .send(SupervisorMessage::Capture {
+                request,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| PlaybackError::Shutdown)?;
+        match reply_rx.await {
+            Ok(result) => result,
+            Err(_) => Err(PlaybackError::Shutdown),
+        }
+    }
+
     /// Read the live playback-state report. Drives a fresh
     /// MPD `status` + `currentsong` round-trip in the
     /// supervisor task and returns the resulting
@@ -270,6 +303,17 @@ impl SupervisorCommandSender {
     }
 }
 
+/// A queued capture is ended when nothing writes to it any more: its
+/// writer was the AirPlay receiver, and if that stops or crashes the player
+/// would play silence for good.
+#[derive(Clone)]
+pub(crate) struct CaptureWatch {
+    /// Says whether anything is writing to a capture's device.
+    pub(crate) probe: Arc<dyn capture::WriterProbe>,
+    /// How often a queued capture is checked for a writer.
+    pub(crate) every: Duration,
+}
+
 /// Open both connections, emit the initial state report, spawn
 /// both tasks, return the handle.
 ///
@@ -297,6 +341,9 @@ pub(crate) struct SupervisorSpawn {
     /// report an album mode, so every now-playing publisher
     /// reads it from here instead of guessing.
     pub(crate) shuffle: crate::album_shuffle::ShuffleModeCell,
+    /// Ends a capture that has lost its writer. `None` leaves captures to
+    /// their verbs and the sweep on player wakes.
+    pub(crate) capture_watch: Option<CaptureWatch>,
 }
 
 pub(crate) async fn spawn(
@@ -373,6 +420,23 @@ pub(crate) async fn spawn(
     )
     .await?;
 
+    // A capture left in the queue by a receiver that went away (a crash, a
+    // reboot with the queue kept by MPD) is not the playing item: take it out
+    // now rather than at some later player wake.
+    let mut watching_capture = false;
+    if io.capture_watch.is_some() {
+        if let Err(e) = capture::reap_all(&mut cmd_conn).await {
+            tracing::debug!(
+                plugin = PLUGIN_NAME,
+                error = %e,
+                "initial capture sweep failed"
+            );
+        } else {
+            watching_capture =
+                capture::present(&mut cmd_conn).await.unwrap_or(false);
+        }
+    }
+
     let (command_tx, command_rx) =
         mpsc::channel::<SupervisorMessage>(COMMAND_CHANNEL_CAPACITY);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -400,6 +464,9 @@ pub(crate) async fn spawn(
         muted: io.mute,
         shuffle_mode: io.shuffle,
         pre_mute_volume: initial_pre_mute_volume,
+        capture_watch: io.capture_watch,
+        watching_capture,
+        capture_misses: 0,
     };
     let task_handle =
         tokio::spawn(task_state.run(command_rx, shutdown_rx, idle_rx));
@@ -567,6 +634,14 @@ enum SupervisorMessage {
         cmd: PlaybackCommand,
         reply: oneshot::Sender<Result<(), PlaybackError>>,
     },
+    /// A capture request: put the capture in the queue and play it,
+    /// retag it, or take it out. Runs on the command connection, so
+    /// it is ordered with every other command and the idle-driven
+    /// sweep never sees a capture half made.
+    Capture {
+        request: CaptureRequest,
+        reply: oneshot::Sender<Result<CaptureOutcome, PlaybackError>>,
+    },
     /// One-shot query for the current playback state report.
     /// Fired by the warden's `get_now_playing` read verb. The
     /// supervisor builds a fresh `PlaybackStateReport` from a
@@ -712,9 +787,65 @@ struct SupervisorTask {
     /// pre-mute value was captured, e.g. unmute called on a
     /// session that started muted).
     pre_mute_volume: u8,
+    /// Ends a capture that has lost its writer, if wanted.
+    capture_watch: Option<CaptureWatch>,
+    /// Whether a capture is (or may be) queued, so the watch only asks the
+    /// player when there is something to watch.
+    watching_capture: bool,
+    /// Checks in a row that found a queued capture with no writer.
+    capture_misses: u32,
 }
 
 impl SupervisorTask {
+    /// One check of a queued capture: if nothing has been writing to it for
+    /// two checks running, end it.
+    async fn watch_capture(&mut self) {
+        let Some(watch) = self.capture_watch.clone() else {
+            return;
+        };
+        match capture::present(&mut self.cmd_conn).await {
+            Ok(false) => {
+                self.watching_capture = false;
+                self.capture_misses = 0;
+            }
+            Ok(true) => {
+                let unwritten = capture::sources()
+                    .iter()
+                    .any(|s| !watch.probe.has_writer(s));
+                if unwritten {
+                    self.capture_misses += 1;
+                } else {
+                    self.capture_misses = 0;
+                }
+                if self.capture_misses >= 2 {
+                    self.capture_misses = 0;
+                    match capture::end_unwritten(
+                        &mut self.cmd_conn,
+                        watch.probe.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(true) => tracing::info!(
+                            plugin = PLUGIN_NAME,
+                            "a capture lost its writer; ended it"
+                        ),
+                        Ok(false) => {}
+                        Err(e) => tracing::debug!(
+                            plugin = PLUGIN_NAME,
+                            error = %e,
+                            "ending an unwritten capture failed"
+                        ),
+                    }
+                }
+            }
+            Err(e) => tracing::debug!(
+                plugin = PLUGIN_NAME,
+                error = %e,
+                "capture watch could not read the queue"
+            ),
+        }
+    }
+
     /// The supervisor task body. Consumes `self` (the run is the
     /// whole life of the task) and the three channel receivers,
     /// and loops until shutdown or one of the channels closes.
@@ -733,6 +864,13 @@ impl SupervisorTask {
             "playback supervisor task started"
         );
 
+        let mut capture_tick = tokio::time::interval(
+            self.capture_watch
+                .as_ref()
+                .map_or(Duration::from_secs(3600), |w| w.every),
+        );
+        capture_tick
+            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 biased;
@@ -811,6 +949,38 @@ impl SupervisorTask {
                             ).await;
                             let _ = reply.send(result);
                         }
+                        Some(SupervisorMessage::Capture { request, reply }) => {
+                            let result = handle_capture(
+                                &request,
+                                &mut self.cmd_conn,
+                                &self.endpoint,
+                                self.timeouts,
+                            ).await;
+                            let ok = result.is_ok();
+                            if matches!(
+                                (&request, &result),
+                                (CaptureRequest::Play { .. }, Ok(_))
+                            ) {
+                                self.watching_capture = true;
+                                self.capture_misses = 0;
+                            }
+                            let _ = reply.send(result);
+                            if ok {
+                                emit_best_effort_report(
+                                    &mut self.cmd_conn,
+                                    &self.custody_handle,
+                                    self.reporter.as_ref(),
+                                    &self.subject_emitter,
+                                    &mut self.file_tracker,
+                                    self.music_directory.as_deref(),
+                                    IntentCells {
+                                        mute: &self.muted,
+                                        shuffle: &self.shuffle_mode,
+                                    }
+                                    .read(),
+                                ).await;
+                            }
+                        }
                         Some(SupervisorMessage::QueryState { reply }) => {
                             // Live MPD status + currentsong round-trip;
                             // build a PlaybackStateReport carrying the
@@ -841,6 +1011,11 @@ impl SupervisorTask {
                         }
                     }
                 }
+                _ = capture_tick.tick(),
+                    if self.watching_capture && self.capture_watch.is_some() =>
+                {
+                    self.watch_capture().await;
+                }
                 evt = idle_rx.recv() => {
                     match evt {
                         None | Some(IdleEvent::Exhausted) => {
@@ -862,6 +1037,27 @@ impl SupervisorTask {
                                 changed_count = changed.len(),
                                 "idle wake"
                             );
+                            // A capture lives only while it is the item
+                            // playing or paused. Whatever moved the player
+                            // off it — stop, another song, a cleared queue —
+                            // ends it here, so it is never left queued.
+                            if changed.iter().any(|s| {
+                                matches!(
+                                    s,
+                                    IdleSubsystem::Player
+                                        | IdleSubsystem::Playlist
+                                )
+                            }) {
+                                if let Err(e) =
+                                    capture::reap_all(&mut self.cmd_conn).await
+                                {
+                                    tracing::debug!(
+                                        plugin = PLUGIN_NAME,
+                                        error = %e,
+                                        "capture sweep failed"
+                                    );
+                                }
+                            }
                             emit_best_effort_report(
                                 &mut self.cmd_conn,
                                 &self.custody_handle,
@@ -891,6 +1087,15 @@ async fn handle_command(
     muted: &crate::mute_cell::MuteCell,
     pre_mute_volume: &mut u8,
 ) -> Result<(), PlaybackError> {
+    // A live capture has no timeline to seek along.
+    if matches!(
+        cmd,
+        PlaybackCommand::Seek(_) | PlaybackCommand::SeekRelative(_)
+    ) && matches!(capture::any_live(cmd_conn).await, Ok(true))
+    {
+        return Err(PlaybackError::CaptureNotSeekable);
+    }
+
     // First attempt on the current connection.
     match dispatch_command(cmd.clone(), cmd_conn, muted, pre_mute_volume).await
     {
@@ -922,6 +1127,37 @@ async fn handle_command(
     match dispatch_command(cmd, cmd_conn, muted, pre_mute_volume).await {
         Ok(()) => Ok(()),
         Err(e) => Err(classify_command_error(e)),
+    }
+}
+
+/// Run a capture request with the same try-then-reconnect-then-retry
+/// contract `handle_command` uses.
+async fn handle_capture(
+    request: &CaptureRequest,
+    cmd_conn: &mut MpdConnection,
+    endpoint: &MpdEndpoint,
+    timeouts: ConnectTimeouts,
+) -> Result<CaptureOutcome, PlaybackError> {
+    let first = match capture::run(cmd_conn, request).await {
+        Ok(out) => return Ok(out),
+        Err(CaptureFailure::Absent) => {
+            return Err(PlaybackError::CaptureAbsent)
+        }
+        Err(CaptureFailure::Mpd(e)) if !error_calls_for_reconnect(&e) => {
+            return Err(classify_command_error(e));
+        }
+        Err(CaptureFailure::Mpd(e)) => e,
+    };
+    tracing::debug!(
+        plugin = PLUGIN_NAME,
+        error = %first,
+        "capture request hit transient error; reconnecting"
+    );
+    reconnect_cmd_conn(cmd_conn, endpoint, timeouts).await?;
+    match capture::run(cmd_conn, request).await {
+        Ok(out) => Ok(out),
+        Err(CaptureFailure::Absent) => Err(PlaybackError::CaptureAbsent),
+        Err(CaptureFailure::Mpd(e)) => Err(classify_command_error(e)),
     }
 }
 
@@ -1570,6 +1806,127 @@ mod tests {
         assert_eq!(b.attempts_used(), RECONNECT_MAX_ATTEMPTS);
     }
 
+    // ----- seek of the current song -----
+
+    /// `handle_command` over a model MPD whose queue is `queue` and whose
+    /// player is `state` on `current`. Returns the outcome and every
+    /// command line the model was sent.
+    async fn seek_command(
+        queue: &[&str],
+        current: usize,
+        state: &'static str,
+        cmd: PlaybackCommand,
+    ) -> (Result<(), PlaybackError>, Vec<String>) {
+        use super::super::test_mock::FakeMpd;
+        let model = FakeMpd::new(queue);
+        {
+            let mut m = model.lock().unwrap();
+            m.start_at(current);
+            m.state = state;
+        }
+        let (endpoint, _task) =
+            spawn_mock_mpd(vec![ConnBehaviour::Model(model.clone())]).await;
+        let mut conn = MpdConnection::connect_with_timeouts(
+            endpoint.clone(),
+            short_timeouts(),
+        )
+        .await
+        .expect("connect to the model");
+        let muted = crate::mute_cell::MuteCell::new();
+        let mut pre_mute = 50u8;
+        let got = handle_command(
+            cmd,
+            &mut conn,
+            &endpoint,
+            short_timeouts(),
+            &muted,
+            &mut pre_mute,
+        )
+        .await;
+        let log = model.lock().unwrap().log.clone();
+        (got, log)
+    }
+
+    fn seekcurs(log: &[String]) -> Vec<&String> {
+        log.iter().filter(|l| l.starts_with("seekcur")).collect()
+    }
+
+    const FILES: [&str; 2] = ["a/1.flac", "b/2.flac"];
+
+    /// A file that is the current song seeks with `seekcur`, and a capture
+    /// that is only sitting in the queue, the Bluetooth one or the AirPlay
+    /// one or both, does not refuse it.
+    #[tokio::test]
+    async fn a_file_that_is_the_current_song_seeks_with_a_capture_elsewhere_in_the_queue(
+    ) {
+        let bt = capture::BLUETOOTH.uri;
+        let air = capture::AIRPLAY.uri;
+        for (label, queue) in [
+            ("no capture", vec![FILES[0], FILES[1]]),
+            ("bluetooth after", vec![FILES[0], FILES[1], bt]),
+            ("bluetooth before", vec![bt, FILES[0], FILES[1]]),
+            ("airplay after", vec![FILES[0], FILES[1], air]),
+            ("both after", vec![FILES[0], FILES[1], bt, air]),
+        ] {
+            let file_at = queue.iter().position(|u| *u == FILES[0]).unwrap();
+            for state in ["play", "pause"] {
+                let (got, log) = seek_command(
+                    &queue,
+                    file_at,
+                    state,
+                    PlaybackCommand::Seek(Duration::from_millis(5_000)),
+                )
+                .await;
+                assert!(got.is_ok(), "{label}/{state}: {got:?}");
+                assert_eq!(
+                    seekcurs(&log),
+                    vec![&"seekcur \"5.000\"".to_string()],
+                    "{label}/{state}: {log:?}"
+                );
+                let (got, log) = seek_command(
+                    &queue,
+                    file_at,
+                    state,
+                    PlaybackCommand::SeekRelative(-3_000),
+                )
+                .await;
+                assert!(got.is_ok(), "{label}/{state} delta: {got:?}");
+                assert_eq!(
+                    seekcurs(&log),
+                    vec![&"seekcur \"-3.000\"".to_string()],
+                    "{label}/{state} delta: {log:?}"
+                );
+            }
+        }
+    }
+
+    /// The refusal stays: a capture that IS the current song is a live
+    /// source and is not seeked, for a position and for a delta, and no
+    /// `seekcur` reaches MPD.
+    #[tokio::test]
+    async fn a_capture_that_is_the_current_song_is_not_seeked() {
+        for src in [capture::BLUETOOTH.uri, capture::AIRPLAY.uri] {
+            let queue = [FILES[0], FILES[1], src];
+            for state in ["play", "pause"] {
+                for cmd in [
+                    PlaybackCommand::Seek(Duration::from_millis(5_000)),
+                    PlaybackCommand::SeekRelative(5_000),
+                ] {
+                    let (got, log) =
+                        seek_command(&queue, 2, state, cmd.clone()).await;
+                    assert!(
+                        matches!(got, Err(PlaybackError::CaptureNotSeekable)),
+                        "{src}/{state}/{cmd:?}: {got:?}"
+                    );
+                    assert!(
+                        seekcurs(&log).is_empty(),
+                        "{src}/{state}/{cmd:?}: {log:?}"
+                    );
+                }
+            }
+        }
+    }
+
     // ----- integration tests -----
 
     /// Test helper: default-valued audio_protocol_settings_rx for
@@ -1625,6 +1982,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -1680,6 +2038,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -1718,6 +2077,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -1797,6 +2157,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -1866,6 +2227,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -1952,6 +2314,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2016,6 +2379,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2086,6 +2450,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle,
+                capture_watch: None,
             },
         )
         .await
@@ -2160,6 +2525,7 @@ mod tests {
                     music_directory: None,
                     mute: crate::mute_cell::MuteCell::new(),
                     shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                    capture_watch: None,
                 },
             )
             .await
@@ -2214,6 +2580,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2279,6 +2646,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2328,6 +2696,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2384,6 +2753,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2425,6 +2795,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2461,6 +2832,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2510,6 +2882,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2565,6 +2938,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2611,6 +2985,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -2675,6 +3050,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await

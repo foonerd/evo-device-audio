@@ -87,6 +87,7 @@ mod browse_recording_type;
 mod cache;
 mod cascade;
 mod config;
+mod credential_reread;
 mod enrichment;
 mod enrichment_cache;
 mod locale;
@@ -1347,13 +1348,21 @@ async fn resolve_credential_from_vault(
     }
 }
 
+/// Logged when the Last.fm key cannot be read from the vault at load. It
+/// says only that the read failed; it does not say the key is absent or the
+/// source disabled, because a failed read says nothing about the key.
+const LASTFM_LOAD_READ_FAILED: &str = "credential vault read failed for the \
+     Last.fm key; no Last.fm client is built at load and the legacy config \
+     key is not stored";
+
 /// Fetch the Last.fm API key. Precedence:
 ///   1. Framework credential vault under `LASTFM_VAULT_KEY`.
 ///   2. Legacy config file key (pre-substrate `lastfm.api_key_path`
-///      / `lastfm.api_key`). When the legacy value is present and
-///      the vault is populated, upsert the legacy value into the
-///      vault under `LASTFM_VAULT_KEY` and return it — one-shot
-///      migration.
+///      / `lastfm.api_key`), only when the vault has no row under
+///      `LASTFM_VAULT_KEY`. The legacy value is then upserted into the
+///      vault and returned — one-shot migration. A vault read that
+///      failed, or a row that is blank or not text, returns no key and
+///      stores nothing.
 ///   3. Absent — Last.fm-gated verbs return `not_configured`.
 async fn resolve_lastfm_api_key(
     vault: Option<
@@ -1363,18 +1372,26 @@ async fn resolve_lastfm_api_key(
 ) -> Option<String> {
     if let Some(handle) = vault {
         match handle.fetch(LASTFM_VAULT_KEY.to_string()).await {
+            // A row that holds text is the key. A blank or non-text row is
+            // a row that cannot be used: no client, and the legacy key is
+            // not stored over it.
             Ok(Some(bytes)) => {
-                if let Ok(s) = String::from_utf8(bytes) {
-                    return Some(s);
-                }
+                return match String::from_utf8(bytes) {
+                    Ok(s) if !s.trim().is_empty() => Some(s),
+                    _ => None,
+                };
             }
+            // No row: the one case that falls through to the legacy key.
             Ok(None) => {}
+            // A failed read says nothing about the key. Neither a client
+            // nor the legacy key is produced from it.
             Err(e) => {
                 tracing::warn!(
                     plugin = PLUGIN_NAME,
                     error = %e,
-                    "credential vault lastfm fetch failed"
+                    "{LASTFM_LOAD_READ_FAILED}"
                 );
+                return None;
             }
         }
     }
@@ -1505,76 +1522,133 @@ async fn credential_reactor(
     loop {
         match rx.recv().await {
             Ok(event) => {
+                // A delete by hash names no key: the framework cannot
+                // recover which of this plugin's keys went, so all three
+                // are read again (see `credential_reread`). Credential
+                // authority is re-applied below, as for every event.
+                if event.kind == CredentialChangeKind::Delete
+                    && event.changed_keys.is_empty()
+                {
+                    credential_reread::reconcile_after_unnamed_delete(
+                        &vault,
+                        &lastfm_slot,
+                        &discogs_slot,
+                        &genius_slot,
+                        &http,
+                        &config,
+                    )
+                    .await;
+                }
                 for key in &event.changed_keys {
                     match key.as_str() {
+                        // A named key is settled the way an unnamed delete
+                        // settles all three (see `credential_reread`): a
+                        // delete clears, and a put reads the key three ways
+                        // — a value installs a client, an absent, empty or
+                        // non-text key clears it, and a key that cannot be
+                        // read leaves the client as it was.
                         LASTFM_VAULT_KEY => {
-                            let new_client =
-                                match event.kind {
-                                    CredentialChangeKind::Delete => None,
-                                    CredentialChangeKind::Put => {
-                                        resolve_credential_from_vault(
-                                            Some(&vault),
-                                            LASTFM_VAULT_KEY,
-                                        )
-                                        .await
-                                        .map(|k| {
-                                            build_lastfm_client(
-                                                &http, &config, k,
-                                            )
-                                        })
-                                    }
-                                };
-                            *lastfm_slot.write().await = new_client;
-                            tracing::info!(
-                                plugin = PLUGIN_NAME,
-                                key = LASTFM_VAULT_KEY,
-                                kind = ?event.kind,
-                                "reactor: re-resolved Last.fm client"
-                            );
+                            let read = match event.kind {
+                                CredentialChangeKind::Delete => {
+                                    credential_reread::KeyRead::Absent
+                                }
+                                CredentialChangeKind::Put => {
+                                    credential_reread::read_key(
+                                        &vault,
+                                        LASTFM_VAULT_KEY,
+                                    )
+                                    .await
+                                }
+                            };
+                            let settled = match read {
+                                credential_reread::KeyRead::Present(k) => {
+                                    *lastfm_slot.write().await = Some(
+                                        build_lastfm_client(&http, &config, k),
+                                    );
+                                    true
+                                }
+                                credential_reread::KeyRead::Absent => {
+                                    *lastfm_slot.write().await = None;
+                                    true
+                                }
+                                credential_reread::KeyRead::Unreadable => false,
+                            };
+                            if settled {
+                                tracing::info!(
+                                    plugin = PLUGIN_NAME,
+                                    key = LASTFM_VAULT_KEY,
+                                    kind = ?event.kind,
+                                    "reactor: re-resolved Last.fm client"
+                                );
+                            }
                         }
                         DISCOGS_VAULT_KEY => {
-                            let new_client = match event.kind {
-                                CredentialChangeKind::Delete => None,
+                            let read = match event.kind {
+                                CredentialChangeKind::Delete => {
+                                    credential_reread::KeyRead::Absent
+                                }
                                 CredentialChangeKind::Put => {
-                                    resolve_credential_from_vault(
-                                        Some(&vault),
+                                    credential_reread::read_key(
+                                        &vault,
                                         DISCOGS_VAULT_KEY,
                                     )
                                     .await
-                                    .and_then(|t| {
-                                        build_discogs_client(&http, &config, t)
-                                    })
                                 }
                             };
-                            *discogs_slot.write().await = new_client;
-                            tracing::info!(
-                                plugin = PLUGIN_NAME,
-                                key = DISCOGS_VAULT_KEY,
-                                kind = ?event.kind,
-                                "reactor: re-resolved Discogs client"
-                            );
+                            let settled = match read {
+                                credential_reread::KeyRead::Present(t) => {
+                                    *discogs_slot.write().await =
+                                        build_discogs_client(&http, &config, t);
+                                    true
+                                }
+                                credential_reread::KeyRead::Absent => {
+                                    *discogs_slot.write().await = None;
+                                    true
+                                }
+                                credential_reread::KeyRead::Unreadable => false,
+                            };
+                            if settled {
+                                tracing::info!(
+                                    plugin = PLUGIN_NAME,
+                                    key = DISCOGS_VAULT_KEY,
+                                    kind = ?event.kind,
+                                    "reactor: re-resolved Discogs client"
+                                );
+                            }
                         }
                         GENIUS_VAULT_KEY => {
-                            let new_client = match event.kind {
-                                CredentialChangeKind::Delete => None,
+                            let read = match event.kind {
+                                CredentialChangeKind::Delete => {
+                                    credential_reread::KeyRead::Absent
+                                }
                                 CredentialChangeKind::Put => {
-                                    resolve_credential_from_vault(
-                                        Some(&vault),
+                                    credential_reread::read_key(
+                                        &vault,
                                         GENIUS_VAULT_KEY,
                                     )
                                     .await
-                                    .and_then(|t| {
-                                        build_genius_client(&http, &config, t)
-                                    })
                                 }
                             };
-                            *genius_slot.write().await = new_client;
-                            tracing::info!(
-                                plugin = PLUGIN_NAME,
-                                key = GENIUS_VAULT_KEY,
-                                kind = ?event.kind,
-                                "reactor: re-resolved Genius client"
-                            );
+                            let settled = match read {
+                                credential_reread::KeyRead::Present(t) => {
+                                    *genius_slot.write().await =
+                                        build_genius_client(&http, &config, t);
+                                    true
+                                }
+                                credential_reread::KeyRead::Absent => {
+                                    *genius_slot.write().await = None;
+                                    true
+                                }
+                                credential_reread::KeyRead::Unreadable => false,
+                            };
+                            if settled {
+                                tracing::info!(
+                                    plugin = PLUGIN_NAME,
+                                    key = GENIUS_VAULT_KEY,
+                                    kind = ?event.kind,
+                                    "reactor: re-resolved Genius client"
+                                );
+                            }
                         }
                         _other => {
                             // Event touched a key this plugin does
@@ -1790,5 +1864,162 @@ async fn online_provider_config_reactor(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lastfm_load_tests {
+    use super::*;
+    use evo_plugin_sdk::contract::context::{
+        CredentialChangeEvent, CredentialFetchFuture, CredentialListingsFuture,
+        CredentialMetadata, CredentialMutateFuture, CredentialRequestFuture,
+        CredentialVaultError, CredentialVaultHandle,
+    };
+    use std::sync::Mutex;
+    use tokio::sync::broadcast;
+
+    type Held = Result<Option<Vec<u8>>, CredentialVaultError>;
+
+    /// A vault holding one answer for the Last.fm key, recording every
+    /// store it is asked to make.
+    struct LoadVault {
+        held: Held,
+        stored: Mutex<Vec<(String, Vec<u8>)>>,
+        changes: broadcast::Sender<CredentialChangeEvent>,
+    }
+
+    impl LoadVault {
+        fn answering(held: Held) -> Arc<Self> {
+            Arc::new(Self {
+                held,
+                stored: Mutex::new(Vec::new()),
+                changes: broadcast::channel(4).0,
+            })
+        }
+        fn stores(&self) -> Vec<(String, Vec<u8>)> {
+            self.stored.lock().unwrap().clone()
+        }
+    }
+
+    impl CredentialVaultHandle for LoadVault {
+        fn fetch(&self, _key: String) -> CredentialFetchFuture<'_> {
+            let held = self.held.clone();
+            Box::pin(async move { held })
+        }
+        fn store(
+            &self,
+            key: String,
+            value: Vec<u8>,
+            _metadata: CredentialMetadata,
+        ) -> CredentialMutateFuture<'_> {
+            self.stored.lock().unwrap().push((key, value));
+            Box::pin(async { Ok(()) })
+        }
+        fn delete(&self, _key: String) -> CredentialMutateFuture<'_> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_keys(&self) -> CredentialListingsFuture<'_> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn request_from_operator(
+            &self,
+            _key: String,
+            _prompt_text: String,
+            _metadata: CredentialMetadata,
+        ) -> CredentialRequestFuture<'_> {
+            Box::pin(async {
+                Err(CredentialVaultError::PromptDeclined("test".into()))
+            })
+        }
+        fn subscribe_changes(
+            &self,
+        ) -> broadcast::Receiver<CredentialChangeEvent> {
+            self.changes.subscribe()
+        }
+    }
+
+    async fn resolve(
+        vault: &Arc<LoadVault>,
+        legacy: Option<&str>,
+    ) -> Option<String> {
+        let handle: Arc<dyn CredentialVaultHandle> = vault.clone();
+        resolve_lastfm_api_key(Some(&handle), legacy.map(str::to_string)).await
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_returns_no_key_and_does_not_store_the_legacy_key() {
+        let vault = LoadVault::answering(Err(
+            CredentialVaultError::Persistence("vault unavailable".into()),
+        ));
+        assert_eq!(resolve(&vault, Some("legacy-key")).await, None);
+        assert!(vault.stores().is_empty(), "stored: {:?}", vault.stores());
+    }
+
+    #[tokio::test]
+    async fn a_blank_row_returns_no_key_and_does_not_store_the_legacy_key() {
+        for blank in ["", "   ", "\n"] {
+            let vault =
+                LoadVault::answering(Ok(Some(blank.as_bytes().to_vec())));
+            assert_eq!(
+                resolve(&vault, Some("legacy-key")).await,
+                None,
+                "{blank:?}"
+            );
+            assert!(vault.stores().is_empty(), "{blank:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_non_text_row_returns_no_key_and_does_not_store_the_legacy_key() {
+        let vault = LoadVault::answering(Ok(Some(vec![0xff, 0xfe, 0xfd])));
+        assert_eq!(resolve(&vault, Some("legacy-key")).await, None);
+        assert!(vault.stores().is_empty(), "stored: {:?}", vault.stores());
+    }
+
+    #[tokio::test]
+    async fn an_absent_row_still_migrates_the_legacy_key() {
+        let vault = LoadVault::answering(Ok(None));
+        assert_eq!(
+            resolve(&vault, Some("legacy-key")).await,
+            Some("legacy-key".to_string())
+        );
+        assert_eq!(
+            vault.stores(),
+            vec![(LASTFM_VAULT_KEY.to_string(), b"legacy-key".to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_absent_row_and_no_legacy_key_is_no_key() {
+        let vault = LoadVault::answering(Ok(None));
+        assert_eq!(resolve(&vault, None).await, None);
+        assert!(vault.stores().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_value_is_returned_and_nothing_is_stored() {
+        let vault = LoadVault::answering(Ok(Some(b"real-key".to_vec())));
+        assert_eq!(
+            resolve(&vault, Some("legacy-key")).await,
+            Some("real-key".to_string())
+        );
+        assert!(vault.stores().is_empty(), "stored: {:?}", vault.stores());
+    }
+
+    #[tokio::test]
+    async fn no_vault_still_returns_the_legacy_key() {
+        assert_eq!(
+            resolve_lastfm_api_key(None, Some("legacy-key".into())).await,
+            Some("legacy-key".to_string())
+        );
+        assert_eq!(resolve_lastfm_api_key(None, None).await, None);
+    }
+
+    #[test]
+    fn the_failed_fetch_warning_does_not_say_the_key_is_gone_or_disabled() {
+        assert!(LASTFM_LOAD_READ_FAILED.contains("read failed"));
+        assert!(!LASTFM_LOAD_READ_FAILED.contains("absent"));
+        assert!(!LASTFM_LOAD_READ_FAILED.contains("disabled"));
+        assert!(!LASTFM_LOAD_READ_FAILED.contains("no key"));
     }
 }

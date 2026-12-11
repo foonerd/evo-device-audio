@@ -710,19 +710,19 @@ The framework runtime does NOT consume the schemas at admission — the steward 
 
 **For audio reference plugin authors:**
 
-1.  **Reference the schemas repo by pinned version** in your plugin's CI configuration. Pin the `evo-catalogue-schemas` git tag matching the shelf shape you target (e.g., your plugin claims `org.evoframework.audio.delivery` shape v1; pin the schemas-repo tag that ships that shape).
-2.  **Validate locally before shipping.** Once evo-core a prior release ships:
+1.  **Reference the schemas repo by pinned version** in your plugin's CI configuration. Pin a release tag of `evo-catalogue-schemas`, the ref the example below checks out.
+2.  **Validate locally before shipping.** Check the pinned schemas:
 
     ```sh
-    git clone -b v<X.Y.Z> https://github.com/foonerd/evo-catalogue-schemas /tmp/schemas
-    evo-plugin-tool validate-shelf-schema \
-      --schemas-path=/tmp/schemas/schemas \
-      --plugin=path/to/your/plugin.toml
+    git clone https://github.com/foonerd/evo-catalogue-schemas /tmp/schemas
+    git -C /tmp/schemas checkout <release-tag>
+    evo-plugin-tool catalogue validate-shelf-schema \
+      --schemas-path=/tmp/schemas/schemas/org.evoframework
     ```
 
-3.  **Read the schemas as your code contract.** When implementing a plugin claiming `target.shelf = "audio.delivery"`, `target.shape = 1`, the schema TOML at `schemas/org.evoframework/audio/delivery.v1.toml` documents:
+3.  **Read the schemas as your code contract.** When implementing a plugin claiming `target.shelf = "audio.delivery"`, `target.shape = 2`, the schema TOML at `schemas/org.evoframework/audio/delivery.v2.toml` documents:
     - The request types your plugin's `handle_request` must accept.
-    - The payload shape (in-bytes / out-bytes layout) for each request type.
+    - Where a request names `payload_in` and `payload_out`, the value in this file is `tbd-review`. The other requests state their payload in their description.
     - The acceptance criteria your plugin must satisfy (testable behaviours).
 4.  **When a shelf shape needs to change**, open a PR against `foonerd/evo-catalogue-schemas` adding a new shape version (v2 alongside v1). Plugins targeting v1 keep working through the framework's `shape_supports` migration window. See the schemas repo's CONTRIBUTING.md for the review process.
 
@@ -734,14 +734,14 @@ The framework runtime does NOT consume the schemas at admission — the steward 
     - `/usr/share/evo-catalogue-schemas/` if present
     - Error with guidance to install a schemas package or pass `--schemas-path`
 
-2.  **Pin a specific schemas version** in your distribution's package manifest. Bumping the schemas pin is a deliberate distribution release decision, not an auto-update. The pinned version must be compatible with the evo-core version your distribution ships (the schemas repo's CHANGELOG.md documents per-version evo-core compatibility).
+2.  **Pin a specific schemas version** in your distribution's package manifest. Bumping the schemas pin is a deliberate distribution release decision, not an auto-update. The schemas changelog records the shelf changes under Unreleased, 0.1.0, and 0.0.0.
 3.  **Track schemas-repo releases independently of evo-core.** A schemas-repo patch release (new shelf added, new acceptance criterion) doesn't require an evo-core version bump; a schemas-repo minor release (new shape version) typically aligns with framework-tier feature work the audio reference is shipping anyway.
 
 **Distribution-specific shelves do NOT belong in `foonerd/evo-catalogue-schemas`.** Vendor distributions adopting the audio reference can author their own schemas under their own namespace (`com.<vendor>.*`) and publish them in their own schemas repository. The brand-neutral repo hosts contracts shared across the audio reference and any distribution adopting it.
 
 **Validation tooling on the audio reference's CI:**
 
-Once `evo-plugin-tool validate-shelf-schema` ships in a framework release, the audio reference's CI workflow adds a step that validates each plugin's manifest against the pinned schemas-repo version. The check runs on every PR and gates merge.
+`evo-plugin-tool catalogue validate-shelf-schema` checks every per-shelf schema file under a schemas directory and exits non-zero when any file fails. It checks the schema files, not a plugin's manifest.
 
 ## Cross-compiling for the target hardware
 

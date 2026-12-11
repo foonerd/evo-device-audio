@@ -110,14 +110,19 @@ mod album_shuffle;
 mod artwork_hash;
 mod asound_watcher;
 mod availability;
+mod capture;
+mod capture_art;
+mod capture_progress;
 mod config;
 mod disposition_emitter;
+mod dlna_index;
 mod envelope_subscriber;
 mod favourites;
 mod forgotten_tracks;
 mod gone_curation;
 mod household_door;
 mod idle_observer;
+mod keep_playing;
 mod last_queue;
 mod library;
 mod library_triage;
@@ -143,6 +148,7 @@ mod skip_traversal;
 mod source_probe;
 mod source_registry;
 mod sticker_reconciler;
+mod stream_tags;
 mod suggest;
 mod usb_claim;
 mod works;
@@ -260,6 +266,10 @@ const SOURCE_REQUEST_TYPES: &[&str] = &[
     "set_consume",
     "get_now_playing",
     "get_stream_format",
+    "play_capture",
+    "set_capture_tags",
+    "set_capture_progress",
+    "end_capture",
     // audio.queue.v1 shelf verbs
     "queue.get_queue",
     "queue.enqueue",
@@ -448,6 +458,11 @@ pub struct MpdPlaybackPlugin {
     /// `Plugin::load` refuses loudly when it is `None`.
     audio_routing: Option<Arc<dyn AudioRouting>>,
     custodies: HashMap<String, TrackedCustody>,
+    /// How the plugin learns whether anything is writing to a
+    /// capture's device. The system's `/proc/asound`; tests swap it.
+    capture_probe: Arc<dyn capture::WriterProbe>,
+    /// How often a queued capture is checked for a writer.
+    capture_watch_every: Duration,
     /// Cumulative count of custodies accepted since construction.
     /// Does not decrement on release.
     custodies_taken: u64,
@@ -481,11 +496,11 @@ pub struct MpdPlaybackPlugin {
     /// operator has taken custody yet.
     ambient_observer: Option<playback_supervisor::AmbientObserverHandle>,
     /// `/etc/asound.d/` composition-change watcher. Spawned at
-    /// plugin load; on every observed change dispatches a
-    /// `CycleOutput` to the currently-active custody's
-    /// supervisor so MPD reopens its ALSA handle against the
-    /// post-change drop-in stack. `None` before first load and
-    /// after `Plugin::unload`.
+    /// plugin load; on every observed change restarts MPD
+    /// through the plugin's restarter (resuming playback if it
+    /// was playing) so MPD loads the post-change drop-in
+    /// stack. `None` before first load and after
+    /// `Plugin::unload`.
     asound_watcher: Option<asound_watcher::AsoundWatcherHandle>,
     /// Test-tone in-flight gate. Set true at the entry of
     /// `emit_test_tone` and cleared by the background restore
@@ -744,6 +759,8 @@ impl MpdPlaybackPlugin {
             subject_emitter: None,
             audio_routing: None,
             custodies: HashMap::new(),
+            capture_probe: Arc::new(capture::ProcWriterProbe::system()),
+            capture_watch_every: Duration::from_secs(2),
             custodies_taken: 0,
             active_command_sender: Arc::new(tokio::sync::Mutex::new(None)),
             envelope_subscriber: None,
@@ -981,6 +998,9 @@ impl MpdPlaybackPlugin {
             .expect("reactor populated")
             .endpoints_rx
             .clone();
+        // Before the worker subscribes, so it starts from the operator's
+        // last-applied mixer and not from the default.
+        seed_mixer_from_fragment(&self.fragment_path, &self.mixer_config_tx);
         let mixer_rx = self.mixer_config_tx.subscribe();
         let (status_tx, status_rx) = watch::channel(FragmentWorkerStatus::Idle);
         let shutdown = Arc::new(Notify::new());
@@ -1926,6 +1946,34 @@ async fn apply_fragment_cycle(
 ///
 /// Isolated from `apply_fragment_cycle` so the dedupe rule is
 /// unit-testable without a filesystem or a restarter mock.
+/// Start the mixer channel from the fragment already on disk.
+///
+/// The channel is seeded with `MixerConfig::Software` before the
+/// operator's options have been read. A fragment worker that rendered
+/// from that default wrote a software mixer over the operator's
+/// hardware one and restarted MPD, then wrote the hardware one back a
+/// second later and restarted it again: two restarts at every boot to
+/// end where it began. The fragment on disk is what the options last
+/// produced, so the worker starts from it, finds nothing to change,
+/// and leaves MPD alone; the options subscriber then confirms the same
+/// value, or corrects it once when the operator has changed it since.
+///
+/// An unreadable or unparseable fragment seeds nothing, and the
+/// default stands, as before. Returns whether the channel was seeded.
+fn seed_mixer_from_fragment(
+    path: &std::path::Path,
+    tx: &watch::Sender<MixerConfig>,
+) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Some(cfg) = mpd_fragment::mixer_config_from_fragment(&text) else {
+        return false;
+    };
+    tx.send_replace(cfg);
+    true
+}
+
 /// Publish a mixer config only when it differs from the one
 /// already on the channel. Returns `true` when subscribers were
 /// notified.
@@ -2222,6 +2270,12 @@ fn playback_error_to_plugin_error(e: PlaybackError) -> PluginError {
         PlaybackError::Shutdown => PluginError::Permanent(
             "playback supervisor is shut down".to_string(),
         ),
+        PlaybackError::CaptureAbsent => {
+            PluginError::Transient("capture_absent".to_string())
+        }
+        PlaybackError::CaptureNotSeekable => PluginError::Permanent(
+            "a live capture cannot be seeked".to_string(),
+        ),
     }
 }
 
@@ -2363,7 +2417,16 @@ impl Plugin for MpdPlaybackPlugin {
                 rationale = %auto.rationale(),
                 "MPD restart strategy resolved"
             );
-            self.restarter = auto.clone() as Arc<dyn MpdRestarter>;
+            // Every restart this plugin starts, the fragment worker's
+            // and the asound watcher's alike, goes through one gate
+            // and plays a playing player again afterwards.
+            self.restarter = Arc::new(keep_playing::PlayKeepingRestarter::new(
+                auto.clone() as Arc<dyn MpdRestarter>,
+                keep_playing::DirectMpd::new(
+                    self.endpoint.clone(),
+                    self.timeouts,
+                ),
+            ));
             self.auto_restarter = Some(auto.clone());
 
             // Spawn the PPAG capabilities-watch reactor when
@@ -2455,6 +2518,11 @@ impl Plugin for MpdPlaybackPlugin {
                      source-format probe disarmed — source_codec still surfaces"
                 );
             }
+            // The shuffle mode the operator last chose is kept in
+            // the state directory beside the queue it ordered, so
+            // the report agrees with the queue after a restart.
+            self.shuffle
+                .attach_store(ctx.state_dir.join("shuffle-mode.toml"));
             // The play history lives in the plugin's state
             // directory and survives a restart. The observer
             // records into it; the library's two history reads
@@ -2589,17 +2657,16 @@ impl Plugin for MpdPlaybackPlugin {
 
             // Spawn the /etc/asound.d/ composition-change
             // watcher. On every detected change the watcher
-            // dispatches a CycleOutput to the active custody's
-            // supervisor, which sends disableoutput 0 +
-            // enableoutput 0 over the MPD wire protocol so
-            // MPD drops and reopens its snd_pcm_t against the
-            // post-change drop-in stack. This is how the
-            // playback warden adapts to multi-room source-mode
-            // engage / disengage without a systemd bounce or a
-            // fragment rewrite.
-            self.asound_watcher = Some(asound_watcher::spawn(Arc::clone(
-                &self.active_command_sender,
-            )));
+            // restarts MPD through the plugin's restarter (a
+            // running MPD keeps the ALSA configuration it
+            // started with, and reopening its output does not
+            // reload it), then resumes playback if the player
+            // was playing. The output cycle is the fallback
+            // when the restart is unavailable.
+            self.asound_watcher = Some(asound_watcher::spawn(
+                Arc::clone(&self.active_command_sender),
+                Arc::clone(&self.restarter),
+            ));
 
             // Initialise the shelf integration: source
             // registry + sticker reconciler + four shelf
@@ -2912,6 +2979,10 @@ impl Warden for MpdPlaybackPlugin {
                         ),
                     mute: self.mute.clone(),
                     shuffle: self.shuffle.clone(),
+                    capture_watch: Some(playback_supervisor::CaptureWatch {
+                        probe: self.capture_probe.clone(),
+                        every: self.capture_watch_every,
+                    }),
                 },
             )
             .await
@@ -3141,6 +3212,12 @@ impl Respondent for MpdPlaybackPlugin {
                 "set_consume" => self.handle_set_bool(req, "set_consume").await,
                 "get_now_playing" => self.handle_get_now_playing(req).await,
                 "get_stream_format" => self.handle_get_stream_format(req).await,
+                "play_capture" => self.handle_play_capture(req).await,
+                "set_capture_tags" => self.handle_set_capture_tags(req).await,
+                "set_capture_progress" => {
+                    self.handle_set_capture_progress(req).await
+                }
+                "end_capture" => self.handle_end_capture(req).await,
                 _ => {
                     // Shelf verbs (queue / playlist /
                     // favourites / library). The bundle's
@@ -3322,6 +3399,110 @@ impl MpdPlaybackPlugin {
             ))
         })?;
         Ok(Response::for_request(req, body))
+    }
+
+    /// Handle `play_capture`: put the named capture at the end of the
+    /// queue, tag it and play it. Refused while nothing writes to the
+    /// capture, so the verb cannot leave the player holding an empty
+    /// live source, and refused (`capture_busy`) while another capture is
+    /// being written, so two live sources never share the queue.
+    async fn handle_play_capture(
+        &self,
+        req: &Request,
+    ) -> Result<Response, PluginError> {
+        let payload: CapturePayload =
+            parse_versioned_payload(req, "play_capture")?;
+        let (source, tags) = payload.resolve("play_capture")?;
+        if !self.capture_probe.has_writer(&source) {
+            return Err(PluginError::Transient("capture_idle".to_string()));
+        }
+        // One capture at a time: a capture whose writer is open while
+        // another's is too would interleave two live sources in one queue.
+        // The caller that is refused leaves its stream unacquired and says so.
+        if let Some(other) = capture::sources()
+            .iter()
+            .find(|o| o.name != source.name && self.capture_probe.has_writer(o))
+        {
+            return Err(PluginError::Transient(format!(
+                "capture_busy: {} is playing",
+                other.name
+            )));
+        }
+        let supervisor = self.active_supervisor("play_capture")?;
+        let outcome = supervisor
+            .capture(capture::CaptureRequest::Play { source, tags })
+            .await
+            .map_err(playback_error_to_plugin_error)?;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "v": PAYLOAD_VERSION,
+            "ok": true,
+            "queue_id": outcome.queue_id,
+        }))
+        .map_err(|e| {
+            PluginError::Permanent(format!(
+                "play_capture response JSON encode failed: {e}"
+            ))
+        })?;
+        Ok(Response::for_request(req, body))
+    }
+
+    /// Handle `set_capture_tags`: replace the capture's tags with the
+    /// sender's latest statement.
+    async fn handle_set_capture_tags(
+        &self,
+        req: &Request,
+    ) -> Result<Response, PluginError> {
+        let payload: CapturePayload =
+            parse_versioned_payload(req, "set_capture_tags")?;
+        let (source, tags) = payload.resolve("set_capture_tags")?;
+        let supervisor = self.active_supervisor("set_capture_tags")?;
+        supervisor
+            .capture(capture::CaptureRequest::SetTags { source, tags })
+            .await
+            .map_err(playback_error_to_plugin_error)?;
+        encode_ok_flag(req)
+    }
+
+    /// Handle `set_capture_progress`: record how far into its track the
+    /// capture's sender says it is, and how long the track is. While the
+    /// capture is the current song, `get_now_playing` and the now_playing
+    /// subject carry those two numbers as `elapsed_ms` and `duration_ms`.
+    /// Refused as `capture_absent` when the capture is not in the queue.
+    async fn handle_set_capture_progress(
+        &self,
+        req: &Request,
+    ) -> Result<Response, PluginError> {
+        let payload: CaptureProgressPayload =
+            parse_versioned_payload(req, "set_capture_progress")?;
+        let (source, elapsed_ms, duration_ms) =
+            payload.resolve("set_capture_progress")?;
+        let supervisor = self.active_supervisor("set_capture_progress")?;
+        supervisor
+            .capture(capture::CaptureRequest::SetProgress {
+                source,
+                elapsed_ms,
+                duration_ms,
+            })
+            .await
+            .map_err(playback_error_to_plugin_error)?;
+        encode_ok_flag(req)
+    }
+
+    /// Handle `end_capture`: take the capture out of the queue.
+    /// Ending a capture that is not there succeeds.
+    async fn handle_end_capture(
+        &self,
+        req: &Request,
+    ) -> Result<Response, PluginError> {
+        let payload: CaptureNamePayload =
+            parse_versioned_payload(req, "end_capture")?;
+        let source = payload.resolve("end_capture")?;
+        let supervisor = self.active_supervisor("end_capture")?;
+        supervisor
+            .capture(capture::CaptureRequest::End { source })
+            .await
+            .map_err(playback_error_to_plugin_error)?;
+        encode_ok_flag(req)
     }
 
     /// Handle a `get_stream_format` source-verb request: read
@@ -3962,6 +4143,134 @@ where
 /// `v: u32` envelope field. Implemented mechanically.
 trait HasPayloadVersion {
     fn payload_version(&self) -> u32;
+}
+
+fn encode_ok_flag(req: &Request) -> Result<Response, PluginError> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "v": PAYLOAD_VERSION,
+        "ok": true,
+    }))
+    .map_err(|e| {
+        PluginError::Permanent(format!(
+            "{verb} response JSON encode failed: {e}",
+            verb = req.request_type
+        ))
+    })?;
+    Ok(Response::for_request(req, body))
+}
+
+/// The one thing a capture verb may name: a capture from the closed
+/// table. Nothing else is accepted, so a payload cannot carry a
+/// device, a URI or a path.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureNamePayload {
+    #[serde(default = "default_payload_version")]
+    v: u32,
+    capture: String,
+}
+
+impl HasPayloadVersion for CaptureNamePayload {
+    fn payload_version(&self) -> u32 {
+        self.v
+    }
+}
+
+impl CaptureNamePayload {
+    fn resolve(
+        &self,
+        verb: &str,
+    ) -> Result<capture::CaptureSource, PluginError> {
+        capture::resolve(&self.capture).ok_or_else(|| {
+            PluginError::Permanent(format!(
+                "{verb:?} names a capture this player does not have"
+            ))
+        })
+    }
+}
+
+/// A capture and the display tags it should carry.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapturePayload {
+    #[serde(default = "default_payload_version")]
+    v: u32,
+    capture: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    #[serde(default)]
+    album: Option<String>,
+    /// The content hash of a cover the sender supplied, already in the asset
+    /// cache.
+    #[serde(default)]
+    artwork_hash: Option<String>,
+}
+
+impl HasPayloadVersion for CapturePayload {
+    fn payload_version(&self) -> u32 {
+        self.v
+    }
+}
+
+impl CapturePayload {
+    fn resolve(
+        self,
+        verb: &str,
+    ) -> Result<(capture::CaptureSource, capture::CaptureTags), PluginError>
+    {
+        let source = capture::resolve(&self.capture).ok_or_else(|| {
+            PluginError::Permanent(format!(
+                "{verb:?} names a capture this player does not have"
+            ))
+        })?;
+        let tags =
+            capture::CaptureTags::checked(self.title, self.artist, self.album)
+                .and_then(|t| t.with_artwork_hash(self.artwork_hash))
+                .map_err(|why| {
+                    PluginError::Permanent(format!("{verb:?}: {why}"))
+                })?;
+        Ok((source, tags))
+    }
+}
+
+/// A capture and how far into its track its sender says it is.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureProgressPayload {
+    #[serde(default = "default_payload_version")]
+    v: u32,
+    capture: String,
+    elapsed_ms: u64,
+    duration_ms: u64,
+}
+
+impl HasPayloadVersion for CaptureProgressPayload {
+    fn payload_version(&self) -> u32 {
+        self.v
+    }
+}
+
+impl CaptureProgressPayload {
+    fn resolve(
+        self,
+        verb: &str,
+    ) -> Result<(capture::CaptureSource, u64, u64), PluginError> {
+        let source = capture::resolve(&self.capture).ok_or_else(|| {
+            PluginError::Permanent(format!(
+                "{verb:?} names a capture this player does not have"
+            ))
+        })?;
+        if self.duration_ms == 0
+            || self.duration_ms > capture_progress::DURATION_MAX_MS
+        {
+            return Err(PluginError::Permanent(format!(
+                "{verb:?}: duration_ms must be more than zero and at most seven days"
+            )));
+        }
+        Ok((source, self.elapsed_ms, self.duration_ms))
+    }
 }
 
 fn encode_simple_ok(req: &Request) -> Result<Response, PluginError> {
@@ -5155,11 +5464,13 @@ mod tests {
     #[tokio::test]
     async fn course_correct_maps_ack_to_permanent() {
         // Command-conn sequence (with audio-protocol-settings apply
-        // at session-init): 1 = crossfade, 2 = single, 3 = status,
-        // 4 = currentsong, 5 = play -> ACK.
+        // at session-init): 1 = crossfade, 2 = single, 3 = replay gain,
+        // 4 = status, 5 = currentsong, then one playlistfind per capture in
+        // the table for the start-up sweep and again for the presence check
+        // (two captures: 6 to 9), then play -> ACK.
         let (mut p, _mock) = loaded_plugin_with_mock(vec![
             ConnBehaviour::AckOnNth {
-                nth: 6,
+                nth: 6 + 2 * crate::capture::sources().len(),
                 code: 2,
                 message: "Bad song index".to_string(),
             },
@@ -6888,6 +7199,7 @@ mod tests {
                 music_directory: None,
                 mute: crate::mute_cell::MuteCell::new(),
                 shuffle: crate::album_shuffle::ShuffleModeCell::new(),
+                capture_watch: None,
             },
         )
         .await
@@ -6899,5 +7211,1377 @@ mod tests {
 
         drop(tx);
         handle.shutdown().await;
+    }
+
+    // ----- the worker starts from the fragment on disk ----------
+
+    fn hw() -> MixerConfig {
+        MixerConfig::Hardware {
+            mixer_device: "hw:CARD=DAC".to_string(),
+            mixer_control: "Digital".to_string(),
+        }
+    }
+
+    /// The channel starts from what the fragment on disk carries, so a
+    /// worker that renders at once renders what is already there and
+    /// the dedupe finds nothing to change.
+    #[test]
+    fn the_mixer_channel_starts_from_the_fragment_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mpd.conf");
+        let text = render_audio_output_fragment(
+            &WriteEndpoint {
+                kind: evo_plugin_sdk::contract::audio_routing::EndpointKind::AlsaPcm,
+                path: PathBuf::from("evo"),
+                format: evo_plugin_sdk::audio::AudioFormat::Pcm {
+                    codec: evo_plugin_sdk::audio::PcmCodec::PcmS16Le,
+                    rate_hz: 44_100,
+                    channels: 2,
+                },
+                buffer_frames: 0,
+            },
+            &hw(),
+        )
+        .unwrap();
+        std::fs::write(&path, &text).unwrap();
+        let (tx, rx) = watch::channel(MixerConfig::Software);
+        assert!(seed_mixer_from_fragment(&path, &tx));
+        assert_eq!(*rx.borrow(), hw());
+        // The options subscriber then confirms the same value: nothing
+        // to publish, so no render cycle wakes.
+        assert!(!publish_mixer_config_if_changed(&tx, hw()));
+    }
+
+    /// A missing, unreadable or unusable fragment seeds nothing.
+    #[test]
+    fn a_missing_or_unusable_fragment_leaves_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = watch::channel(MixerConfig::Software);
+        assert!(!seed_mixer_from_fragment(&dir.path().join("absent"), &tx));
+        let junk = dir.path().join("junk");
+        std::fs::write(&junk, "not a fragment").unwrap();
+        assert!(!seed_mixer_from_fragment(&junk, &tx));
+        assert_eq!(*rx.borrow(), MixerConfig::Software);
+    }
+
+    /// The first cycle from the seed is a no-op against the file it
+    /// came from: nothing is written and MPD is not restarted.
+    #[tokio::test]
+    async fn the_first_cycle_from_the_seed_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mpd.conf");
+        let ep = WriteEndpoint {
+            kind:
+                evo_plugin_sdk::contract::audio_routing::EndpointKind::AlsaPcm,
+            path: PathBuf::from("evo"),
+            format: evo_plugin_sdk::audio::AudioFormat::Pcm {
+                codec: evo_plugin_sdk::audio::PcmCodec::PcmS16Le,
+                rate_hz: 44_100,
+                channels: 2,
+            },
+            buffer_frames: 0,
+        };
+        std::fs::write(
+            &path,
+            render_audio_output_fragment(&ep, &hw()).unwrap(),
+        )
+        .unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let (tx, rx) = watch::channel(MixerConfig::Software);
+        seed_mixer_from_fragment(&path, &tx);
+        let restarter = crate::mpd_restart::NoOpRestarter::new();
+        let status =
+            apply_fragment_cycle(&ep, &rx.borrow().clone(), &path, &restarter)
+                .await;
+        assert_eq!(status, FragmentWorkerStatus::Idle);
+        assert_eq!(restarter.call_count(), 0, "MPD is not restarted");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            before
+        );
+    }
+
+    // ===== capture verbs =====
+
+    use crate::playback_supervisor::test_mock::FakeMpd;
+
+    /// A probe that says whether anything is writing to the AirPlay capture,
+    /// as a test sets it. No other capture has a writer.
+    struct SwitchProbe(Arc<std::sync::atomic::AtomicBool>);
+
+    impl crate::capture::WriterProbe for SwitchProbe {
+        fn has_writer(&self, s: &crate::capture::CaptureSource) -> bool {
+            s.name == "airplay"
+                && self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A probe with one switch per capture, as a test sets them.
+    struct EachProbe(std::sync::Mutex<std::collections::HashSet<&'static str>>);
+
+    impl EachProbe {
+        fn with(writers: &[&'static str]) -> Arc<Self> {
+            Arc::new(Self(std::sync::Mutex::new(
+                writers.iter().copied().collect(),
+            )))
+        }
+        fn set(&self, name: &'static str, open: bool) {
+            let mut w = self.0.lock().unwrap();
+            if open {
+                w.insert(name);
+            } else {
+                w.remove(name);
+            }
+        }
+    }
+
+    impl crate::capture::WriterProbe for EachProbe {
+        fn has_writer(&self, s: &crate::capture::CaptureSource) -> bool {
+            self.0.lock().unwrap().contains(s.name)
+        }
+    }
+
+    const MUSIC: [&str; 4] = ["a/1.flac", "b/2.flac", "c/3.flac", "d/4.flac"];
+
+    struct CaptureRig {
+        plugin: MpdPlaybackPlugin,
+        handle: CustodyHandle,
+        model: Arc<std::sync::Mutex<FakeMpd>>,
+        writer: Arc<std::sync::atomic::AtomicBool>,
+        _mock: tokio::task::JoinHandle<()>,
+        /// One capture rig at a time: what a capture's sender says of its
+        /// track is one statement for the whole process, and a capture
+        /// played or ended in a parallel test would drop it.
+        _serial: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl CaptureRig {
+        async fn new(writer_present: bool) -> Self {
+            Self::with_queue(&MUSIC, writer_present).await
+        }
+
+        /// A rig whose capture watch and verbs both see `probe`, which must
+        /// be in place before custody is taken: the watch keeps what it was
+        /// given then.
+        async fn with_probe(
+            probe: Arc<dyn crate::capture::WriterProbe>,
+        ) -> Self {
+            Self::build(&MUSIC, false, Some(probe), None).await
+        }
+
+        /// A rig whose now_playing publications are kept for the test to
+        /// read, as the glass receives them.
+        async fn publishing(
+            probe: Arc<dyn crate::capture::WriterProbe>,
+        ) -> (Self, Arc<crate::playback_supervisor::test_mock::CapturingSubjectAnnouncer>)
+        {
+            let (subjects, _relations, emitter) = capturing_emitter();
+            let rig =
+                Self::build(&MUSIC, false, Some(probe), Some(emitter)).await;
+            (rig, subjects)
+        }
+
+        async fn with_queue(queue: &[&str], writer_present: bool) -> Self {
+            Self::build(queue, writer_present, None, None).await
+        }
+
+        async fn build(
+            queue: &[&str],
+            writer_present: bool,
+            probe: Option<Arc<dyn crate::capture::WriterProbe>>,
+            emitter: Option<SubjectEmitter>,
+        ) -> Self {
+            let serial = crate::capture_progress::TEST_LOCK.lock().await;
+            crate::capture_progress::clear();
+            crate::capture_art::clear();
+            let model = FakeMpd::new(queue);
+            let (mut plugin, mock) = loaded_plugin_with_mock(vec![
+                F4Conn::Model(model.clone()),
+                F4Conn::Model(model.clone()),
+            ])
+            .await;
+            let writer =
+                Arc::new(std::sync::atomic::AtomicBool::new(writer_present));
+            if let Some(emitter) = emitter {
+                plugin.subject_emitter = Some(emitter);
+            }
+            plugin.capture_probe =
+                probe.unwrap_or_else(|| Arc::new(SwitchProbe(writer.clone())));
+            plugin.capture_watch_every = std::time::Duration::from_millis(30);
+            let reporter: Arc<dyn CustodyStateReporter> =
+                Arc::new(CapturingReporter::default());
+            let handle =
+                plugin.take_custody(assignment(reporter, 7)).await.unwrap();
+            Self {
+                plugin,
+                handle,
+                model,
+                writer,
+                _mock: mock,
+                _serial: serial,
+            }
+        }
+
+        async fn call(
+            &self,
+            verb: &str,
+            payload: Value,
+        ) -> Result<Value, PluginError> {
+            let resp = self
+                .plugin
+                .handle_request(&source_request(verb, payload))
+                .await?;
+            Ok(serde_json::from_slice(&resp.payload).unwrap())
+        }
+
+        fn uris(&self) -> Vec<String> {
+            self.model.lock().unwrap().uris()
+        }
+
+        fn music() -> Vec<String> {
+            MUSIC.map(String::from).to_vec()
+        }
+
+        async fn until(
+            &self,
+            what: &str,
+            mut ok: impl FnMut(&FakeMpd) -> bool,
+        ) {
+            for _ in 0..200 {
+                if ok(&self.model.lock().unwrap()) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("never happened: {what}");
+        }
+
+        async fn release(mut self) {
+            self.plugin.release_custody(self.handle).await.unwrap();
+        }
+    }
+
+    fn mutated(model: &Arc<std::sync::Mutex<FakeMpd>>) -> bool {
+        model.lock().unwrap().log.iter().any(|c| {
+            ["addid", "addtagid", "cleartagid", "playid", "deleteid"]
+                .iter()
+                .any(|w| c.starts_with(w))
+        })
+    }
+
+    #[tokio::test]
+    async fn play_capture_is_refused_while_nothing_writes() {
+        let rig = CaptureRig::new(false).await;
+        let err = rig
+            .call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Transient(why) if why == "capture_idle"),
+            "{err:?}"
+        );
+        assert_eq!(rig.uris(), CaptureRig::music());
+        assert!(!mutated(&rig.model), "an empty capture is never queued");
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn play_capture_queues_tags_and_plays_it() {
+        let rig = CaptureRig::new(true).await;
+        let body = rig
+            .call(
+                "play_capture",
+                json!({ "v": 1, "capture": "airplay",
+                        "title": "Song", "artist": "Band", "album": "Disc" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body["v"], 1);
+        assert_eq!(body["ok"], true);
+        let id = body["queue_id"].as_u64().expect("queue_id");
+        {
+            let m = rig.model.lock().unwrap();
+            let last = m.queue.last().unwrap();
+            assert_eq!(last.uri, crate::capture::AIRPLAY.uri);
+            assert_eq!(u64::from(last.id), id);
+            assert_eq!(m.state, "play");
+            assert_eq!(m.current, Some(MUSIC.len()));
+            assert_eq!(m.queue.len(), MUSIC.len() + 1);
+        }
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn the_bluetooth_capture_plays_through_the_same_verbs() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        let body = rig
+            .call(
+                "play_capture",
+                json!({ "v": 1, "capture": "bluetooth",
+                        "title": "Bluetooth", "artist": "A phone" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(body["ok"], true);
+        {
+            let m = rig.model.lock().unwrap();
+            let last = m.queue.last().unwrap();
+            assert_eq!(last.uri, crate::capture::BLUETOOTH.uri);
+            assert_eq!(m.queue.len(), MUSIC.len() + 1);
+        }
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "bluetooth", "title": "Next" }),
+        )
+        .await
+        .unwrap();
+        rig.call("end_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        assert_eq!(rig.uris(), CaptureRig::music());
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn one_capture_at_a_time_the_second_is_refused_and_nothing_moves() {
+        for (first, second) in
+            [("airplay", "bluetooth"), ("bluetooth", "airplay")]
+        {
+            let probe = EachProbe::with(&[first]);
+            let rig = CaptureRig::with_probe(probe.clone()).await;
+            rig.call("play_capture", json!({ "v": 1, "capture": first }))
+                .await
+                .unwrap();
+            let queue = rig.uris();
+            // the other receiver has opened its own device and asks to play
+            probe.set(second, true);
+            let err = rig
+                .call("play_capture", json!({ "v": 1, "capture": second }))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, PluginError::Transient(why) if why.starts_with("capture_busy")),
+                "{first} then {second}: {err:?}"
+            );
+            assert_eq!(rig.uris(), queue, "the running capture is undisturbed");
+            // tags and ending are never refused for being busy
+            rig.call(
+                "set_capture_tags",
+                json!({ "v": 1, "capture": first, "title": "t" }),
+            )
+            .await
+            .unwrap();
+            // when the first goes, the second is accepted
+            probe.set(first, false);
+            rig.call("end_capture", json!({ "v": 1, "capture": first }))
+                .await
+                .unwrap();
+            rig.call("play_capture", json!({ "v": 1, "capture": second }))
+                .await
+                .expect("the second plays once the first has gone");
+            rig.release().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_capture_may_restate_itself_while_it_is_the_only_one_written() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        for title in ["one", "two"] {
+            rig.call(
+                "play_capture",
+                json!({ "v": 1, "capture": "bluetooth", "title": title }),
+            )
+            .await
+            .expect("its own writer is not another capture");
+        }
+        assert_eq!(rig.uris().len(), MUSIC.len() + 1, "still one capture item");
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_busy_refusal_never_masks_idle_and_never_touches_the_queue() {
+        // nothing writes to Bluetooth, AirPlay does: Bluetooth is idle, not busy
+        let rig = CaptureRig::with_probe(EachProbe::with(&["airplay"])).await;
+        let err = rig
+            .call("play_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Transient(why) if why == "capture_idle"),
+            "{err:?}"
+        );
+        assert!(!mutated(&rig.model));
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_written_capture_is_not_ended_because_the_other_has_no_writer() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        rig.model.lock().unwrap().repeat = true;
+        rig.call("play_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        // several watch periods: AirPlay has no writer and no item; Bluetooth
+        // has both, and must stay
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(rig.uris().len(), MUSIC.len() + 1, "the live capture stays");
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn the_capture_verbs_take_a_name_from_the_table_and_nothing_else() {
+        let rig = CaptureRig::new(true).await;
+        let bad = [
+            json!({ "v": 1, "capture": "other" }),
+            json!({ "v": 1, "capture": "" }),
+            json!({ "v": 1, "capture": "hw:Loopback,1,4" }),
+            json!({ "v": 1, "capture": "alsa://hw:Loopback,1,4" }),
+            json!({ "v": 1, "capture": "airplay", "device": "hw:0,0" }),
+            json!({ "v": 1, "capture": "airplay", "uri": "alsa://hw:0,0" }),
+            json!({ "v": 1, "capture": "airplay", "path": "/etc/passwd" }),
+            json!({ "v": 1, "uri": "alsa://hw:Loopback,1,4" }),
+            json!({ "v": 2, "capture": "airplay" }),
+        ];
+        for verb in ["play_capture", "set_capture_tags", "end_capture"] {
+            for payload in &bad {
+                let err = rig.call(verb, payload.clone()).await.unwrap_err();
+                assert!(
+                    matches!(err, PluginError::Permanent(_)),
+                    "{verb} {payload}: {err:?}"
+                );
+            }
+        }
+        for payload in [
+            json!({ "v": 1, "capture": "airplay", "title": "x".repeat(257) }),
+            json!({ "v": 1, "capture": "airplay", "title": "a\nb" }),
+        ] {
+            for verb in ["play_capture", "set_capture_tags"] {
+                let err = rig.call(verb, payload.clone()).await.unwrap_err();
+                assert!(matches!(err, PluginError::Permanent(_)), "{verb}");
+            }
+        }
+        assert!(!mutated(&rig.model), "a refused request reaches nothing");
+        assert_eq!(rig.uris(), CaptureRig::music());
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn play_now_still_refuses_a_capture_uri() {
+        let rig = CaptureRig::new(true).await;
+        for uri in ["alsa://hw:Loopback,1,4?format=44100:16:2", "alsa://hw:0,0"]
+        {
+            let err = rig
+                .call("play_now", json!({ "v": 1, "uri": uri }))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PluginError::Permanent(_)), "{uri}: {err:?}");
+        }
+        assert!(!mutated(&rig.model));
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_session_leaves_the_queue_as_it_found_it() {
+        let rig = CaptureRig::new(true).await;
+        rig.model.lock().unwrap().start_at(2);
+        let before = rig.uris();
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "title": "One" }),
+        )
+        .await
+        .unwrap();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "Two" }),
+        )
+        .await
+        .unwrap();
+        rig.call("end_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        {
+            let m = rig.model.lock().unwrap();
+            assert_eq!(m.uris(), before, "the queue is as it was");
+            assert!(
+                m.log.iter().all(|c| c != "clear"
+                    && !c.starts_with("moveid")
+                    && !c.starts_with("add ")),
+                "a session never clears, reorders or adds music: {:?}",
+                m.log
+            );
+            assert_eq!(m.state, "stop", "nothing starts in its place");
+        }
+        rig.release().await;
+    }
+
+    /// With `repeat` on, deleting the last song the player is on would
+    /// wrap round to the first one. Ending a session must not start
+    /// the operator's music.
+    #[tokio::test]
+    async fn ending_a_session_with_repeat_on_does_not_start_the_music() {
+        let rig = CaptureRig::new(true).await;
+        rig.model.lock().unwrap().repeat = true;
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        rig.call("end_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        {
+            let m = rig.model.lock().unwrap();
+            assert_eq!(m.uris(), CaptureRig::music());
+            assert_eq!(m.state, "stop", "the music does not start by itself");
+        }
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn set_capture_tags_without_a_capture_is_capture_absent() {
+        let rig = CaptureRig::new(true).await;
+        let err = rig
+            .call(
+                "set_capture_tags",
+                json!({ "v": 1, "capture": "airplay", "title": "x" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, PluginError::Transient(why) if why == "capture_absent"),
+            "{err:?}"
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn ending_a_capture_that_is_not_there_succeeds() {
+        let rig = CaptureRig::new(true).await;
+        let body = rig
+            .call("end_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        assert_eq!(body["ok"], true);
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_capture_ends_when_the_operator_stops_the_player() {
+        let rig = CaptureRig::new(true).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        rig.call("stop", json!({ "v": 1 })).await.unwrap();
+        rig.until("the capture is taken out", |m| {
+            m.uris() == CaptureRig::music()
+        })
+        .await;
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_capture_ends_when_the_player_moves_to_another_song() {
+        let rig = CaptureRig::new(true).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        // Something other than this plugin moved the player.
+        {
+            let mut m = rig.model.lock().unwrap();
+            m.start_at(1);
+            m.version.send_modify(|v| *v += 1);
+        }
+        rig.until("the capture is taken out", |m| {
+            m.uris() == CaptureRig::music()
+        })
+        .await;
+        assert_eq!(
+            rig.model.lock().unwrap().state,
+            "play",
+            "the song the operator chose plays on"
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_paused_capture_is_kept() {
+        let rig = CaptureRig::new(true).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        rig.call("pause", json!({ "v": 1 })).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(rig.uris().len(), MUSIC.len() + 1, "pause is not the end");
+        assert_eq!(rig.model.lock().unwrap().state, "pause");
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_live_capture_cannot_be_seeked_but_music_can() {
+        let rig = CaptureRig::new(true).await;
+        rig.model.lock().unwrap().start_at(0);
+        rig.call("seek", json!({ "v": 1, "position_ms": 5000 }))
+            .await
+            .expect("music seeks");
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        let seek = rig
+            .call("seek", json!({ "v": 1, "position_ms": 5000 }))
+            .await
+            .unwrap_err();
+        assert!(matches!(seek, PluginError::Permanent(_)), "{seek:?}");
+        let delta = rig
+            .call("seek_by_delta", json!({ "v": 1, "delta_ms": 5000 }))
+            .await
+            .unwrap_err();
+        assert!(matches!(delta, PluginError::Permanent(_)), "{delta:?}");
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn the_writer_probe_is_asked_at_each_play() {
+        let rig = CaptureRig::new(true).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        rig.writer.store(false, std::sync::atomic::Ordering::SeqCst);
+        let err = rig
+            .call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PluginError::Transient(_)), "{err:?}");
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_capture_left_in_the_queue_by_a_receiver_that_went_away_is_taken_out_at_start(
+    ) {
+        let mut queue: Vec<&str> = MUSIC.to_vec();
+        queue.push(crate::capture::AIRPLAY.uri);
+        let rig = CaptureRig::with_queue(&queue, false).await;
+        rig.until("the stale capture is gone", |m| {
+            m.uris() == CaptureRig::music()
+        })
+        .await;
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_capture_that_lost_its_writer_is_ended_and_the_music_does_not_start(
+    ) {
+        let rig = CaptureRig::new(true).await;
+        rig.model.lock().unwrap().repeat = true;
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            rig.uris().len(),
+            MUSIC.len() + 1,
+            "a written capture stays"
+        );
+        // The receiver crashed: nothing writes any more.
+        rig.writer.store(false, std::sync::atomic::Ordering::SeqCst);
+        rig.until("the capture is ended", |m| m.uris() == CaptureRig::music())
+            .await;
+        assert_eq!(rig.model.lock().unwrap().state, "stop");
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn the_writer_watch_asks_the_player_nothing_when_there_is_no_capture()
+    {
+        let rig = CaptureRig::new(true).await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let asked = rig
+            .model
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .filter(|c| c.starts_with("playlistfind"))
+            .count();
+        // The start-up sweep asks, once or twice, about each capture in the
+        // table; a ticking watch would ask every 30 ms.
+        let most = 3 * crate::capture::sources().len();
+        assert!(asked <= most, "{asked} questions with nothing to watch");
+        rig.release().await;
+    }
+
+    // ----- how far into its track a capture's sender says it is -----
+
+    #[tokio::test]
+    async fn a_senders_progress_is_what_the_current_capture_shows() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T" }),
+        )
+        .await
+        .unwrap();
+        // before the sender says anything: the player's own numbers
+        let before = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(before["transport_state"], "playing");
+        assert_eq!(before["elapsed_ms"], 1000);
+        assert!(
+            before["duration_ms"].is_null() || before["duration_ms"] == 180_000
+        );
+        let r = rig
+            .call(
+                "set_capture_progress",
+                json!({ "v": 1, "capture": "bluetooth",
+                        "elapsed_ms": 61_000, "duration_ms": 251_728 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["ok"], true);
+        let shown = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(shown["elapsed_ms"], 61_000, "{shown}");
+        assert_eq!(shown["duration_ms"], 251_728);
+        assert_eq!(shown["track"]["title"], "T");
+        // a newer statement replaces it
+        rig.call(
+            "set_capture_progress",
+            json!({ "v": 1, "capture": "bluetooth",
+                    "elapsed_ms": 70_000, "duration_ms": 251_728 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.call("get_now_playing", json!({ "v": 1 }))
+                .await
+                .unwrap()["elapsed_ms"],
+            70_000
+        );
+        // a position past the end is the end
+        rig.call(
+            "set_capture_progress",
+            json!({ "v": 1, "capture": "bluetooth",
+                    "elapsed_ms": 999_999, "duration_ms": 251_728 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.call("get_now_playing", json!({ "v": 1 }))
+                .await
+                .unwrap()["elapsed_ms"],
+            251_728
+        );
+        // a capture asked to play again, without being ended, starts clean
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T" }),
+        )
+        .await
+        .unwrap();
+        let restarted = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(restarted["elapsed_ms"], 1000, "{restarted}");
+        rig.call(
+            "set_capture_progress",
+            json!({ "v": 1, "capture": "bluetooth",
+                    "elapsed_ms": 5_000, "duration_ms": 251_728 }),
+        )
+        .await
+        .unwrap();
+        // ending the capture drops it; the same capture played again starts clean
+        rig.call("end_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T2" }),
+        )
+        .await
+        .unwrap();
+        let again = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(again["elapsed_ms"], 1000, "{again}");
+        crate::capture_progress::clear();
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn progress_for_a_capture_that_is_not_in_the_queue_is_capture_absent_and_stores_nothing(
+    ) {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        let err = rig
+            .call(
+                "set_capture_progress",
+                json!({ "v": 1, "capture": "bluetooth",
+                        "elapsed_ms": 1_000, "duration_ms": 5_000 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("capture_absent"), "{err:?}");
+        assert_eq!(
+            crate::capture_progress::for_song(crate::capture::BLUETOOTH.uri),
+            None
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn progress_applies_to_its_own_capture_and_to_nothing_else() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        // a capture is queued but the player plays a music row
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T" }),
+        )
+        .await
+        .unwrap();
+        rig.call(
+            "set_capture_progress",
+            json!({ "v": 1, "capture": "bluetooth",
+                    "elapsed_ms": 61_000, "duration_ms": 251_728 }),
+        )
+        .await
+        .unwrap();
+        {
+            let mut m = rig.model.lock().unwrap();
+            m.current = Some(0);
+        }
+        let shown = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_ne!(shown["elapsed_ms"], 61_000, "{shown}");
+        assert_ne!(shown["duration_ms"], 251_728, "{shown}");
+        crate::capture_progress::clear();
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn progress_is_refused_for_a_bad_capture_a_bad_length_and_extra_fields(
+    ) {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        for bad in [
+            json!({ "v": 1, "capture": "nope", "elapsed_ms": 1, "duration_ms": 5 }),
+            json!({ "v": 1, "capture": "bluetooth", "elapsed_ms": 1, "duration_ms": 0 }),
+            json!({ "v": 1, "capture": "bluetooth", "elapsed_ms": 1, "duration_ms": 604_800_001u64 }),
+            json!({ "v": 1, "capture": "bluetooth", "elapsed_ms": -1, "duration_ms": 5 }),
+            json!({ "v": 1, "capture": "bluetooth", "duration_ms": 5 }),
+            json!({ "v": 1, "capture": "bluetooth", "elapsed_ms": 1 }),
+            json!({ "v": 1, "capture": "bluetooth", "elapsed_ms": 1, "duration_ms": 5, "uri": "x" }),
+            json!({ "v": 2, "capture": "bluetooth", "elapsed_ms": 1, "duration_ms": 5 }),
+        ] {
+            let err = rig
+                .call("set_capture_progress", bad.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PluginError::Permanent(_)), "{bad}: {err:?}");
+        }
+        assert_eq!(
+            crate::capture_progress::for_song(crate::capture::BLUETOOTH.uri),
+            None
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_live_capture_still_cannot_be_seeked() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["bluetooth"])).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        let err = rig
+            .call("seek", json!({ "v": 1, "position_ms": 5_000 }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("a live capture cannot be seeked"),
+            "{err:?}"
+        );
+        rig.release().await;
+    }
+
+    // ----- the cover a live capture's sender supplied -----
+
+    const HASH: &str =
+        "4a73e517c9590079d6266ead9ccde3dacd93dc7fbf905aa5bb95cfa0f30f7d60";
+    const HASH2: &str =
+        "0000000000000000000000000000000000000000000000000000000000000001";
+
+    /// The `now_playing` states published so far, oldest first, as the
+    /// glass receives them.
+    fn published(
+        subjects: &crate::playback_supervisor::test_mock::CapturingSubjectAnnouncer,
+    ) -> Vec<Value> {
+        (0..subjects.state_update_count())
+            .filter_map(|i| subjects.state_update_at(i))
+            .filter(|(addressing, _)| addressing.value == "now_playing")
+            .map(|(_, state)| state)
+            .collect()
+    }
+
+    /// The first `now_playing` state published from the `after`th on that
+    /// satisfies `want`, waiting up to two seconds for one: a publish follows
+    /// a capture request, it does not come with its answer.
+    async fn published_with(
+        subjects: &crate::playback_supervisor::test_mock::CapturingSubjectAnnouncer,
+        after: usize,
+        want: impl Fn(&Value) -> bool,
+    ) -> Option<Value> {
+        for _ in 0..200 {
+            if let Some(state) =
+                published(subjects).into_iter().skip(after).find(&want)
+            {
+                return Some(state);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        None
+    }
+
+    fn cover_url(hash: &str) -> String {
+        format!("/api/v1/audio/artwork/{hash}")
+    }
+
+    #[tokio::test]
+    async fn a_cover_that_arrives_after_the_capture_is_published_at_once_and_playing_goes_on(
+    ) {
+        let (rig, subjects) =
+            CaptureRig::publishing(EachProbe::with(&["airplay"])).await;
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        // the first paint: playing, the lookup by artist and album
+        let first =
+            published_with(&subjects, 0, |s| s["transport_state"] == "playing")
+                .await
+                .expect("the capture is published as playing");
+        let lookup =
+            first["track"]["artwork_url"].as_str().unwrap().to_string();
+        assert!(!lookup.contains(HASH), "{lookup}");
+        let before = published(&subjects).len();
+
+        // the receiver names the cover it put in the cache; the tags are the
+        // ones the player already has, so MPD is not written to
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        let shown = published_with(&subjects, before, |s| {
+            s["track"]["artwork_url"] == cover_url(HASH).as_str()
+        })
+        .await
+        .expect("the cover is published once it is said, with no stop/play");
+        assert_eq!(shown["transport_state"], "playing", "no transport change");
+        assert_eq!(shown["track"]["title"], "T");
+
+        // another cover, and then none: each is published as it is said
+        let before = published(&subjects).len();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B", "artwork_hash": HASH2 }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            published_with(&subjects, before, |s| {
+                s["track"]["artwork_url"] == cover_url(HASH2).as_str()
+            })
+            .await
+            .is_some(),
+            "the second cover is published"
+        );
+        let before = published(&subjects).len();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            published_with(&subjects, before, |s| {
+                s["track"]["artwork_url"] == lookup.as_str()
+            })
+            .await
+            .is_some(),
+            "taking the cover away is published"
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_capture_played_with_its_cover_publishes_the_cover_on_its_first_paint(
+    ) {
+        let (rig, subjects) =
+            CaptureRig::publishing(EachProbe::with(&["airplay"])).await;
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        let first =
+            published_with(&subjects, 0, |s| s["transport_state"] == "playing")
+                .await
+                .expect("the capture is published as playing");
+        assert_eq!(first["track"]["artwork_url"], cover_url(HASH).as_str());
+        // and no publication of it ever carries the lookup instead: the
+        // first paint of a capture that has a cover is the cover
+        for state in published(&subjects) {
+            if state["transport_state"] == "playing" {
+                assert_eq!(
+                    state["track"]["artwork_url"],
+                    cover_url(HASH).as_str(),
+                    "{state}"
+                );
+            }
+        }
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_bluetooth_capture_shows_the_lookup_and_it_changes_only_when_its_tags_do(
+    ) {
+        // Bluetooth capture tags carry title, artist and album and no cover,
+        // so its artwork is always the lookup by artist and album (or by the
+        // capture's own path before there are any).
+        let (rig, subjects) =
+            CaptureRig::publishing(EachProbe::with(&["bluetooth"])).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "bluetooth" }))
+            .await
+            .unwrap();
+        let first =
+            published_with(&subjects, 0, |s| s["transport_state"] == "playing")
+                .await
+                .expect("the capture is published as playing");
+        let path_url =
+            first["track"]["artwork_url"].as_str().unwrap().to_string();
+        assert!(path_url.contains("scheme=mpd-path"), "{path_url}");
+        assert!(path_url.contains("Loopback"), "{path_url}");
+
+        // the phone's track arrives: the lookup is now by artist and album
+        let before = published(&subjects).len();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        let by_album = published_with(&subjects, before, |s| {
+            s["track"]["artwork_url"]
+                .as_str()
+                .is_some_and(|u| u.contains("scheme=mpd-album"))
+        })
+        .await
+        .expect("the album lookup is published with no stop/play");
+        assert_eq!(by_album["transport_state"], "playing");
+        let album_url = by_album["track"]["artwork_url"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(album_url.contains("value=A%7CB"), "{album_url}");
+
+        // the same tags again change nothing: the URL stays the one it was
+        let before = published(&subjects).len();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        let again = published_with(&subjects, before, |_| true)
+            .await
+            .expect("a restatement is published");
+        assert_eq!(again["track"]["artwork_url"], album_url.as_str());
+
+        // another album: a new URL, again with no transport change
+        let before = published(&subjects).len();
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "bluetooth", "title": "T2",
+                    "artist": "A", "album": "C" }),
+        )
+        .await
+        .unwrap();
+        let next = published_with(&subjects, before, |s| {
+            s["track"]["artwork_url"]
+                .as_str()
+                .is_some_and(|u| u.contains("value=A%7CC"))
+        })
+        .await
+        .expect("the next album's lookup is published");
+        assert_eq!(next["transport_state"], "playing");
+        eprintln!("BLUETOOTH first:    {path_url}");
+        eprintln!("BLUETOOTH by album: {album_url}");
+        eprintln!(
+            "BLUETOOTH next:     {}",
+            next["track"]["artwork_url"].as_str().unwrap()
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_cover_the_sender_supplied_is_the_current_captures_artwork() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["airplay"])).await;
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        // no cover yet: the lookup by artist and album, as ever
+        let before = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        let lookup =
+            before["track"]["artwork_url"].as_str().unwrap().to_string();
+        assert!(lookup.contains("scheme=mpd-album"), "{lookup}");
+        // the receiver names the cover it put in the cache
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        let shown = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            shown["track"]["artwork_url"],
+            format!("/api/v1/audio/artwork/{HASH}")
+        );
+        assert_eq!(shown["track"]["title"], "T", "the tags are unchanged");
+        // another cover replaces it
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B", "artwork_hash": HASH2 }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.call("get_now_playing", json!({ "v": 1 }))
+                .await
+                .unwrap()["track"]["artwork_url"],
+            format!("/api/v1/audio/artwork/{HASH2}")
+        );
+        // a statement without one takes it away
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "title": "T",
+                    "artist": "A", "album": "B" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.call("get_now_playing", json!({ "v": 1 }))
+                .await
+                .unwrap()["track"]["artwork_url"],
+            lookup
+        );
+        // ended and played again, it starts without
+        rig.call(
+            "set_capture_tags",
+            json!({ "v": 1, "capture": "airplay", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        rig.call("end_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        let again = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert!(
+            !again["track"]["artwork_url"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(HASH),
+            "{again}"
+        );
+        // a capture played with a cover has it at once
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.call("get_now_playing", json!({ "v": 1 }))
+                .await
+                .unwrap()["track"]["artwork_url"],
+            format!("/api/v1/audio/artwork/{HASH}")
+        );
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_cover_is_a_content_hash_and_nothing_else() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["airplay"])).await;
+        rig.call("play_capture", json!({ "v": 1, "capture": "airplay" }))
+            .await
+            .unwrap();
+        for bad in [
+            "",
+            "abc",
+            &HASH.to_uppercase(),
+            &format!("{HASH}00"),
+            &format!("../../{}", &HASH[6..]),
+            "http://evil/x.jpg",
+            &format!("{}/x", &HASH[..62]),
+        ] {
+            let err = rig
+                .call(
+                    "set_capture_tags",
+                    json!({ "v": 1, "capture": "airplay",
+                            "artwork_hash": bad }),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PluginError::Permanent(_)), "{bad:?}");
+            assert!(!err.to_string().contains("evil"), "{err}");
+        }
+        let shown = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert!(!shown["track"]["artwork_url"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("/artwork/"));
+        rig.release().await;
+    }
+
+    #[tokio::test]
+    async fn a_cover_is_for_its_own_capture_and_for_no_other_song() {
+        let rig = CaptureRig::with_probe(EachProbe::with(&["airplay"])).await;
+        rig.call(
+            "play_capture",
+            json!({ "v": 1, "capture": "airplay", "artwork_hash": HASH }),
+        )
+        .await
+        .unwrap();
+        {
+            let mut m = rig.model.lock().unwrap();
+            m.current = Some(0);
+        }
+        let shown = rig
+            .call("get_now_playing", json!({ "v": 1 }))
+            .await
+            .unwrap();
+        assert!(
+            !shown["track"]["artwork_url"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(HASH),
+            "{shown}"
+        );
+        rig.release().await;
+    }
+
+    // ----- what is declared -----
+
+    #[test]
+    fn the_capture_verbs_are_declared_ungated_and_are_not_course_corrections() {
+        let verbs = ["play_capture", "set_capture_tags", "end_capture"];
+        for toml_text in [
+            include_str!("../manifest.toml"),
+            include_str!("../manifest.oop.toml"),
+        ] {
+            let doc: toml::Value = toml::from_str(toml_text).unwrap();
+            let stockings = doc["stockings"].as_array().unwrap();
+            let playback = stockings
+                .iter()
+                .find(|s| s["shelf"].as_str() == Some("audio.playback"))
+                .expect("the playback stocking");
+            let declared: Vec<&str> = playback["request_types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect();
+            let respondent: Vec<&str> = doc["capabilities"]["respondent"]
+                ["request_types"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect();
+            for v in verbs {
+                assert!(declared.contains(&v), "{v} on the shelf");
+                assert!(respondent.contains(&v), "{v} in the respondent list");
+                assert!(
+                    !COURSE_CORRECT_VERBS.contains(&v),
+                    "{v} is a source verb, not a course correction"
+                );
+                assert!(
+                    doc["capabilities"]["respondent"]
+                        .get("verb_capabilities")
+                        .and_then(|c| c.get(v))
+                        .is_none(),
+                    "{v} carries no scope, as play_now does not"
+                );
+            }
+        }
+    }
+
+    /// The `alsa://` input the player can be handed is named in one
+    /// place, so no request, config or other module can supply one.
+    #[test]
+    fn the_capture_device_is_named_only_in_the_capture_table() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for path in walk(&dir) {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let live = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
+            let file = path.file_name().unwrap().to_string_lossy().into_owned();
+            if file == "capture.rs" {
+                continue;
+            }
+            assert!(
+                !live.contains("alsa://"),
+                "{file} names an alsa input outside the capture table"
+            );
+        }
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(walk(&path));
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+        out
     }
 }

@@ -230,6 +230,12 @@ lint_sudoers_binaries() {
         # timedatectl it runs.
         "/usr/local/bin/evo-set-timezone"
         "/bin/evo-set-timezone"
+        # Updater request wrapper installed by bootstrap.sh (through
+        # install-updater.sh) to /usr/local/bin/evo-apply-update; the
+        # extractor also reports its /bin/ suffix, same shape as the
+        # pairs above.
+        "/usr/local/bin/evo-apply-update"
+        "/bin/evo-apply-update"
         "/usr/bin/timedatectl"
         "/usr/bin/curl"
         "/usr/local"

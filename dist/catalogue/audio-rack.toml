@@ -69,6 +69,25 @@ network_dlna sources for the unified Library UI.
 """
 
 [[racks.shelves]]
+name = "receiver"
+shape = 1
+description = """
+Audio receivers: the device as a network target that other \
+players send audio to. Multi-occupant respondent shelf, one \
+plugin per protocol with disjoint verb sets. The DLNA renderer \
+(org.evoframework.receiver.dlna) stocks receiver.dlna.get_state \
+/ enable / disable and publishes audio_receiver_dlna. The \
+AirPlay receiver (org.evoframework.receiver.airplay) stocks \
+receiver.airplay.get_state / enable / disable and publishes \
+audio_receiver_airplay. The Bluetooth sink \
+(org.evoframework.receiver.bluetooth) stocks \
+receiver.bluetooth.get_state / enable / disable / start_pairing / \
+stop_pairing / forget_device and publishes audio_receiver_bluetooth. \
+Default disabled; enabling is a write under network_admin. \
+Orthogonal to audio.dlna, the MediaServer client.
+"""
+
+[[racks.shelves]]
 name = "delivery"
 shape = 2
 description = """
@@ -88,8 +107,10 @@ description = """
 A zone is a name over one or more logical outputs. It stores \
 its own EQ. evo.audio.zones / eq_claim tells the one eq_only \
 cascade which zone's bands to use. A scene is a name and a \
-snapshot of every zone: scene.save, scene.list, scene.recall, \
-scene.remove. A zone is not an ALSA device. It moves no mixer \
+snapshot of every zone: scene.save, scene.list, scene.get, \
+scene.put, scene.recall, scene.remove. scene.get reads one \
+scene whole and scene.put stores one as given; neither moves \
+a live zone. A zone is not an ALSA device. It moves no mixer \
 and no drop-in. A logical output sits in one zone at most, and \
 cannot be removed while a zone holds it.
 """
@@ -101,7 +122,8 @@ description = """
 One alarm that wakes the device and plays a playlist. Stocked \
 by org.evoframework.alarm: alarm.set names the weekdays, a \
 local HH:MM and a playlist, and replaces the alarm; \
-alarm.clear takes it away. The alarm is one appointment on \
+alarm.clear takes it away; alarm.get answers the alarm that \
+is set, or null. The alarm is one appointment on \
 the framework appointment ledger whose fire loads that \
 playlist into the queue and plays it. It is not the sleep \
 timer.
@@ -273,13 +295,13 @@ shape = 1
 description = """
 Host link-layer respondent. Single claimant: \
 `org.evoframework.network` (NetworkManager + nmcli + iw \
-virtual `ap0` + rfkill — not classic hostapd/dhcpcd). \
+virtual `ap0` — not classic hostapd/dhcpcd). \
 Operator verbs: status / scan / intent.get|set|apply / \
 captive.* / security.* / flight_mode.get|set / radio.* / \
 supervisor.status / wifi_devices / refresh_connectivity. \
 Intent covers DHCP|static eth+STA, hotspot, hidden SSID, \
 regdomain country/bands. Bootstrap installs \
-`/etc/sudoers.d/evo-network-nm` for nmcli+iw+rfkill.
+`/etc/sudoers.d/evo-network-nm` for nmcli+iw.
 """
 
 [[racks.shelves]]
@@ -496,11 +518,30 @@ shape = 1
 description = """
 One backup of the operator's configuration. Stocked by \
 org.evoframework.system.backup: export_backup reads config \
-(logical outputs and zones), playlists and settings from the \
-plugins that own them, and import_backup puts them back \
-through the same owners, removing nothing and reporting what \
-an owner refuses. Both gate at `write:system_admin`. \
+(logical outputs, zones and scenes), playlists (favourites among them) \
+and settings (the language, the timezone and the alarm among \
+them) from the plugins that own them, and import_backup puts them back through the same owners, \
+removing nothing and reporting what an owner refuses, such as \
+an output the device does not have. Both gate at \
+`write:system_admin`. \
 Music files and share passwords are never in a backup.
+"""
+
+[[racks.shelves]]
+name = "updater"
+shape = 1
+description = """
+The in-app updater. Stocked by org.evoframework.system.updater: \
+updater.check starts a check of the recorded channel's signed \
+registry, updater.apply starts one offered component (a plugin, \
+or the host files), updater.channel.set records alpha, test or \
+production; updater.status, updater.history and \
+updater.channel.get read what the root helper recorded. The \
+three that start work gate at `write:system_admin`; the reads \
+gate at scope `system`. The plugin fetches and installs nothing: \
+a root helper verifies the signed documents and hashes, keeps \
+the previous bundle, never touches plugin state, and restores \
+the previous bundle when the new one is not admitted.
 """
 
 [[racks.shelves]]
@@ -514,6 +555,8 @@ answers the language in force. Only a language the glass has \
 a catalogue for applies, `en` today; any other tag is not \
 applied and the answer is the language still in force. Before \
 any set the language is `en`. No password is asked. \
+language.get answers the language in force and language.list \
+the tags a set would apply; neither writes anything. \
 timezone.set sets the device's zone and answers the zone in \
 force, an IANA name; a zone the host does not hold, and \
 `Factory`, are not applied. After an apply it waits more than \
@@ -904,6 +947,35 @@ name = "network_share_events"
 # apply / user_add / user_revoke.
 [[subjects]]
 name = "system_smb_server"
+
+# Published by `org.evoframework.receiver.dlna`: singleton
+# `audio_receiver_dlna` carrying the renderer's state
+# (disabled / starting / advertising / degraded + reason),
+# the operator switch, the friendly name, the device UUID and
+# the description port. Republished on every transition.
+[[subjects]]
+name = "audio_receiver_dlna"
+
+# Published by `org.evoframework.receiver.airplay`: singleton
+# `audio_receiver_airplay` carrying the receiver's state
+# (disabled / starting / advertising / session / degraded +
+# reason), the operator switch, the friendly name, the control
+# port, whether the receiver is open (no password) and, while a
+# sender is streaming, its address. Never the password.
+# Republished on every transition.
+[[subjects]]
+name = "audio_receiver_airplay"
+
+# Published by `org.evoframework.receiver.bluetooth`: singleton
+# `audio_receiver_bluetooth` carrying the sink's state
+# (disabled / starting / ready / pairing / connected / degraded +
+# reason), the operator switch, the name a phone shows, the radio
+# (present, powered, address), the pairing window while one is open
+# (when it closes) and the devices the host stack knows (address,
+# name, paired, connected). Never a link key. Republished on every
+# transition.
+[[subjects]]
+name = "audio_receiver_bluetooth"
 
 # Published by `org.evoframework.storage.usb`: singleton
 # `storage_usb_drives` carrying the full USB-drive inventory

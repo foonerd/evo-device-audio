@@ -505,6 +505,11 @@ pub struct SupervisorActions {
     /// intent. Called once when `SupervisorDecision::RestoreSta`
     /// fires.
     pub restore_sta: AsyncRecovery,
+    /// Look at the host's Wi-Fi netdevs and re-apply the saved
+    /// intent if one appeared or disappeared. Called after every
+    /// probe cycle, boot included; the first call only records
+    /// what the host has.
+    pub wifi_hotplug: AsyncRecovery,
 }
 
 /// Handle on the running supervisor task. The plugin stores one
@@ -802,6 +807,7 @@ async fn run_probe_cycle(
             (actions.restore_sta)().await;
         }
     }
+    (actions.wifi_hotplug)().await;
 }
 
 #[cfg(test)]
@@ -1031,7 +1037,7 @@ mod tests {
                     Box<dyn std::future::Future<Output = bool> + Send>,
                 >
         });
-        let restore = Arc::new(|| {
+        let restore: AsyncRecovery = Arc::new(|| {
             Box::pin(async {})
                 as std::pin::Pin<
                     Box<dyn std::future::Future<Output = ()> + Send>,
@@ -1040,7 +1046,8 @@ mod tests {
         let actions = SupervisorActions {
             probe,
             raise_critical_recovery: raise,
-            restore_sta: restore,
+            restore_sta: Arc::clone(&restore),
+            wifi_hotplug: restore,
         };
         run_probe_cycle(&actions, &tx, &config, "test", "test").await;
         assert_eq!(raises.load(Ordering::Relaxed), 1);
@@ -1105,7 +1112,7 @@ mod tests {
                     Box<dyn std::future::Future<Output = bool> + Send>,
                 >
         });
-        let restore = Arc::new(|| {
+        let restore: AsyncRecovery = Arc::new(|| {
             Box::pin(async {})
                 as std::pin::Pin<
                     Box<dyn std::future::Future<Output = ()> + Send>,
@@ -1114,7 +1121,8 @@ mod tests {
         let actions = SupervisorActions {
             probe,
             raise_critical_recovery: raise,
-            restore_sta: restore,
+            restore_sta: Arc::clone(&restore),
+            wifi_hotplug: restore,
         };
 
         run_probe_cycle(&actions, &tx, &config, "test", "test").await;
@@ -1313,7 +1321,7 @@ mod tests {
                     >,
                 >
         });
-        let noop = Arc::new(|| {
+        let noop: AsyncRecovery = Arc::new(|| {
             Box::pin(async {})
                 as std::pin::Pin<
                     Box<dyn std::future::Future<Output = ()> + Send>,
@@ -1328,8 +1336,36 @@ mod tests {
         SupervisorActions {
             probe,
             raise_critical_recovery: raise_noop,
-            restore_sta: noop,
+            restore_sta: Arc::clone(&noop),
+            wifi_hotplug: noop,
         }
+    }
+
+    #[tokio::test]
+    async fn every_probe_cycle_looks_at_the_wifi_netdevs_once() {
+        // The boot cycle and every event-driven cycle end with one
+        // look at the host's Wi-Fi netdevs. Whether the look
+        // changes anything is the plugin's to say; the supervisor
+        // only makes sure it happens, once per wake.
+        let looks = Arc::new(AtomicUsize::new(0));
+        let mut actions = echo_actions(Arc::new(AtomicUsize::new(0)));
+        let looks_for_cb = Arc::clone(&looks);
+        actions.wifi_hotplug = Arc::new(move || {
+            let looks = Arc::clone(&looks_for_cb);
+            Box::pin(async move {
+                looks.fetch_add(1, Ordering::Relaxed);
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = ()> + Send>,
+                >
+        });
+        let (tx, _rx) = watch::channel(SupervisorView::default());
+        let config = SupervisorConfig::default();
+        run_probe_cycle(&actions, &tx, &config, "test", "boot").await;
+        assert_eq!(looks.load(Ordering::Relaxed), 1);
+        run_probe_cycle(&actions, &tx, &config, "test", "rtnetlink").await;
+        run_probe_cycle(&actions, &tx, &config, "test", "rtnetlink").await;
+        assert_eq!(looks.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

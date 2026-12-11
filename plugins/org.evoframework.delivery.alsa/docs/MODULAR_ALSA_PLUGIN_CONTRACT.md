@@ -129,18 +129,28 @@ holds, in the order given.
   the freed logical outputs may join another zone.
 - `zone.list {}`: every zone, in id order; an empty set is an
   empty list. Reads only.
-- `zone.set_eq_engaged { id, engaged }` and
-  `zone.set_eq_band { id, index, freq_hz, gain_db, q }`: the
-  zone's own EQ, stored beside its name and membership. The
-  flag starts false; there are exactly 10 bands, each
-  `freq_hz` 20 through 20000, `gain_db` -15.0 through 15.0, `q`
-  0.1 through 30.0 (the global EQ's ranges), starting at 1000
-  Hz, 0 dB, Q 1.0. An unknown zone, an index outside 0 through
-  9, and a field outside its range are refused before any
-  write, naming the field. Every zone answer carries the EQ.
-  A zones file written before the EQ existed loads with the
-  default. The EQ is stored and answered only: nothing here
-  renders it, and `eq_only` stays the one pipe.
+- `zone.set_eq_engaged { id, engaged }`,
+  `zone.set_eq_band { id, index, freq_hz, gain_db, q }` and
+  `zone.remove_eq_band { id, index }`: the zone's own EQ, stored
+  beside its name and membership. The flag starts false. A new
+  zone has 10 flat bands (1000 Hz, 0 dB, Q 1.0); the EQ holds from
+  1 to 31. `zone.set_eq_band` with an index the zone has changes
+  that band; with the index just past the last one it adds a band
+  at the end, until the zone has 31. `zone.remove_eq_band` takes
+  one out and the bands after it move up one place; the last band
+  stays. Each band has `freq_hz` 20 through 20000 (whole Hz),
+  `gain_db` -15.0 through 15.0 and `q` 0.1 through 30.0 (the
+  global EQ's ranges). A gain is kept to 0.1 dB and a Q to 0.01:
+  the value asked for is checked against the range, then rounded
+  to the step, and the answer carries the value kept. An unknown
+  zone, an index that is neither a band the zone has nor the next
+  one, a zone already at 31 bands, the removal of the last band,
+  and a field outside its range are refused before any write,
+  naming the cause. Every zone answer carries the EQ, whatever its
+  band count. A zones file written before the EQ existed loads
+  with the default; one with no bands gets the default flat ones.
+  The EQ is stored and answered here; it is heard when it claims
+  the pipe (below), and `eq_only` stays the one pipe.
 
 `zone.add` and `zone.update` hold the logical-output read lock
 from the membership check through the zone write, and
@@ -167,6 +177,22 @@ terminus, not the options EQ, not the logical outputs.
   refused and nothing is written. Answers the scene.
 - `scene.list {}`: the names, in the order first saved; an empty
   set is an empty list.
+- `scene.get { name }`: one scene, whole, as `{ name, zones }`.
+  Reads only: no zone, claim or scene changes. An unknown name
+  is refused.
+- `scene.put { scene: { name, zones }, overwrite }`: a scene
+  stored as given, which a backup needs to put one back.
+  `overwrite` is false unless set. The scene is checked before
+  any write and the live zones, the logical outputs, the options
+  EQ and the claim are not touched: the name as a scene name is,
+  and a name a scene already holds, without regard to case, is
+  refused unless `overwrite` is true, when that scene is replaced
+  in place; the 33rd scene is refused; each zone has an id
+  `zone:<n>` and a name as a zone name is, unique within the
+  scene; each holds at least one logical output the plugin has
+  now, named once in the zone and in no other zone of the
+  scene; each zone EQ has 1 through 31 bands, every field in
+  its range, gain and Q kept to their steps. Answers the scene.
 - `scene.recall { name }`: the live zones are replaced by the
   snapshot, ids kept; `next_id` becomes one past the highest
   present and never moves backward; an empty snapshot clears the

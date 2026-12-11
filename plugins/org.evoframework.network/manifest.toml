@@ -105,7 +105,7 @@ response_budget_ms = 15000
 # unmapped and default to anonymous-OK per the framework's
 # backwards-compatible baseline.
 #
-# The narrow nmcli + iw + rfkill sudoers grants remain in
+# The narrow nmcli + iw sudoers grants remain in
 # place as the OS-layer enforcement; the framework gate is the
 # first line of defence, the sudoers grant is the last.
 [capabilities.respondent.verb_capabilities]

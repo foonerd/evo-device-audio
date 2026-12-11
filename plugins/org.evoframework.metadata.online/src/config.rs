@@ -43,6 +43,13 @@ const DEFAULT_LASTFM_MIN_INTERVAL: Duration = Duration::from_millis(200);
 /// Last.fm's cadence.
 const DEFAULT_LRCLIB_MIN_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Logged when `lastfm.api_key_path` names a file that cannot be read. It
+/// says only that the file could not be read and is not used: a key stored
+/// in the vault, or set inline as `lastfm.api_key`, can still give Last.fm a
+/// client, so the line must not say the provider stays disabled.
+const LASTFM_KEY_PATH_UNREADABLE: &str = "lastfm.api_key_path could not be \
+     read; the file is not used";
+
 /// Effective, in-memory plugin configuration.
 #[derive(Debug, Clone)]
 pub(crate) struct PluginConfig {
@@ -146,7 +153,7 @@ impl PluginConfig {
                             tracing::warn!(
                                 path = %trimmed,
                                 error = %e,
-                                "lastfm.api_key_path unreadable; provider stays disabled"
+                                "{LASTFM_KEY_PATH_UNREADABLE}"
                             );
                         }
                     }
@@ -306,6 +313,151 @@ struct RawMusicBrainz {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- the Last.fm key file -----------------------------------------
+
+    /// Records the WARN events a test emits, as their message text.
+    struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    struct MessageOf(String);
+    impl tracing::field::Visit for MessageOf {
+        fn record_debug(
+            &mut self,
+            field: &tracing::field::Field,
+            value: &dyn std::fmt::Debug,
+        ) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(
+            &self,
+            _: &tracing::span::Attributes<'_>,
+        ) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {
+        }
+        fn record_follows_from(
+            &self,
+            _: &tracing::span::Id,
+            _: &tracing::span::Id,
+        ) {
+        }
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut m = MessageOf(String::new());
+                event.record(&mut m);
+                self.0.lock().unwrap().push(m.0);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn capture_warnings() -> (
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(Warnings(
+            std::sync::Arc::clone(&seen),
+        ));
+        (seen, guard)
+    }
+
+    /// Load a config whose `[lastfm]` table is `body`.
+    fn lastfm_config(body: &str) -> PluginConfig {
+        let raw: toml::value::Table =
+            toml::from_str(&format!("[lastfm]\n{body}\n")).unwrap();
+        PluginConfig::from_toml_table(&raw).unwrap()
+    }
+
+    #[test]
+    fn the_unreadable_key_file_warning_says_it_could_not_be_read_and_is_not_used(
+    ) {
+        assert!(LASTFM_KEY_PATH_UNREADABLE.contains("could not be read"));
+        assert!(LASTFM_KEY_PATH_UNREADABLE.contains("not used"));
+        assert!(!LASTFM_KEY_PATH_UNREADABLE.contains("disabled"));
+        assert!(!LASTFM_KEY_PATH_UNREADABLE.contains("stays"));
+    }
+
+    #[test]
+    fn an_unreadable_key_file_warns_in_those_words_and_contributes_no_key() {
+        let (seen, _guard) = capture_warnings();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-key");
+        let cfg = lastfm_config(&format!(
+            "api_key_path = {:?}",
+            missing.to_str().unwrap()
+        ));
+        assert_eq!(cfg.lastfm_api_key, None);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![LASTFM_KEY_PATH_UNREADABLE.to_string()],
+            "exactly the unreadable-file warning, worded as pinned"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_key_file_still_lets_an_inline_key_through() {
+        let (seen, _guard) = capture_warnings();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-key");
+        let cfg = lastfm_config(&format!(
+            "api_key_path = {:?}\napi_key = \"  INLINE  \"",
+            missing.to_str().unwrap()
+        ));
+        assert_eq!(cfg.lastfm_api_key.as_deref(), Some("INLINE"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_readable_key_file_gives_its_key_without_a_warning() {
+        let (seen, _guard) = capture_warnings();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        std::fs::write(&file, "  FILE_KEY\n").unwrap();
+        let cfg = lastfm_config(&format!(
+            "api_key_path = {:?}",
+            file.to_str().unwrap()
+        ));
+        assert_eq!(cfg.lastfm_api_key.as_deref(), Some("FILE_KEY"));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_inline_key_overrides_a_readable_key_file() {
+        let (_seen, _guard) = capture_warnings();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        std::fs::write(&file, "FILE_KEY").unwrap();
+        let cfg = lastfm_config(&format!(
+            "api_key_path = {:?}\napi_key = \"INLINE\"",
+            file.to_str().unwrap()
+        ));
+        assert_eq!(cfg.lastfm_api_key.as_deref(), Some("INLINE"));
+    }
+
+    #[test]
+    fn an_empty_key_file_contributes_no_key_and_no_warning() {
+        let (seen, _guard) = capture_warnings();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        std::fs::write(&file, "  \n").unwrap();
+        let cfg = lastfm_config(&format!(
+            "api_key_path = {:?}",
+            file.to_str().unwrap()
+        ));
+        assert_eq!(cfg.lastfm_api_key, None);
+        assert!(seen.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn defaults_are_reasonable() {

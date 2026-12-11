@@ -1,0 +1,64 @@
+schema_version: "1.0"
+plugin: org.evoframework.receiver.bluetooth
+owner: evo-device-audio
+isolation: oop
+has_os_dependencies: true
+
+# Out-of-process plugin shipped as a signed bundle. The plugin is the sink: it
+# runs no host binary, starts no systemd unit and needs no sudo. It does need
+# the platform's Bluetooth stack on the host, which is the BlueZ daemon
+# (`bluetoothd`, from the Debian `bluez` package), and it needs the stack's
+# own bus name: the installer brings that package, and the plugin declares the
+# package's command-line client below as the witness that it is installed
+# (the daemon itself lives under /usr/libexec and is on no PATH). The unit,
+# `bluetooth.service`, is deliberately not a declared service: the package
+# starts it only where a controller exists (`ConditionPathIsDirectory=
+# /sys/class/bluetooth`), and a device without a controller is degraded for
+# its hardware, not missing a package. While enabled the plugin holds one
+# connection to the system message bus, over which it talks to the stack, and,
+# while a source streams, one playback substream of the ALSA Loopback and the
+# player's verbs. Nothing else outside its own state directory:
+#
+#   - the system message bus, to register an A2DP sink endpoint with the
+#     Bluetooth stack, register a pairing agent for as long as a pairing window
+#     is open, read and set the adapter's power, visibility and pairing flags,
+#     list the paired devices, mark a newly paired one trusted and remove one.
+#
+# The adapter is never left discoverable or pairable outside the pairing window
+# the operator opens, and neither is while the plugin is disabled, which is the
+# default. The pairing agent exists only inside that window, because the stack
+# makes the adapter pairable whenever a default agent is registered. No pairing
+# key is read, kept or shown: the host stack holds them.
+
+capability_intent:
+  - id: bluetooth_stack
+    need: connect to the system message bus and talk to the platform's Bluetooth stack (org.bluez) to register an A2DP sink endpoint, register a pairing agent for the length of a pairing window, read and set the adapter's power, discoverable and pairable flags, list the known devices, mark a newly paired one trusted and remove one.
+    access_path: system message bus
+    failure_mode: the stack being absent, the adapter missing or blocked, or the registration being refused leaves the plugin enabled but degraded with a reason code (bluetooth_unavailable, no_adapter, adapter_blocked, endpoint_refused); nothing is left registered, the adapter is not left visible, and the plugin tries again.
+
+  - id: loopback_substream
+    need: open the reserved ALSA Loopback playback substream `hw:Loopback,0,5` for writing, and write the decoded audio of one stream to it; the player plays the capture end of the same substream.
+    access_path: direct device (ALSA)
+    failure_mode: a missing Loopback or a substream held by something else leaves the stream unacquired and the sink shows `blocked` with reason `loopback_unavailable`; nothing is queued in the player; the sink stays enabled and the source waits.
+
+  - id: player_verbs
+    need: ask the `playback.mpd` plugin, by its `audio.playback` verbs, to play, tag and end the capture named `bluetooth`.
+    access_path: peer dispatch
+    failure_mode: a player that is playing another capture leaves the stream unacquired and the sink shows `blocked` with reason `capture_busy`; a player that cannot be reached or refuses leaves it unacquired with reason `playback_refused`; a player that goes away mid-stream ends the stream; nothing is left half open.
+
+required_binaries:
+  - name: bluetoothctl
+    failure_mode: refuse to admit; the host has no BlueZ, so there is no Bluetooth stack to register an A2DP sink endpoint with. The binary is the `bluez` package's command-line client, declared as the witness that the package is installed; the plugin does not run it.
+
+required_kernel_modules:
+  - snd_aloop
+
+required_system_services: []
+
+verification:
+  commands:
+    - "test -d /var/lib/evo"
+  expected:
+    - state directory exists as the steward identity
+
+host_provisioning: {}

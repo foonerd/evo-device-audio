@@ -103,7 +103,8 @@ use evo_plugin_sdk::contract::{
     BuildInfo, ExternalAddressing, HappeningEmitter, HealthReport, LoadContext,
     Plugin, PluginDescription, PluginError, PluginIdentity, Request,
     Respondent, Response, RuntimeCapabilities, SubjectAnnouncement,
-    SubjectAnnouncer, SubjectStateStreamError,
+    SubjectAnnouncer, SubjectQuerier, SubjectStateStreamError,
+    SubjectStateSubscriber,
 };
 use evo_plugin_sdk::Manifest;
 use logical_outputs::{LogicalOutput, LogicalOutputStore, LogicalOutputs};
@@ -179,8 +180,11 @@ const REQUEST_TYPES: &[&str] = &[
     "zone.list",
     "zone.set_eq_engaged",
     "zone.set_eq_band",
+    "zone.remove_eq_band",
     "scene.save",
     "scene.list",
+    "scene.get",
+    "scene.put",
     "scene.recall",
     "scene.remove",
 ];
@@ -781,6 +785,24 @@ pub struct ActiveDacConfig {
     pub boot_config_path: String,
 }
 
+/// Whether an `asound.conf` body defines `pcm.evo_local`.
+///
+/// Only a definition counts: a line outside a comment that opens
+/// the name. The reference template's comments talk about
+/// `pcm.evo_local`, and reading those as a definition sent every
+/// rebind to a PCM that nothing opens, so a paused output kept
+/// playing.
+fn defines_evo_local(body: &str) -> bool {
+    body.lines().any(|line| {
+        let line = line.trim_start();
+        !line.starts_with('#')
+            && line.strip_prefix("pcm.evo_local").is_some_and(|rest| {
+                let rest = rest.trim_start();
+                rest.is_empty() || rest.starts_with('{')
+            })
+    })
+}
+
 impl AlsaDeliveryPlugin {
     /// Resolve which options-render target to use for the active
     /// on-disk ALSA topology.
@@ -795,7 +817,7 @@ impl AlsaDeliveryPlugin {
     ) -> options_render::RenderTarget {
         match std::fs::read_to_string(asound_conf_path) {
             Ok(body) => {
-                if body.contains("pcm.evo_local") {
+                if defines_evo_local(&body) {
                     options_render::RenderTarget::SourceLocal
                 } else {
                     options_render::RenderTarget::Main
@@ -1209,30 +1231,96 @@ impl AlsaDeliveryPlugin {
         let renderer = self.drop_in_renderer();
         let eq_claim = self.eq_claim_publisher();
         let happening_emitter = Arc::clone(&ctx.happening_emitter);
-        let addressing = ExternalAddressing {
+        let addressing = AlsaDeliveryPlugin::options_addressing();
+        let querier = Arc::clone(querier);
+        let subscriber = Arc::clone(subscriber);
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(AlsaDeliveryPlugin::run_options_observer(
+            querier,
+            subscriber,
+            renderer,
+            eq_claim,
+            happening_emitter,
+            addressing,
+            Arc::clone(&shutdown),
+        ));
+        self.options_observer = Some(OptionsObserverHandle { task, shutdown });
+        tracing::info!(
+            plugin = PLUGIN_NAME,
+            "audio-options observer task spawned"
+        );
+    }
+
+    /// The addressing of the settings subject playback.options
+    /// announces.
+    fn options_addressing() -> ExternalAddressing {
+        ExternalAddressing {
             scheme: "evo.audio.options".to_string(),
             value: "settings".to_string(),
-        };
-        let canonical_id =
+        }
+    }
+
+    /// The options observer's task: resolve the settings subject
+    /// (backing off until it is announced), subscribe, seed from
+    /// the current state, then render every update. Returns on
+    /// shutdown or when the stream closes.
+    async fn run_options_observer(
+        querier: Arc<dyn SubjectQuerier>,
+        subscriber: Arc<dyn SubjectStateSubscriber>,
+        renderer: DropInRenderer,
+        eq_claim: EqClaimPublisher,
+        happening_emitter: Arc<dyn HappeningEmitter>,
+        addressing: ExternalAddressing,
+        task_shutdown: Arc<Notify>,
+    ) {
+        // Stage 1: resolve the settings subject, backing off
+        // until playback.options has announced it. Plugins
+        // admit in no fixed order, and giving up at the
+        // first "not yet announced" left the observer unwired
+        // for the whole session: operator gestures stored
+        // their settings and no drop-in was ever rendered
+        // from them. Same shape as the hardware observer.
+        let mut backoff = Duration::from_millis(250);
+        const BACKOFF_CAP: Duration = Duration::from_secs(5);
+        let canonical_id = loop {
             match querier.resolve_addressing(addressing.clone()).await {
-                Ok(Some(id)) => id,
+                Ok(Some(id)) => break id,
                 Ok(None) => {
-                    tracing::info!(
+                    tracing::debug!(
                         plugin = PLUGIN_NAME,
-                        "audio-options settings subject not yet announced; \
-                         observer not wired this cycle"
+                        backoff_ms = backoff.as_millis() as u64,
+                        "audio-options settings subject not yet \
+                         announced; backing off and retrying"
                     );
-                    return;
                 }
                 Err(e) => {
                     tracing::warn!(
                         plugin = PLUGIN_NAME,
                         error = %e,
-                        "resolve_addressing for audio-options settings failed"
+                        backoff_ms = backoff.as_millis() as u64,
+                        "resolve_addressing for audio-options settings \
+                         errored; backing off and retrying"
+                    );
+                }
+            }
+            tokio::select! {
+                _ = task_shutdown.notified() => {
+                    tracing::debug!(
+                        plugin = PLUGIN_NAME,
+                        "audio-options observer: shutdown received \
+                         during resolve-addressing wait"
                     );
                     return;
                 }
-            };
+                _ = tokio::time::sleep(backoff) => {}
+            }
+            backoff = std::cmp::min(backoff * 2, BACKOFF_CAP);
+        };
+        // Stage 2: subscribe, then seed from the current
+        // state. The stream carries only updates made after
+        // the subscription, so a settings subject announced
+        // before this point would otherwise be unknown here
+        // until the next gesture.
         let mut stream =
             match subscriber.subscribe_subject(canonical_id.clone()).await {
                 Ok(s) => s,
@@ -1241,144 +1329,142 @@ impl AlsaDeliveryPlugin {
                         plugin = PLUGIN_NAME,
                         error = %e,
                         canonical_id = %canonical_id,
-                        "subscribe to audio-options settings subject failed"
+                        "subscribe to audio-options settings subject \
+                         failed"
                     );
                     return;
                 }
             };
-        let shutdown = Arc::new(Notify::new());
-        let task_shutdown = Arc::clone(&shutdown);
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = task_shutdown.notified() => {
-                        tracing::debug!(
-                            plugin = PLUGIN_NAME,
-                            "audio-options observer: shutdown received"
-                        );
-                        return;
-                    }
-                    update = stream.recv() => {
-                        match update {
-                            Ok(state_update) => {
-                                let observed_at_ms = now_ms();
-
-                                // Extract → remember → render →
-                                // write. The observer-observed
-                                // happening (kept for diagnostic-
-                                // replay consumers) fires alongside
-                                // the options_rendered happening
-                                // (which signals subscribers that
-                                // the on-disk pipeline definition
-                                // has changed). Both happenings
-                                // carry the canonical subject id
-                                // so a single subscriber can
-                                // correlate observer activity
-                                // against pipeline rewrites. The
-                                // render goes through the same
-                                // DropInRenderer the output verbs
-                                // use, so the output binding is
-                                // honoured here and the file has
-                                // one writer.
-                                let settings_state =
-                                    state_update.state.unwrap_or(
-                                        serde_json::Value::Null,
-                                    );
-                                let settings =
-                                    options_render::extract_options_settings_from_state(
-                                        &settings_state,
-                                    );
-                                *renderer.last_options.write().await =
-                                    Some(LastOptions {
-                                        settings,
-                                        subject_canonical_id:
-                                            state_update.canonical_id.clone(),
-                                    });
-                                let outcome = renderer.render_and_write().await;
-
-                                let observed_payload = serde_json::json!({
-                                    "subject_canonical_id":
-                                        state_update.canonical_id,
-                                    "observed_at_ms": observed_at_ms,
-                                    "settings_state": settings_state,
-                                });
-                                if let Err(e) = happening_emitter
-                                    .emit_plugin_event(
-                                        "delivery.options_observed"
-                                            .to_string(),
-                                        observed_payload,
-                                    )
-                                    .await
-                                {
-                                    // LOGGING.md §2: warn
-                                    // (recoverable; the disk
-                                    // write was the load-bearing
-                                    // side effect; this happening
-                                    // is the diagnostic surface).
-                                    tracing::warn!(
-                                        plugin = PLUGIN_NAME,
-                                        error = %e,
-                                        "emit delivery.options_observed failed"
-                                    );
-                                }
-
-                                renderer.emit_rendered(&outcome, observed_at_ms).await;
-                                // The operator's output_device
-                                // is the terminus under Follow:
-                                // which zone's EQ sounds may
-                                // have changed with it.
-                                eq_claim.publish().await;
-
-                                // Mixer-transition lifecycle is
-                                // owned by the orchestrator
-                                // (the audio.options-shape
-                                // plugin), per the schema's
-                                // `mixer-transition-lifecycle-
-                                // emitter-is-orchestrator`
-                                // criterion. delivery.alsa
-                                // observes the settings subject
-                                // and renders the drop-in; the
-                                // orchestrator's eight-step
-                                // state machine emits the
-                                // canonical
-                                // `audio.mixer_transition.*`
-                                // happenings (started / applied
-                                // / rolled_back / failed). The
-                                // earlier per-delivery emission
-                                // of a `audio.mixer.transition_
-                                // applied` happening is retired
-                                // — it was a parallel-truth
-                                // path competing with the
-                                // orchestrator's canonical
-                                // lifecycle stream.
-                            }
-                            Err(SubjectStateStreamError::Lagged {
-                                dropped,
-                            }) => {
-                                tracing::warn!(
-                                    plugin = PLUGIN_NAME,
-                                    dropped = dropped,
-                                    "audio-options observer stream lagged"
-                                );
-                            }
-                            Err(SubjectStateStreamError::Closed) => {
-                                tracing::debug!(
-                                    plugin = PLUGIN_NAME,
-                                    "audio-options observer stream closed"
-                                );
-                                return;
-                            }
+        tracing::info!(
+            plugin = PLUGIN_NAME,
+            canonical_id = %canonical_id,
+            "audio-options observer task connected"
+        );
+        match subscriber.current_state(canonical_id.clone()).await {
+            Ok(Some(state)) => {
+                AlsaDeliveryPlugin::observe_options_state(
+                    &renderer,
+                    &eq_claim,
+                    &happening_emitter,
+                    canonical_id.clone(),
+                    state,
+                )
+                .await;
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                plugin = PLUGIN_NAME,
+                error = %e,
+                "current_state for audio-options settings failed; \
+                 waiting for the next update"
+            ),
+        }
+        loop {
+            tokio::select! {
+                _ = task_shutdown.notified() => {
+                    tracing::debug!(
+                        plugin = PLUGIN_NAME,
+                        "audio-options observer: shutdown received"
+                    );
+                    return;
+                }
+                update = stream.recv() => {
+                    match update {
+                        Ok(state_update) => {
+                            AlsaDeliveryPlugin::observe_options_state(
+                                &renderer,
+                                &eq_claim,
+                                &happening_emitter,
+                                state_update.canonical_id.clone(),
+                                state_update
+                                    .state
+                                    .unwrap_or(serde_json::Value::Null),
+                            )
+                            .await;
+                        }
+                        Err(SubjectStateStreamError::Lagged {
+                            dropped,
+                        }) => {
+                            tracing::warn!(
+                                plugin = PLUGIN_NAME,
+                                dropped = dropped,
+                                "audio-options observer stream lagged"
+                            );
+                        }
+                        Err(SubjectStateStreamError::Closed) => {
+                            tracing::debug!(
+                                plugin = PLUGIN_NAME,
+                                "audio-options observer stream closed"
+                            );
+                            return;
                         }
                     }
                 }
             }
-        });
-        self.options_observer = Some(OptionsObserverHandle { task, shutdown });
-        tracing::info!(
-            plugin = PLUGIN_NAME,
-            canonical_id = %canonical_id,
-            "audio-options observer task spawned"
+        }
+    }
+
+    /// Take one settings state, whether read at subscribe time
+    /// or delivered as an update: extract, remember, render,
+    /// write.
+    ///
+    /// The observer-observed happening (kept for diagnostic-
+    /// replay consumers) fires alongside the options_rendered
+    /// happening (which signals subscribers that the on-disk
+    /// pipeline definition has changed). Both carry the
+    /// canonical subject id so a single subscriber can correlate
+    /// observer activity against pipeline rewrites. The render
+    /// goes through the same DropInRenderer the output verbs
+    /// use, so the output binding is honoured here and the file
+    /// has one writer.
+    ///
+    /// Mixer-transition lifecycle is owned by the orchestrator
+    /// (the audio.options-shape plugin); delivery.alsa observes
+    /// the settings subject and renders the drop-in.
+    async fn observe_options_state(
+        renderer: &DropInRenderer,
+        eq_claim: &EqClaimPublisher,
+        happening_emitter: &Arc<dyn HappeningEmitter>,
+        canonical_id: String,
+        settings_state: serde_json::Value,
+    ) {
+        let observed_at_ms = now_ms();
+        let settings = options_render::extract_options_settings_from_state(
+            &settings_state,
         );
+        *renderer.last_options.write().await = Some(LastOptions {
+            settings,
+            subject_canonical_id: canonical_id.clone(),
+        });
+        let outcome = renderer.render_and_write().await;
+
+        let observed_payload = serde_json::json!({
+            "subject_canonical_id": canonical_id,
+            "observed_at_ms": observed_at_ms,
+            "settings_state": settings_state,
+        });
+        if let Err(e) = happening_emitter
+            .emit_plugin_event(
+                "delivery.options_observed".to_string(),
+                observed_payload,
+            )
+            .await
+        {
+            // LOGGING.md §2: warn (recoverable; the disk write
+            // was the load-bearing side effect; this happening
+            // is the diagnostic surface).
+            tracing::warn!(
+                plugin = PLUGIN_NAME,
+                error = %e,
+                "emit delivery.options_observed failed"
+            );
+        }
+
+        renderer.emit_rendered(&outcome, observed_at_ms).await;
+        // The operator's output_device is the terminus under
+        // Follow: which zone's EQ sounds may have changed with
+        // it.
+        eq_claim.publish().await;
     }
 
     async fn stop_options_observer(&mut self) {
@@ -2044,8 +2130,13 @@ impl Respondent for AlsaDeliveryPlugin {
                     self.handle_zone_set_eq_engaged(req).await
                 }
                 "zone.set_eq_band" => self.handle_zone_set_eq_band(req).await,
+                "zone.remove_eq_band" => {
+                    self.handle_zone_remove_eq_band(req).await
+                }
                 "scene.save" => self.handle_scene_save(req).await,
                 "scene.list" => self.handle_scene_list(req).await,
+                "scene.get" => self.handle_scene_get(req).await,
+                "scene.put" => self.handle_scene_put(req).await,
                 "scene.recall" => self.handle_scene_recall(req).await,
                 "scene.remove" => self.handle_scene_remove(req).await,
                 other => Err(PluginError::Permanent(format!(
@@ -2284,12 +2375,25 @@ impl AlsaDeliveryPlugin {
         let payload: OutputVolumeRequest = parse_versioned_payload(req)?;
         let outputs = self.cached_outputs.read().await.clone();
         let follow = self.follow_device().await;
-        let global = self
+        let (card_hint, mixer_hint) = self
+            .active_dac_config
+            .read()
+            .await
+            .as_ref()
+            .map(|a| (a.alsacard_hint.clone(), a.mixer_hint.clone()))
+            .unwrap_or((None, None));
+        let settings = self
             .last_options
             .read()
             .await
             .as_ref()
-            .and_then(|l| GlobalMixer::from_settings(&l.settings));
+            .map(|l| l.settings.clone())
+            .unwrap_or_default();
+        let global = GlobalMixer::resolve(
+            &settings,
+            card_hint.as_deref(),
+            mixer_hint.as_deref(),
+        );
         let id = payload.output_id.as_str();
         let target = self
             .outputs
@@ -2635,8 +2739,9 @@ impl AlsaDeliveryPlugin {
         )
     }
 
-    /// `zone.set_eq_band` — one band of one zone's EQ. Answers
-    /// the zone. Stores and answers; renders nothing.
+    /// `zone.set_eq_band` — one band of one zone's EQ, or one more
+    /// band when the index is the next one past the last. Answers the
+    /// zone. Stores and answers; renders nothing.
     async fn handle_zone_set_eq_band(
         &self,
         req: &Request,
@@ -2663,6 +2768,37 @@ impl AlsaDeliveryPlugin {
             id = %zone.id,
             index = payload.index,
             "zone eq band set"
+        );
+        encode(
+            req,
+            &ZoneResponse {
+                v: PAYLOAD_VERSION,
+                zone,
+            },
+        )
+    }
+
+    /// `zone.remove_eq_band` — take one band out of one zone's EQ;
+    /// the bands after it move up one place. Answers the zone. The
+    /// zone keeps at least one band.
+    async fn handle_zone_remove_eq_band(
+        &self,
+        req: &Request,
+    ) -> Result<Response, PluginError> {
+        let payload: ZoneRemoveEqBandRequest = parse_versioned_payload(req)?;
+        let zone = self
+            .zones
+            .write()
+            .await
+            .remove_eq_band(&payload.id, payload.index)
+            .map_err(|r| Self::zone_refused(req, r))?;
+        self.persist_zones().await;
+        self.publish_eq_claim().await;
+        tracing::info!(
+            plugin = PLUGIN_NAME,
+            id = %zone.id,
+            index = payload.index,
+            "zone eq band removed"
         );
         encode(
             req,
@@ -2719,6 +2855,68 @@ impl AlsaDeliveryPlugin {
             &SceneListResponse {
                 v: PAYLOAD_VERSION,
                 scenes,
+            },
+        )
+    }
+
+    /// `scene.get` — one scene, whole. Reads only: no zone, claim or
+    /// scene changes. An unknown name is refused.
+    async fn handle_scene_get(
+        &self,
+        req: &Request,
+    ) -> Result<Response, PluginError> {
+        let payload: SceneNameRequest = parse_versioned_payload(req)?;
+        let scene = self
+            .scenes
+            .read()
+            .await
+            .get(&payload.name)
+            .map_err(|r| Self::scene_refused(req, r))?
+            .clone();
+        encode(
+            req,
+            &SceneResponse {
+                v: PAYLOAD_VERSION,
+                scene,
+            },
+        )
+    }
+
+    /// `scene.put` — a scene stored as it is given. The scene's zones
+    /// are checked first, against the logical outputs the plugin has
+    /// now, and a scene that would not recall is refused before any
+    /// write. A name a scene already holds is refused unless
+    /// `overwrite` is true. The live zones, the logical outputs, the
+    /// options EQ and the claim are not touched. Answers the scene.
+    async fn handle_scene_put(
+        &self,
+        req: &Request,
+    ) -> Result<Response, PluginError> {
+        let payload: ScenePutRequest = parse_versioned_payload(req)?;
+        let zones = {
+            let logical = self.logical.read().await;
+            let known = Self::known_logical_ids(&logical);
+            zones::check_scene_zones(&known, payload.scene.zones)
+                .map_err(|r| Self::zone_refused(req, r))?
+        };
+        let scene = self
+            .scenes
+            .write()
+            .await
+            .put(&payload.scene.name, zones, payload.overwrite)
+            .map_err(|r| Self::scene_refused(req, r))?;
+        self.persist_scenes().await;
+        tracing::info!(
+            plugin = PLUGIN_NAME,
+            name = %scene.name,
+            zones = scene.zones.len(),
+            "scene stored"
+        );
+        encode(
+            req,
+            &SceneResponse {
+                v: PAYLOAD_VERSION,
+                scene,
             },
         )
     }
@@ -3067,8 +3265,8 @@ struct ZoneListResponse {
     zones: Vec<Zone>,
 }
 
-/// `scene.save`, `scene.recall` and `scene.remove` request: a
-/// name.
+/// `scene.save`, `scene.get`, `scene.recall` and `scene.remove`
+/// request: a name.
 #[derive(Debug, Deserialize)]
 struct SceneNameRequest {
     #[serde(default = "default_payload_version")]
@@ -3082,7 +3280,33 @@ impl HasPayloadVersion for SceneNameRequest {
     }
 }
 
-/// `scene.save`, `scene.recall` and `scene.remove` answer with
+/// `scene.put` request: a scene to store as it is given, and whether
+/// it may replace one of that name.
+#[derive(Debug, Deserialize)]
+struct ScenePutRequest {
+    #[serde(default = "default_payload_version")]
+    v: u32,
+    scene: ScenePutBody,
+    #[serde(default)]
+    overwrite: bool,
+}
+
+/// The scene inside a `scene.put`.
+#[derive(Debug, Deserialize)]
+struct ScenePutBody {
+    name: String,
+    #[serde(default)]
+    zones: Vec<Zone>,
+}
+
+impl HasPayloadVersion for ScenePutRequest {
+    fn payload_version(&self) -> u32 {
+        self.v
+    }
+}
+
+/// `scene.save`, `scene.get`, `scene.put`, `scene.recall` and
+/// `scene.remove` answer with
 /// the scene.
 #[derive(Debug, Serialize)]
 struct SceneResponse {
@@ -3125,6 +3349,21 @@ struct ZoneSetEqBandRequest {
 }
 
 impl HasPayloadVersion for ZoneSetEqBandRequest {
+    fn payload_version(&self) -> u32 {
+        self.v
+    }
+}
+
+/// `zone.remove_eq_band` request: one band out of one zone's EQ.
+#[derive(Debug, Deserialize)]
+struct ZoneRemoveEqBandRequest {
+    #[serde(default = "default_payload_version")]
+    v: u32,
+    id: String,
+    index: u32,
+}
+
+impl HasPayloadVersion for ZoneRemoveEqBandRequest {
     fn payload_version(&self) -> u32 {
         self.v
     }
@@ -3410,6 +3649,52 @@ fn asound_conf_defines_pcm_evo(asound_conf: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The reference template's comments name `pcm.evo_local`; only a
+    /// definition makes a box source-local. Reading the comment as a
+    /// definition rendered every rebind to a PCM nothing opens.
+    #[test]
+    fn the_templates_comment_is_not_an_evo_local_definition() {
+        let template = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../dist/alsa/asound.conf"),
+        )
+        .expect("the reference asound.conf");
+        assert!(
+            template.contains("pcm.evo_local"),
+            "the template still mentions the name in a comment"
+        );
+        assert!(!defines_evo_local(&template));
+        assert!(defines_evo_local("pcm.evo_local {\n    type plug\n}\n"));
+        assert!(defines_evo_local("  pcm.evo_local{\n}\n"));
+        assert!(!defines_evo_local("# pcm.evo_local {\n"));
+        assert!(!defines_evo_local("pcm.evo_local_terminus {\n}\n"));
+    }
+
+    /// On the box that said "quiet" while sound played, the drop-in
+    /// renders the chain head `pcm.evo`, the PCM MPD opens, with the
+    /// null terminus a pause asks for.
+    #[test]
+    fn a_pause_on_the_reference_template_renders_the_pcm_mpd_opens() {
+        let template = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../dist/alsa/asound.conf"),
+        )
+        .expect("the reference asound.conf");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = dir.path().join("asound.conf");
+        std::fs::write(&conf, template).expect("write");
+        let target = AlsaDeliveryPlugin::detect_options_render_target(&conf);
+        assert_eq!(target, options_render::RenderTarget::Main);
+        let body = options_render::render_drop_in_bound(
+            &OptionsSettings::default(),
+            target,
+            &options_render::OutputBinding::Silent,
+        );
+        assert!(body.contains("pcm.evo {"), "{body}");
+        assert!(body.contains("pcm.evo_terminus {\n    type null"), "{body}");
+        assert!(!body.contains("evo_local"), "{body}");
+    }
+
     use super::*;
 
     use std::sync::Mutex;
@@ -3578,8 +3863,11 @@ mod tests {
             "zone.list",
             "zone.set_eq_engaged",
             "zone.set_eq_band",
+            "zone.remove_eq_band",
             "scene.save",
             "scene.list",
+            "scene.get",
+            "scene.put",
             "scene.recall",
             "scene.remove",
         ];
@@ -4389,6 +4677,7 @@ pcm.evo {
     // ----- output verbs: five verbs on one output -----
 
     use crate::outputs::tests::output as seeded_output;
+    use crate::outputs::tests::real_dac;
 
     /// Records every mixer call instead of running `amixer`.
     #[derive(Default)]
@@ -4819,6 +5108,322 @@ pcm.evo {
             "a refused volume is not recorded"
         );
         assert_eq!(rig.mixer.calls.lock().unwrap().len(), 1);
+    }
+
+    /// A device that never saved an option still has a global
+    /// volume: the active DAC's own mixer. A per-output volume on
+    /// that card is refused and moves nothing; another card is not.
+    #[tokio::test]
+    async fn volume_on_the_dac_is_refused_when_no_option_was_ever_saved() {
+        let rig = OutputRig::new().await;
+        *rig.plugin.active_dac_config.write().await = Some(ActiveDacConfig {
+            overlay: "i-sabre-q2m".into(),
+            catalogue_id: None,
+            display_name: None,
+            alsacard_hint: Some("DAC".into()),
+            mixer_hint: Some("Digital".into()),
+            interface: Some("i2s".into()),
+            boot_config_path: String::new(),
+        });
+        assert!(rig.plugin.last_options.read().await.is_none());
+        let err = rig
+            .call(
+                "delivery.set_output_volume",
+                json!({ "v": 1, "output_id": "hw:0,0", "volume": 40 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("global volume"), "{err}");
+        assert!(rig.mixer.calls.lock().unwrap().is_empty());
+        let b = rig
+            .call(
+                "delivery.set_output_volume",
+                json!({ "v": 1, "output_id": "hw:1,0", "volume": 40 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b["output"]["volume"], 40);
+    }
+
+    /// The DAC as `.24` lists it: id `DAC`, long name `I-Sabre Q2M
+    /// DAC`, card 3, with the baseline follow device naming the id.
+    /// Its volume is the global volume and is refused, and a pause
+    /// renders the chain head `pcm.evo` with a null terminus.
+    #[tokio::test]
+    async fn the_real_dac_is_quiet_on_pause_and_its_volume_is_not_an_outputs() {
+        let rig = OutputRig::new().await;
+        *rig.plugin.cached_outputs.write().await =
+            vec![real_dac(), seeded_output(1, "HDMI", Some("PCM"))];
+        *rig.plugin.active_dac_config.write().await = Some(ActiveDacConfig {
+            overlay: "i-sabre-q2m".into(),
+            catalogue_id: None,
+            display_name: None,
+            alsacard_hint: Some("DAC".into()),
+            mixer_hint: Some("Digital".into()),
+            interface: Some("i2s".into()),
+            boot_config_path: String::new(),
+        });
+        let err = rig
+            .call(
+                "delivery.set_output_volume",
+                json!({ "v": 1, "output_id": "hw:3,0", "volume": 40 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("global volume"), "{err}");
+        assert!(rig.mixer.calls.lock().unwrap().is_empty());
+
+        let paused = rig.verb("delivery.pause_output", "hw:3,0").await.unwrap();
+        assert_eq!(paused["output"]["playing"], false);
+        let quiet = rig.drop_in().await;
+        assert!(quiet.contains("pcm.evo {"), "{quiet}");
+        assert!(
+            quiet.contains("pcm.evo_terminus {\n    type null"),
+            "{quiet}"
+        );
+
+        let played = rig.verb("delivery.play_output", "hw:3,0").await.unwrap();
+        assert_eq!(played["output"]["playing"], true);
+        let sound = rig.drop_in().await;
+        assert!(
+            sound.contains("pcm.evo_terminus {\n    type hw\n    card \"3\""),
+            "{sound}"
+        );
+    }
+
+    /// A querier that has not seen the settings subject announced
+    /// for the first `unannounced` resolves, and a subscriber that
+    /// holds a current state and a live stream.
+    struct FakeSubjects {
+        unannounced: std::sync::atomic::AtomicUsize,
+        resolves: std::sync::atomic::AtomicUsize,
+        current: Option<Value>,
+        updates: tokio::sync::broadcast::Sender<
+            evo_plugin_sdk::contract::SubjectStateUpdate,
+        >,
+    }
+
+    impl SubjectQuerier for FakeSubjects {
+        fn describe_alias<'a>(
+            &'a self,
+            _subject_id: String,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            Option<evo_plugin_sdk::contract::AliasRecord>,
+                            evo_plugin_sdk::contract::ReportError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(None) })
+        }
+        fn describe_subject_with_aliases<'a>(
+            &'a self,
+            _subject_id: String,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            evo_plugin_sdk::contract::SubjectQueryResult,
+                            evo_plugin_sdk::contract::ReportError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Err(evo_plugin_sdk::contract::ReportError::Deregistered)
+            })
+        }
+        fn resolve_addressing<'a>(
+            &'a self,
+            _addressing: ExternalAddressing,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            Option<String>,
+                            evo_plugin_sdk::contract::ReportError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                self.resolves
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.unannounced.load(std::sync::atomic::Ordering::SeqCst)
+                    > 0
+                {
+                    self.unannounced
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(None)
+                } else {
+                    Ok(Some("settings-1".to_string()))
+                }
+            })
+        }
+    }
+
+    impl SubjectStateSubscriber for FakeSubjects {
+        fn subscribe_subject<'a>(
+            &'a self,
+            canonical_id: String,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            evo_plugin_sdk::contract::SubjectStateStream,
+                            evo_plugin_sdk::contract::ReportError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(evo_plugin_sdk::contract::SubjectStateStream::new(
+                    self.updates.subscribe(),
+                    canonical_id,
+                ))
+            })
+        }
+        fn current_state<'a>(
+            &'a self,
+            _canonical_id: String,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            Option<Value>,
+                            evo_plugin_sdk::contract::ReportError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let current = self.current.clone();
+            Box::pin(async move { Ok(current) })
+        }
+    }
+
+    #[derive(Default)]
+    struct QuietEmitter;
+
+    impl HappeningEmitter for QuietEmitter {
+        fn emit_plugin_event<'a>(
+            &'a self,
+            _event_type: String,
+            _payload: Value,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            (),
+                            evo_plugin_sdk::contract::ReportError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+        fn emit_audio_playback_ended<'a>(
+            &'a self,
+            _claim_uri: Option<String>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            (),
+                            evo_plugin_sdk::contract::ReportError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Run the observer against the fakes; the shutdown handle
+    /// comes back with the task.
+    fn run_observer(
+        rig: &OutputRig,
+        subjects: Arc<FakeSubjects>,
+    ) -> (tokio::task::JoinHandle<()>, Arc<Notify>) {
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn(AlsaDeliveryPlugin::run_options_observer(
+            Arc::clone(&subjects) as Arc<dyn SubjectQuerier>,
+            subjects as Arc<dyn SubjectStateSubscriber>,
+            rig.plugin.drop_in_renderer(),
+            rig.plugin.eq_claim_publisher(),
+            Arc::new(QuietEmitter) as Arc<dyn HappeningEmitter>,
+            AlsaDeliveryPlugin::options_addressing(),
+            Arc::clone(&shutdown),
+        ));
+        (task, shutdown)
+    }
+
+    /// A settings subject that is announced after this plugin
+    /// loads is still observed, and the state it already holds
+    /// is rendered at once. The observer used to give up at the
+    /// first "not yet announced" and so rendered nothing from any
+    /// gesture for the whole session.
+    #[tokio::test(start_paused = true)]
+    async fn the_options_observer_waits_for_the_subject_and_seeds_from_it() {
+        let rig = OutputRig::new().await;
+        let (updates, _keep) = tokio::sync::broadcast::channel(8);
+        let subjects = Arc::new(FakeSubjects {
+            unannounced: std::sync::atomic::AtomicUsize::new(3),
+            resolves: std::sync::atomic::AtomicUsize::new(0),
+            current: Some(json!({
+                "mixer_type": "software",
+                "output_device": "hw:3,0"
+            })),
+            updates,
+        });
+        let (task, shutdown) = run_observer(&rig, Arc::clone(&subjects));
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(
+            subjects.resolves.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "three unannounced answers, then the subject"
+        );
+        let body = rig.drop_in().await;
+        assert!(body.contains("type softvol"), "{body}");
+        shutdown.notify_one();
+        let _ = task.await;
+    }
+
+    /// An update after the seed re-renders the drop-in.
+    #[tokio::test(start_paused = true)]
+    async fn an_options_update_after_the_seed_is_rendered() {
+        let rig = OutputRig::new().await;
+        let (updates, _keep) = tokio::sync::broadcast::channel(8);
+        let subjects = Arc::new(FakeSubjects {
+            unannounced: std::sync::atomic::AtomicUsize::new(0),
+            resolves: std::sync::atomic::AtomicUsize::new(0),
+            current: Some(json!({ "mixer_type": "none" })),
+            updates: updates.clone(),
+        });
+        let (task, shutdown) = run_observer(&rig, Arc::clone(&subjects));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!rig.drop_in().await.contains("type softvol"));
+        updates
+            .send(evo_plugin_sdk::contract::SubjectStateUpdate {
+                canonical_id: "settings-1".to_string(),
+                subject_type: "settings".to_string(),
+                state: Some(json!({ "mixer_type": "software" })),
+                modified_at_ms: 1,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(rig.drop_in().await.contains("type softvol"));
+        shutdown.notify_one();
+        let _ = task.await;
     }
 
     /// Enabled flags and volumes survive a restart on the same
@@ -5743,6 +6348,96 @@ pcm.evo {
         assert_eq!(rig.drop_in().await, "");
     }
 
+    /// A zone's EQ grows one band at a time to 31 and shrinks back,
+    /// through the verbs; the answer carries what was kept; the
+    /// limits are refusals that change nothing.
+    #[tokio::test]
+    async fn a_zone_eq_grows_and_shrinks_through_the_verbs() {
+        let rig = OutputRig::new().await.with_zones().await;
+        rig.call("zone.add", json!({ "v": 1, "name": "Down", "logical_output_ids": ["logical:1"] }))
+            .await
+            .unwrap();
+        let bands = |v: &serde_json::Value| {
+            v["zone"]["eq"]["bands"].as_array().unwrap().len()
+        };
+
+        // The first added band is index 10; the answer carries it kept
+        // to a tenth of a dB and a hundredth of a Q.
+        let grown = rig
+            .call("zone.set_eq_band", json!({ "v": 1, "id": "zone:1", "index": 10, "freq_hz": 8000, "gain_db": 3.12, "q": 1.234 }))
+            .await
+            .unwrap();
+        assert_eq!(bands(&grown), 11);
+        assert_eq!(grown["zone"]["eq"]["bands"][10]["freq_hz"], 8000);
+        assert_eq!(grown["zone"]["eq"]["bands"][10]["gain_db"], 3.1);
+        assert_eq!(grown["zone"]["eq"]["bands"][10]["q"], 1.23);
+
+        for n in 11..31 {
+            let r = rig
+                .call("zone.set_eq_band", json!({ "v": 1, "id": "zone:1", "index": n, "freq_hz": 100 + n, "gain_db": 0.0, "q": 1.0 }))
+                .await
+                .unwrap();
+            assert_eq!(bands(&r), n + 1);
+        }
+        let full = rig.call("zone.list", json!({ "v": 1 })).await.unwrap();
+        let err = rig
+            .call("zone.set_eq_band", json!({ "v": 1, "id": "zone:1", "index": 31, "freq_hz": 500, "gain_db": 0.0, "q": 1.0 }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("already has 31 bands"), "{err}");
+        assert_eq!(
+            rig.call("zone.list", json!({ "v": 1 })).await.unwrap(),
+            full
+        );
+
+        // Take one out: the rest move up.
+        let after = rig
+            .call(
+                "zone.remove_eq_band",
+                json!({ "v": 1, "id": "zone:1", "index": 10 }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bands(&after), 30);
+        assert_eq!(after["zone"]["eq"]["bands"][10]["freq_hz"], 111);
+        let err = rig
+            .call(
+                "zone.remove_eq_band",
+                json!({ "v": 1, "id": "zone:1", "index": 99 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("band index 99 is out of range"), "{err}");
+        let err = rig
+            .call(
+                "zone.remove_eq_band",
+                json!({ "v": 1, "id": "zone:9", "index": 0 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("unknown zone"), "{err}");
+
+        // Down to one band; the last stays.
+        for _ in 0..29 {
+            rig.call(
+                "zone.remove_eq_band",
+                json!({ "v": 1, "id": "zone:1", "index": 0 }),
+            )
+            .await
+            .unwrap();
+        }
+        let err = rig
+            .call(
+                "zone.remove_eq_band",
+                json!({ "v": 1, "id": "zone:1", "index": 0 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("keeps at least 1 band"), "{err}");
+        let one = rig.call("zone.list", json!({ "v": 1 })).await.unwrap();
+        assert_eq!(one["zones"][0]["eq"]["bands"].as_array().unwrap().len(), 1);
+    }
+
     /// Unknown zone, index out of range, and each field out of
     /// range are refused; the refusal names the field; the zone
     /// stays as it was.
@@ -5762,10 +6457,10 @@ pcm.evo {
             .unwrap_err();
         assert!(err.contains("unknown zone"), "{err}");
         let err = rig
-            .call("zone.set_eq_band", json!({ "v": 1, "id": "zone:1", "index": 10, "freq_hz": 1000, "gain_db": 0.0, "q": 1.0 }))
+            .call("zone.set_eq_band", json!({ "v": 1, "id": "zone:1", "index": 11, "freq_hz": 1000, "gain_db": 0.0, "q": 1.0 }))
             .await
             .unwrap_err();
-        assert!(err.contains("band index 10 is out of range"), "{err}");
+        assert!(err.contains("band index 11 is out of range"), "{err}");
         for (payload, field) in [
             (
                 json!({ "freq_hz": 19, "gain_db": 0.0, "q": 1.0 }),
@@ -6116,7 +6811,7 @@ pcm.evo {
     }
 
     /// Every path that can move the claim republishes it: the
-    /// eight logical-output and zone handlers, the output-verb
+    /// nine logical-output and zone handlers, the output-verb
     /// rebind, the binding release at unload, the options
     /// observer after its render, and both hardware-observer
     /// republishes. Nothing in the claim path renders or mixes.
@@ -6126,8 +6821,8 @@ pcm.evo {
         let production = lib.split("#[cfg(test)]\nmod tests").next().unwrap();
         assert_eq!(
             production.matches("self.publish_eq_claim().await;").count(),
-            11,
-            "eight handlers, the rebind, the release, the scene recall"
+            12,
+            "nine handlers, the rebind, the release, the scene recall"
         );
         let observer_start =
             production.find("async fn spawn_options_observer").unwrap();
@@ -6301,6 +6996,295 @@ pcm.evo {
             rig.call("scene.list", json!({ "v": 1 })).await.unwrap()["scenes"],
             json!(["Empty"])
         );
+    }
+
+    fn put_zone(id: &str, name: &str, logical: &[&str], bands: usize) -> Value {
+        json!({
+            "id": id,
+            "name": name,
+            "logical_output_ids": logical,
+            "eq": {
+                "engaged": true,
+                "bands": (0..bands)
+                    .map(|i| json!({ "freq_hz": 100 + i as u32, "gain_db": 1.5, "q": 1.25 }))
+                    .collect::<Vec<_>>(),
+            },
+        })
+    }
+
+    /// `scene.get` answers a scene whole and changes nothing: not a
+    /// zone, not the claim, not the scene list.
+    #[tokio::test]
+    async fn a_scene_is_read_whole_and_reading_changes_nothing() {
+        let rig = OutputRig::new().await.with_zones().await;
+        rig.call("zone.add", json!({ "v": 1, "name": "Down", "logical_output_ids": ["logical:1"] })).await.unwrap();
+        let saved = rig
+            .call("scene.save", json!({ "v": 1, "name": "Evening" }))
+            .await
+            .unwrap();
+        rig.call("zone.remove", json!({ "v": 1, "id": "zone:1" }))
+            .await
+            .unwrap();
+        let live = zones_now(&rig).await;
+        let claims = rig.claim_count();
+        let got = rig
+            .call("scene.get", json!({ "v": 1, "name": " evening " }))
+            .await
+            .unwrap();
+        assert_eq!(got, saved, "the scene as it was saved");
+        assert_eq!(zones_now(&rig).await, live, "no zone moved");
+        assert_eq!(rig.claim_count(), claims, "no claim published");
+        let err = rig
+            .call("scene.get", json!({ "v": 1, "name": "Nope" }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("unknown scene"), "{err}");
+    }
+
+    /// `scene.put` stores a scene as given, touches no live zone,
+    /// publishes no claim, and the scene recalls afterwards under its
+    /// own ids.
+    #[tokio::test]
+    async fn a_scene_is_stored_as_given_and_touches_no_live_zone() {
+        let rig = OutputRig::new().await.with_zones().await;
+        rig.call("zone.add", json!({ "v": 1, "name": "Live", "logical_output_ids": ["logical:1"] })).await.unwrap();
+        let live = zones_now(&rig).await;
+        let claims = rig.claim_count();
+        let zones = json!([
+            put_zone("zone:7", "Downstairs", &["logical:1"], 12),
+            put_zone("zone:9", " Upstairs ", &["logical:2"], 1),
+        ]);
+        let put = rig
+            .call(
+                "scene.put",
+                json!({ "v": 1, "scene": { "name": " Away ", "zones": zones } }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put["scene"]["name"], "Away");
+        assert_eq!(put["scene"]["zones"][1]["name"], "Upstairs");
+        assert_eq!(
+            put["scene"]["zones"][0]["eq"]["bands"]
+                .as_array()
+                .unwrap()
+                .len(),
+            12
+        );
+        assert_eq!(zones_now(&rig).await, live, "no live zone moved");
+        assert_eq!(rig.claim_count(), claims, "no claim published");
+        assert_eq!(
+            rig.call("scene.get", json!({ "v": 1, "name": "away" }))
+                .await
+                .unwrap(),
+            put,
+            "what was put is what is read"
+        );
+        assert_eq!(
+            rig.call("scene.list", json!({ "v": 1 })).await.unwrap()["scenes"],
+            json!(["Away"])
+        );
+        let file = tokio::fs::read_to_string(
+            rig.dir.path().join(SceneStore::FILE_NAME),
+        )
+        .await
+        .unwrap();
+        assert!(file.contains("Away"), "persisted: {file}");
+
+        rig.call("scene.recall", json!({ "v": 1, "name": "Away" }))
+            .await
+            .unwrap();
+        let after = zones_now(&rig).await;
+        assert_eq!(after[0]["id"], "zone:7");
+        assert_eq!(after[1]["id"], "zone:9");
+        let added = rig
+            .call(
+                "zone.add",
+                json!({ "v": 1, "name": "Porch", "logical_output_ids": [] }),
+            )
+            .await;
+        assert!(added.is_err());
+    }
+
+    /// A band's gain and Q are kept to their steps when a scene is put,
+    /// as when the band is set on a live zone.
+    #[tokio::test]
+    async fn a_put_scene_keeps_gain_and_q_to_their_steps() {
+        let rig = OutputRig::new().await.with_zones().await;
+        let mut z = put_zone("zone:1", "Down", &["logical:1"], 1);
+        z["eq"]["bands"][0] =
+            json!({ "freq_hz": 250, "gain_db": 2.46, "q": 0.333 });
+        let put = rig
+            .call(
+                "scene.put",
+                json!({ "v": 1, "scene": { "name": "S", "zones": [z] } }),
+            )
+            .await
+            .unwrap();
+        let band = &put["scene"]["zones"][0]["eq"]["bands"][0];
+        assert_eq!(band["gain_db"], json!(2.5));
+        assert_eq!(band["q"], json!(0.33));
+    }
+
+    /// Every way a scene is not one that would recall is refused before
+    /// any write: the scene list and its file stay as they were.
+    #[tokio::test]
+    async fn a_scene_that_would_not_recall_is_refused_and_nothing_is_stored() {
+        let rig = OutputRig::new().await.with_zones().await;
+        rig.call("scene.save", json!({ "v": 1, "name": "Held" }))
+            .await
+            .unwrap();
+        let path = rig.dir.path().join(SceneStore::FILE_NAME);
+        let file_before = tokio::fs::read(&path).await.unwrap();
+        let mut over_range = put_zone("zone:1", "A", &["logical:1"], 2);
+        over_range["eq"]["bands"][1]["gain_db"] = json!(15.01);
+        let mut low_freq = put_zone("zone:1", "A", &["logical:1"], 2);
+        low_freq["eq"]["bands"][0]["freq_hz"] = json!(19);
+        let mut low_q = put_zone("zone:1", "A", &["logical:1"], 2);
+        low_q["eq"]["bands"][0]["q"] = json!(0.05);
+        let cases: Vec<(&str, Value, &str)> = vec![
+            (
+                "empty name",
+                json!({ "name": "  ", "zones": [] }),
+                "needs a name",
+            ),
+            (
+                "long name",
+                json!({ "name": "x".repeat(65), "zones": [] }),
+                "at most 64",
+            ),
+            (
+                "bad zone id",
+                json!({ "name": "S", "zones": [put_zone("zone:x", "A", &["logical:1"], 1)] }),
+                "zone:<n>",
+            ),
+            (
+                "duplicate zone id",
+                json!({ "name": "S", "zones": [
+                    put_zone("zone:1", "A", &["logical:1"], 1),
+                    put_zone("zone:1", "B", &["logical:2"], 1)] }),
+                "named twice",
+            ),
+            (
+                "duplicate zone name",
+                json!({ "name": "S", "zones": [
+                    put_zone("zone:1", "Same", &["logical:1"], 1),
+                    put_zone("zone:2", "same", &["logical:2"], 1)] }),
+                "named twice",
+            ),
+            (
+                "empty zone name",
+                json!({ "name": "S", "zones": [put_zone("zone:1", " ", &["logical:1"], 1)] }),
+                "needs a name",
+            ),
+            (
+                "no logical outputs",
+                json!({ "name": "S", "zones": [put_zone("zone:1", "A", &[], 1)] }),
+                "at least one logical output",
+            ),
+            (
+                "unknown logical output",
+                json!({ "name": "S", "zones": [put_zone("zone:1", "A", &["logical:99"], 1)] }),
+                "unknown logical output",
+            ),
+            (
+                "logical output twice in a zone",
+                json!({ "name": "S", "zones": [put_zone("zone:1", "A", &["logical:1", "logical:1"], 1)] }),
+                "named twice",
+            ),
+            (
+                "logical output in two zones",
+                json!({ "name": "S", "zones": [
+                    put_zone("zone:1", "A", &["logical:1"], 1),
+                    put_zone("zone:2", "B", &["logical:1"], 1)] }),
+                "one zone at most",
+            ),
+            (
+                "no bands",
+                json!({ "name": "S", "zones": [put_zone("zone:1", "A", &["logical:1"], 0)] }),
+                "has 0",
+            ),
+            (
+                "too many bands",
+                json!({ "name": "S", "zones": [put_zone("zone:1", "A", &["logical:1"], 32)] }),
+                "has 32",
+            ),
+            (
+                "gain over",
+                json!({ "name": "S", "zones": [over_range] }),
+                "gain_db",
+            ),
+            (
+                "freq under",
+                json!({ "name": "S", "zones": [low_freq] }),
+                "freq_hz",
+            ),
+            ("q under", json!({ "name": "S", "zones": [low_q] }), "q "),
+            (
+                "the name is held",
+                json!({ "name": "held", "zones": [] }),
+                "already exists",
+            ),
+        ];
+        for (label, scene, want) in cases {
+            let err = rig
+                .call("scene.put", json!({ "v": 1, "scene": scene }))
+                .await
+                .unwrap_err();
+            assert!(err.contains(want), "{label}: {err}");
+            assert_eq!(
+                tokio::fs::read(&path).await.unwrap(),
+                file_before,
+                "{label}: nothing written"
+            );
+        }
+        assert_eq!(
+            rig.call("scene.list", json!({ "v": 1 })).await.unwrap()["scenes"],
+            json!(["Held"])
+        );
+    }
+
+    /// A name a scene holds is refused unless `overwrite` is true, then
+    /// replaced in place with the spelling just given; the 33rd scene is
+    /// refused.
+    #[tokio::test]
+    async fn a_put_replaces_a_scene_only_when_asked_and_stops_at_the_cap() {
+        let rig = OutputRig::new().await.with_zones().await;
+        let put = |name: &str, overwrite: Option<bool>| {
+            let mut body =
+                json!({ "v": 1, "scene": { "name": name, "zones": [] } });
+            if let Some(o) = overwrite {
+                body["overwrite"] = json!(o);
+            }
+            body
+        };
+        rig.call("scene.put", put("Alpha", None)).await.unwrap();
+        rig.call("scene.put", put("Beta", None)).await.unwrap();
+        assert!(rig.call("scene.put", put("ALPHA", None)).await.is_err());
+        assert!(rig
+            .call("scene.put", put("ALPHA", Some(false)))
+            .await
+            .is_err());
+        let r = rig
+            .call("scene.put", put("ALPHA", Some(true)))
+            .await
+            .unwrap();
+        assert_eq!(r["scene"]["name"], "ALPHA");
+        assert_eq!(
+            rig.call("scene.list", json!({ "v": 1 })).await.unwrap()["scenes"],
+            json!(["ALPHA", "Beta"]),
+            "replaced in place"
+        );
+        for i in 0..30 {
+            rig.call("scene.put", put(&format!("S{i}"), None))
+                .await
+                .unwrap();
+        }
+        let err = rig.call("scene.put", put("Over", None)).await.unwrap_err();
+        assert!(err.contains("already 32 scenes"), "{err}");
+        assert!(rig
+            .call("scene.put", put("ALPHA", Some(true)))
+            .await
+            .is_ok());
     }
 
     /// A refused recall changes no zone: an unknown name, a
