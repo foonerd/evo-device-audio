@@ -11,12 +11,19 @@
 //! handle; MPD must close and reopen for the new composition to
 //! take effect.
 //!
-//! This watcher closes that loop. On every observed change
-//! under `/etc/asound.d/` it dispatches a `CycleOutput`
-//! supervisor command, which sends `disableoutput 0` +
-//! `enableoutput 0` over the MPD wire protocol. MPD reopens
-//! against the post-change drop-in stack — no `systemctl
-//! restart mpd`, no fragment rewrite, no plugin reload.
+//! This watcher closes that loop. A running MPD keeps the ALSA
+//! configuration it loaded when it started: closing and reopening
+//! its output (`disableoutput` + `enableoutput`) reopens the same
+//! handle against the same stale configuration, which was seen on
+//! the reference device (a paused output kept the DAC open through
+//! a cycle, through a touched `asound.conf`, and only a process
+//! restart moved it). So on every observed change under
+//! `/etc/asound.d/` the watcher restarts MPD through the plugin's
+//! own restarter (the `mpd_systemctl_restart` intent and its
+//! narrow NOPASSWD drop-in, the same path a fragment rewrite
+//! uses), and when the player was playing it resumes playback
+//! afterwards, because MPD restores a paused queue. The output
+//! cycle stays as the fallback when no restarter is available.
 //!
 //! Detection mechanism: mtime polling at a fixed interval. The
 //! directory contents change only on operator gestures
@@ -52,6 +59,7 @@ use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::interval;
 
+use crate::mpd_restart::MpdRestarter;
 use crate::playback_supervisor::SupervisorCommandSender;
 
 /// Directory the watcher observes. The bootstrap installs this
@@ -97,15 +105,21 @@ impl AsoundWatcherHandle {
 /// dispatch when no custody is active (no MPD output to cycle).
 pub(crate) fn spawn(
     active_command_sender: Arc<Mutex<Option<SupervisorCommandSender>>>,
+    restarter: Arc<dyn MpdRestarter>,
 ) -> AsoundWatcherHandle {
     let shutdown = Arc::new(Notify::new());
-    let task = tokio::spawn(run(Arc::clone(&shutdown), active_command_sender));
+    let task = tokio::spawn(run(
+        Arc::clone(&shutdown),
+        active_command_sender,
+        restarter,
+    ));
     AsoundWatcherHandle { shutdown, task }
 }
 
 async fn run(
     shutdown: Arc<Notify>,
     active_command_sender: Arc<Mutex<Option<SupervisorCommandSender>>>,
+    restarter: Arc<dyn MpdRestarter>,
 ) {
     let mut last: HashMap<PathBuf, SystemTime> = HashMap::new();
     let mut seeded = false;
@@ -129,9 +143,10 @@ async fn run(
                         dir = ASOUND_DROP_IN_DIR,
                         prior_entries = last.len(),
                         current_entries = current.len(),
-                        "asound composition change detected; cycling MPD output"
+                        "asound composition change detected; restarting MPD"
                     );
-                    dispatch_cycle_output(&active_command_sender).await;
+                    let sender = active_command_sender.lock().await.clone();
+                    reload_mpd(sender.as_ref(), restarter.as_ref()).await;
                 }
                 last = current;
                 seeded = true;
@@ -160,39 +175,65 @@ fn snapshot_mtimes() -> HashMap<PathBuf, SystemTime> {
     out
 }
 
-/// Dispatch a `CycleOutput` to the currently-active custody's
-/// supervisor. No-op when no custody is active or the dispatch
-/// fails (the next change retries).
-async fn dispatch_cycle_output(
-    cell: &Arc<Mutex<Option<SupervisorCommandSender>>>,
+/// What the reload needs when a restart is not possible: a way to
+/// cycle the output.
+trait Cycle {
+    async fn cycle_output(&self) -> Result<(), String>;
+}
+
+impl Cycle for SupervisorCommandSender {
+    async fn cycle_output(&self) -> Result<(), String> {
+        SupervisorCommandSender::cycle_output(self)
+            .await
+            .map_err(|e| format!("{e:?}"))
+    }
+}
+
+/// Make a running MPD take the changed composition.
+///
+/// MPD is restarted through the plugin's restarter. That restarter
+/// keeps a playing player playing (see `keep_playing`), so the
+/// operator hears the gap of a restart, not a stopped player. When
+/// the restart is refused or unavailable the output is cycled
+/// instead, which is the best a running MPD can do, and the warning
+/// says that the change applies at the next MPD start.
+async fn reload_mpd<C: Cycle>(
+    custody: Option<&C>,
+    restarter: &dyn MpdRestarter,
 ) {
-    let sender = {
-        let guard = cell.lock().await;
-        guard.as_ref().cloned()
-    };
-    let Some(sender) = sender else {
-        tracing::debug!(
-            target = "asound_watcher",
-            "asound change observed but no active custody; skipping cycle"
-        );
-        return;
-    };
-    match sender.cycle_output().await {
+    match restarter.restart().await {
         Ok(()) => tracing::info!(
             target = "asound_watcher",
-            "MPD output cycled successfully"
+            strategy = restarter.strategy_name(),
+            "MPD restarted to take the asound composition"
         ),
-        Err(e) => tracing::warn!(
-            target = "asound_watcher",
-            error = ?e,
-            "MPD output cycle dispatch failed; will retry on next change"
-        ),
+        Err(reason) => {
+            tracing::warn!(
+                target = "asound_watcher",
+                reason = %reason,
+                "MPD restart unavailable; cycling the output instead, so the \
+                 change applies at the next MPD start"
+            );
+            if let Some(c) = custody {
+                if let Err(e) = c.cycle_output().await {
+                    tracing::warn!(
+                        target = "asound_watcher",
+                        error = %e,
+                        "MPD output cycle failed"
+                    );
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::Mutex as StdMutex;
+
+    use crate::mpd_restart::{FailingRestarter, NoOpRestarter};
 
     #[test]
     fn snapshot_handles_missing_directory_without_panicking() {
@@ -201,5 +242,57 @@ mod tests {
         // assert it returns a HashMap (possibly empty).
         let s = snapshot_mtimes();
         let _: HashMap<PathBuf, SystemTime> = s;
+    }
+
+    /// Records the cycles the reload asked for.
+    struct Recorder {
+        cycles: StdMutex<usize>,
+    }
+
+    impl Cycle for Recorder {
+        async fn cycle_output(&self) -> Result<(), String> {
+            *self.cycles.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    /// A restart that goes is the whole job: no cycle.
+    #[tokio::test]
+    async fn a_restart_that_goes_is_not_followed_by_a_cycle() {
+        let restarter = NoOpRestarter::new();
+        let c = Recorder {
+            cycles: StdMutex::new(0),
+        };
+        reload_mpd(Some(&c), &restarter).await;
+        assert_eq!(restarter.call_count(), 1);
+        assert_eq!(*c.cycles.lock().unwrap(), 0);
+    }
+
+    /// With no custody the restart is still the whole job.
+    #[tokio::test]
+    async fn with_no_custody_mpd_is_still_restarted() {
+        let restarter = NoOpRestarter::new();
+        reload_mpd::<Recorder>(None, &restarter).await;
+        assert_eq!(restarter.call_count(), 1);
+    }
+
+    /// When the restart is refused the output is cycled instead.
+    #[tokio::test]
+    async fn a_refused_restart_falls_back_to_the_output_cycle() {
+        let restarter = FailingRestarter::new("sudo refused");
+        let c = Recorder {
+            cycles: StdMutex::new(0),
+        };
+        reload_mpd(Some(&c), &restarter).await;
+        assert_eq!(restarter.call_count(), 1);
+        assert_eq!(*c.cycles.lock().unwrap(), 1);
+    }
+
+    /// A refusal with nothing to cycle ends quietly.
+    #[tokio::test]
+    async fn a_refused_restart_with_no_custody_ends_quietly() {
+        let restarter = FailingRestarter::new("sudo refused");
+        reload_mpd::<Recorder>(None, &restarter).await;
+        assert_eq!(restarter.call_count(), 1);
     }
 }

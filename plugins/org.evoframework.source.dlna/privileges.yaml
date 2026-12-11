@@ -17,7 +17,7 @@ capability_intent:
   - id: contentdirectory_http
     need: HTTP GET device description + HTTP POST SOAP Browse/resolve against discovered control URLs.
     access_path: network/tcp
-    failure_mode: browse/resolve verbs return PluginError::Transient; steward keeps running.
+    failure_mode: "A failed exchange with the device (connect error, the 12 s timeout, a non-2xx answer to a browse, a UPnP fault, a missing or unparseable Result, a result with no playable resource) returns PluginError::Transient from browse, resolve, refresh and play_now. An unknown service_id or an undecodable payload is PluginError::Permanent. The steward keeps running."
 
 required_binaries: []
 required_kernel_modules: []

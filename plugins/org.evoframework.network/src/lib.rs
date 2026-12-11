@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use crate::nmcli_dispatch::{
     AutoPrivilegedExec, DirectExec, PrivilegedExec, INTENT_IW_INVOCATION,
-    INTENT_NMCLI_INVOCATION, INTENT_RFKILL_INVOCATION,
+    INTENT_NMCLI_INVOCATION,
 };
 
 use base64::Engine;
@@ -203,10 +203,6 @@ struct PluginConfig {
     /// AP vif lifecycle. Overridable via `EVO_NETWORK_IW`.
     /// Default `/usr/sbin/iw`.
     iw_path: String,
-    /// `rfkill` binary path for hardware / software radio
-    /// block toggle. Overridable via `EVO_NETWORK_RFKILL`.
-    /// Default `/usr/sbin/rfkill`.
-    rfkill_path: String,
     /// `curl` binary path for the reachability supervisor's
     /// whole-system connectivity probe (unbound; whichever
     /// interface the routing table picks). Overridable via
@@ -230,9 +226,6 @@ struct PluginConfig {
     /// Timeout applied to single `iw` invocations. Default
     /// 5000 ms; tunable via `EVO_NETWORK_IW_TIMEOUT_MS`.
     iw_timeout_ms: u64,
-    /// Timeout applied to single `rfkill` invocations. Default
-    /// 2000 ms; tunable via `EVO_NETWORK_RFKILL_TIMEOUT_MS`.
-    rfkill_timeout_ms: u64,
     curl_timeout_ms: u64,
     scan_cache_ttl_ms: u64,
     /// Where an imaging tool may have left Wi-Fi credentials on the
@@ -293,11 +286,6 @@ impl PluginConfig {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "/usr/sbin/iw".to_string());
-        let rfkill_path = std::env::var("EVO_NETWORK_RFKILL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "/usr/sbin/rfkill".to_string());
         let curl_path = std::env::var("EVO_NETWORK_CURL")
             .ok()
             .map(|v| v.trim().to_string())
@@ -313,11 +301,6 @@ impl PluginConfig {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|v| *v >= 100)
             .unwrap_or(5000);
-        let rfkill_timeout_ms = std::env::var("EVO_NETWORK_RFKILL_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|v| *v >= 100)
-            .unwrap_or(2000);
         // An explicitly empty override turns the file source off,
         // which is distinct from an absent override falling back to
         // the shipped locations.
@@ -337,7 +320,6 @@ impl PluginConfig {
         Self {
             nmcli_path: "/usr/bin/nmcli".to_string(),
             iw_path,
-            rfkill_path,
             curl_path,
             captive_probe_path,
             default_wifi_iface: "wlan0".to_string(),
@@ -346,7 +328,6 @@ impl PluginConfig {
             require_encrypted_secrets,
             nmcli_timeout_ms: 8000,
             iw_timeout_ms,
-            rfkill_timeout_ms,
             curl_timeout_ms: 30000,
             scan_cache_ttl_ms: 3000,
             boot_wifi_conf_paths,
@@ -366,7 +347,6 @@ impl PluginConfig {
         }
         for (key, slot) in [
             ("iw_path", &mut out.iw_path),
-            ("rfkill_path", &mut out.rfkill_path),
             ("curl_path", &mut out.curl_path),
             ("captive_probe_path", &mut out.captive_probe_path),
         ] {
@@ -380,10 +360,7 @@ impl PluginConfig {
                 *slot = t.to_string();
             }
         }
-        for (key, slot) in [
-            ("iw_timeout_ms", &mut out.iw_timeout_ms),
-            ("rfkill_timeout_ms", &mut out.rfkill_timeout_ms),
-        ] {
+        for (key, slot) in [("iw_timeout_ms", &mut out.iw_timeout_ms)] {
             if let Some(v) = table.get(key).and_then(|v| v.as_integer()) {
                 if v < 100 {
                     return Err(PluginError::Permanent(format!(
@@ -2086,8 +2063,6 @@ pub struct NmInner {
     pub(crate) auto_dispatcher: Option<Arc<AutoPrivilegedExec>>,
     /// Privilege dispatcher for every `iw` invocation.
     pub(crate) iw_exec: Option<Arc<AutoPrivilegedExec>>,
-    /// Privilege dispatcher for every `rfkill` invocation.
-    pub(crate) rfkill_exec: Option<Arc<AutoPrivilegedExec>>,
     // `curl_exec` field retired per the connectivity-check redesign: routine connectivity
     // probes are GETs on public endpoints that need no elevation. A
     // future captive-portal credential-submission flow will declare
@@ -2111,6 +2086,9 @@ pub struct NmInner {
     /// Operator's per-radio Wi-Fi preference. Defaults to `true`
     /// so a fresh install matches "Wi-Fi on outside flight mode".
     pub(crate) wifi_preference_enabled: std::sync::atomic::AtomicBool,
+    /// The Wi-Fi netdevs the host had at the last look, for the
+    /// hotplug re-apply.
+    pub(crate) wifi_netdevs: std::sync::Mutex<wifi_roles::NetdevWatch>,
     /// Per-ifname scan cache. Reader / writer guarded by an
     /// async-friendly Mutex; entries expire after
     /// [`PluginConfig::scan_cache_ttl_ms`].
@@ -2181,12 +2159,12 @@ impl NmInner {
             dispatcher: Arc::new(DirectExec::new()),
             auto_dispatcher: None,
             iw_exec: None,
-            rfkill_exec: None,
             subject_announcer: None,
             require_encrypted_secrets,
             loaded: std::sync::atomic::AtomicBool::new(false),
             wifi_flight_mode_enabled: std::sync::atomic::AtomicBool::new(false),
             wifi_preference_enabled: std::sync::atomic::AtomicBool::new(true),
+            wifi_netdevs: std::sync::Mutex::default(),
             happening_emitter: None,
             scan_cache: tokio::sync::Mutex::new(HashMap::new()),
             requests_handled: std::sync::atomic::AtomicU64::new(0),
@@ -2242,7 +2220,6 @@ impl NetworkPlugin {
         &mut self,
         nmcli_auto: Arc<AutoPrivilegedExec>,
         iw_auto: Arc<AutoPrivilegedExec>,
-        rfkill_auto: Arc<AutoPrivilegedExec>,
         mut rx: tokio::sync::watch::Receiver<
             Arc<evo_plugin_sdk::privileges::CapabilityResolutionMap>,
         >,
@@ -2264,11 +2241,7 @@ impl NetworkPlugin {
                             break;
                         }
                         let new_map = rx.borrow_and_update().clone();
-                        for auto in [
-                            nmcli_auto.as_ref(),
-                            iw_auto.as_ref(),
-                            rfkill_auto.as_ref(),
-                        ] {
+                        for auto in [nmcli_auto.as_ref(), iw_auto.as_ref()] {
                             auto.re_resolve(&new_map);
                             tracing::info!(
                                 plugin = PLUGIN_NAME,
@@ -2386,6 +2359,15 @@ impl NetworkPlugin {
                         let inner = inner.clone();
                         Box::pin(async move {
                             let _ = inner.autonomous_sta_restore().await;
+                        })
+                    })
+                },
+                wifi_hotplug: {
+                    let inner = self.inner.clone();
+                    Arc::new(move || {
+                        let inner = inner.clone();
+                        Box::pin(async move {
+                            inner.reapply_on_wifi_hotplug().await;
                         })
                     })
                 },
@@ -3976,17 +3958,6 @@ impl NmInner {
     /// (they will exec `iw` directly without sudo).
     fn effective_iw_exec(&self) -> Arc<dyn PrivilegedExec> {
         if let Some(auto) = self.iw_exec.as_ref() {
-            auto.clone() as Arc<dyn PrivilegedExec>
-        } else {
-            Arc::new(DirectExec::new())
-        }
-    }
-
-    /// Active `rfkill` privilege dispatcher. Same fallback shape
-    /// as [`Self::effective_iw_exec`].
-    #[allow(dead_code)]
-    fn effective_rfkill_exec(&self) -> Arc<dyn PrivilegedExec> {
-        if let Some(auto) = self.rfkill_exec.as_ref() {
             auto.clone() as Arc<dyn PrivilegedExec>
         } else {
             Arc::new(DirectExec::new())
@@ -6426,6 +6397,15 @@ impl NmInner {
                 return steps;
             }
         }
+        if ap_on_own_vif
+            && !self
+                .repair_ap_vif_type_at_load(
+                    "load", &ap_ifname, &hs_name, &mut steps,
+                )
+                .await
+        {
+            return steps;
+        }
         if let Err(e) = self
             .gate_ap_vif_type(&ap_ifname, ap_on_own_vif, &hs_name, &mut steps)
             .await
@@ -6452,6 +6432,63 @@ impl NmInner {
                 .push(format!("load: saved hotspot {hs_name} did not come up")),
         }
         steps
+    }
+
+    /// One repair for an access-point vif that reads a station at
+    /// load. Returns `true` when the raise may go on to the gate.
+    ///
+    /// Holding a vif off NetworkManager that was serving the
+    /// hotspot makes wpa_supplicant let go of it, and the interface
+    /// type reads `managed` from then on. That can land after the
+    /// re-type [`Self::ensure_ap_vif_present`] has already made, so
+    /// the gate then finds a station and the hotspot stays down
+    /// until the next restart.
+    ///
+    /// When the type reads as anything but AP here, the vif is held
+    /// off NetworkManager again, re-typed once, and read once more.
+    /// Read as AP, the raise goes on; the gate reads it a last time
+    /// and hands it back. Read as anything else, the load stops with
+    /// the hotspot down and does not try again. A type that cannot
+    /// be read at all is the gate's to decline, not this repair's.
+    ///
+    /// Two callers: the load, after its flight check, and
+    /// [`Self::ensure_wifi_ap`], which the operator's raise goes
+    /// through and which flight mode never reaches. `when` names
+    /// the caller in the steps it records. The saved profile is not
+    /// retargeted and the hotspot is never raised on a vif that is
+    /// not an AP.
+    async fn repair_ap_vif_type_at_load(
+        &self,
+        when: &str,
+        ifname: &str,
+        hotspot_name: &str,
+        steps: &mut Vec<String>,
+    ) -> bool {
+        let Some(found) = self.iw_iftype(ifname).await else {
+            return true;
+        };
+        if found.eq_ignore_ascii_case("ap") {
+            return true;
+        }
+        self.hold_nm_off_ap_vif(ifname).await;
+        self.reassert_ap_vif_type(ifname).await;
+        match self.iw_iftype(ifname).await {
+            Some(ty) if ty.eq_ignore_ascii_case("ap") => {
+                steps.push(format!(
+                    "{when}: {ifname} read type {found}; repaired to AP once"
+                ));
+                true
+            }
+            now => {
+                let now = now.unwrap_or_else(|| "unreadable".to_string());
+                steps.push(format!(
+                    "{when}: saved hotspot {hotspot_name} not raised: \
+                     {ifname} read type {found} and, after one repair, \
+                     {now}, not AP; not tried again"
+                ));
+                false
+            }
+        }
     }
 
     /// The access point may not be raised on a station.
@@ -6769,6 +6806,29 @@ impl NmInner {
             steps.push(format!("added hotspot profile {hotspot_name}"));
         }
 
+        // On a radio that can be a station and an access point the
+        // access point has a vif of its own, and that vif can be claimed
+        // as a station between the re-type that made it and this raise
+        // (the apply waits for the station in between). The operator's
+        // raise sets it to an access point once, as the load does, and
+        // raises the saved hotspot on it. A vif that cannot be set is one
+        // error that says so, and nothing is activated or tried again.
+        // A one-role access point has no vif of its own to set.
+        if ap_on_own_vif
+            && !self
+                .repair_ap_vif_type_at_load(
+                    "apply",
+                    ifname,
+                    hotspot_name,
+                    steps,
+                )
+                .await
+        {
+            return Err(PluginError::Permanent(format!(
+                "the access point interface {ifname} could not be set to \
+                 access point mode; the hotspot was not raised"
+            )));
+        }
         self.gate_ap_vif_type(ifname, ap_on_own_vif, hotspot_name, steps)
             .await?;
 
@@ -7189,6 +7249,139 @@ impl NmInner {
                 Err(e)
             }
         }
+    }
+
+    /// Re-apply the saved network intent when a Wi-Fi netdev has
+    /// appeared or disappeared since the last look.
+    ///
+    /// The role assigner chooses the station radio and the access
+    /// point radio from what the host has. An intent applied with
+    /// one radio present is out of date the moment a second one
+    /// arrives, and a pinned name that was missing at that apply
+    /// is present now. One change in the inventory is one pass
+    /// through [`Self::apply_intent`], which runs
+    /// `assign_wifi_roles` — an explicit `wifi.ifname` or
+    /// `fallback.hotspot_ifname` still wins there, so this decides
+    /// nothing about roles itself.
+    ///
+    /// Returns the apply report when a re-apply ran. Nothing runs
+    /// on the first look (it is the baseline), when `iw` cannot
+    /// say what the host has, or when no intent was ever saved.
+    ///
+    /// Flight mode on holds the change back rather than spending
+    /// it: a radio the operator switched off is not raised by a
+    /// netdev appearing, and the difference is still there on the
+    /// first look after flight ends, which applies it once. While
+    /// the hold lasts nothing but `iw` is asked, and the reason is
+    /// logged once. A change that is dealt with — applied, or
+    /// skipped for want of an intent — is consumed even if the
+    /// apply does not succeed; the next try waits for the next
+    /// change in the inventory.
+    pub(crate) async fn reapply_on_wifi_hotplug(&self) -> Option<ApplyReport> {
+        let exec = self.effective_iw_exec();
+        let timeout = Duration::from_millis(self.config.iw_timeout_ms);
+        // `iw` that cannot answer says nothing about the host; it
+        // must not read as "every radio left".
+        let devs = wifi_phy::list_wifi_devices(
+            exec.as_ref(),
+            &self.config.iw_path,
+            timeout,
+        )
+        .await
+        .ok()?;
+        let now = wifi_roles::wifi_netdev_set(&devs);
+        if !self.netdev_watch().observe(&now) {
+            return None;
+        }
+
+        let hold = || {
+            if self.netdev_watch().first_hold() {
+                tracing::info!(
+                    plugin = PLUGIN_NAME,
+                    "wifi hotplug: flight mode is on; the saved intent is applied when it ends"
+                );
+            }
+        };
+        if self.wifi_flight_mode_enabled.load(Relaxed) {
+            hold();
+            return None;
+        }
+
+        let saved = {
+            let path = self.intent_path().ok()?;
+            let lkg = lkg_shadow_path(&path);
+            tokio::fs::try_exists(&path).await.unwrap_or(false)
+                || tokio::fs::try_exists(&lkg).await.unwrap_or(false)
+        };
+        if !saved {
+            tracing::debug!(
+                plugin = PLUGIN_NAME,
+                "wifi hotplug: no saved intent; nothing to re-apply"
+            );
+            self.netdev_watch().settle(now);
+            return None;
+        }
+        let Ok(intent) = self.load_intent().await else {
+            self.netdev_watch().settle(now);
+            return None;
+        };
+        if intent.radio_policy.flight_mode {
+            hold();
+            return None;
+        }
+
+        // From here the change is dealt with, whatever the apply says.
+        self.netdev_watch().settle(now);
+        let sta_psk = match self.sta_psk_path() {
+            Ok(p) => self.read_optional_secret(&p).await.ok().flatten(),
+            Err(_) => None,
+        };
+        let ap_psk = match self.ap_psk_path() {
+            Ok(p) => self.read_optional_secret(&p).await.ok().flatten(),
+            Err(_) => None,
+        };
+        let report = match self
+            .apply_intent(&intent, sta_psk.as_deref(), ap_psk.as_deref())
+            .await
+        {
+            Ok(report) => {
+                tracing::info!(
+                    plugin = PLUGIN_NAME,
+                    ok = report.ok,
+                    steps = ?report.steps,
+                    "wifi hotplug: saved intent re-applied"
+                );
+                Some(report)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    plugin = PLUGIN_NAME,
+                    error = %e,
+                    "wifi hotplug: re-apply ended with an error"
+                );
+                None
+            }
+        };
+        // What the apply did to the inventory is its own doing.
+        if let Ok(after) = wifi_phy::list_wifi_devices(
+            exec.as_ref(),
+            &self.config.iw_path,
+            timeout,
+        )
+        .await
+        {
+            self.netdev_watch()
+                .settle(wifi_roles::wifi_netdev_set(&after));
+        }
+        report
+    }
+
+    fn netdev_watch(
+        &self,
+    ) -> std::sync::MutexGuard<'_, wifi_roles::NetdevWatch> {
+        self.wifi_netdevs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Autonomous STA-restore action invoked by the supervisor
@@ -8441,7 +8634,7 @@ impl Plugin for NetworkPlugin {
         // so the probe checks the sudoers entry directly. Same
         // EUID floor as playback.mpd's probe-plan shape.
         let needs_sudo = nmcli_dispatch::process_needs_sudo();
-        let entries: [(&str, String, &str); 3] = [
+        let entries: [(&str, String, &str); 2] = [
             (
                 INTENT_NMCLI_INVOCATION,
                 self.config.nmcli_path.clone(),
@@ -8451,11 +8644,6 @@ impl Plugin for NetworkPlugin {
                 INTENT_IW_INVOCATION,
                 self.config.iw_path.clone(),
                 "`iw` (PHY capability detection + virtual AP vif lifecycle)",
-            ),
-            (
-                INTENT_RFKILL_INVOCATION,
-                self.config.rfkill_path.clone(),
-                "`rfkill` (kernel-level radio block toggle)",
             ),
             // `curl_invocation` probe-plan retired per the connectivity-check redesign:
             // the routine connectivity probe runs unprivileged via
@@ -8552,7 +8740,7 @@ impl Plugin for NetworkPlugin {
             // Resolve a privilege-dispatch strategy per tool from
             // the framework's preflight result. AutoPrivilegedExec
             // inspects the capability-resolution map for the
-            // matching intent (nmcli / iw / rfkill / curl) and
+            // matching intent (nmcli / iw) and
             // installs the right concrete strategy (Direct /
             // Sudo); when the framework's runner has not yet
             // populated the map it falls back to
@@ -8568,15 +8756,9 @@ impl Plugin for NetworkPlugin {
                 INTENT_IW_INVOCATION,
                 &ctx.capabilities,
             ));
-            let rfkill_auto = Arc::new(AutoPrivilegedExec::resolve(
-                INTENT_RFKILL_INVOCATION,
-                &ctx.capabilities,
-            ));
             // `curl_auto` retired per the connectivity-check redesign — direct exec, no PPAG
             // strategy resolution for routine connectivity probes.
-            for auto in
-                [nmcli_auto.as_ref(), iw_auto.as_ref(), rfkill_auto.as_ref()]
-            {
+            for auto in [nmcli_auto.as_ref(), iw_auto.as_ref()] {
                 tracing::info!(
                     plugin = PLUGIN_NAME,
                     intent = auto.intent_id(),
@@ -8599,7 +8781,6 @@ impl Plugin for NetworkPlugin {
                 dispatcher: nmcli_auto.clone() as Arc<dyn PrivilegedExec>,
                 auto_dispatcher: Some(nmcli_auto.clone()),
                 iw_exec: Some(iw_auto.clone()),
-                rfkill_exec: Some(rfkill_auto.clone()),
                 subject_announcer: Some(Arc::clone(&ctx.subject_announcer)),
                 require_encrypted_secrets,
                 happening_emitter: Some(ctx.happening_emitter.clone()),
@@ -8610,6 +8791,7 @@ impl Plugin for NetworkPlugin {
                 wifi_preference_enabled: std::sync::atomic::AtomicBool::new(
                     true,
                 ),
+                wifi_netdevs: std::sync::Mutex::default(),
                 scan_cache: tokio::sync::Mutex::new(HashMap::new()),
                 requests_handled: std::sync::atomic::AtomicU64::new(0),
             };
@@ -8623,12 +8805,7 @@ impl Plugin for NetworkPlugin {
             // drop-in removed mid-operation flips the inner
             // strategy without re-admission.
             if let Some(rx) = ctx.capabilities_watch.clone() {
-                self.spawn_capabilities_watcher(
-                    nmcli_auto,
-                    iw_auto,
-                    rfkill_auto,
-                    rx,
-                );
+                self.spawn_capabilities_watcher(nmcli_auto, iw_auto, rx);
             }
 
             // Take ownership of a network the operator configured
@@ -16073,6 +16250,295 @@ exit 0\n",
         );
     }
 
+    /// An `iw` for the vif that is not an access point when the
+    /// load looks at it, on top of the `nmcli` from
+    /// [`load_raise_mocks`]. `start` is the type the vif reads
+    /// first; `mode` is what a re-type does:
+    ///
+    /// * `late`: the first re-type takes, and then the supplicant
+    ///   lets go of the interface and the type reads `managed`
+    ///   again on the next look. Later re-types hold.
+    /// * `stuck`: every re-type is refused as busy; the type never
+    ///   changes.
+    /// * `ok`: a re-type holds.
+    fn clobbered_vif_iw(dir: &Path, start: &str, mode: &str) -> PathBuf {
+        let log = dir.join("calls.log");
+        let state = dir.join("ap-iftype");
+        let count = dir.join("set-count");
+        let flip = dir.join("flip");
+        let iw = dir.join("iw-clobbered.sh");
+        std::fs::write(
+            &iw,
+            format!(
+                "#!/usr/bin/env bash\n\
+echo \"iw $*\" >> \"{log}\"\n\
+[ -f \"{state}\" ] || echo {start} > \"{state}\"\n\
+if [ \"$1\" = \"dev\" ] && [ \"$3\" = \"set\" ] && [ \"$4\" = \"type\" ]; then\n\
+  n=$(cat \"{count}\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"{count}\"\n\
+  case \"{mode}\" in\n\
+    late) echo AP > \"{state}\"; [ \"$n\" = 1 ] && touch \"{flip}\"; exit 0 ;;\n\
+    stuck) echo 'command failed: Device or resource busy (-16)' >&2; exit 240 ;;\n\
+    *) echo AP > \"{state}\"; exit 0 ;;\n\
+  esac\n\
+fi\n\
+if [ -f \"{flip}\" ] && [ \"$1\" = \"dev\" ] && {{ [ -z \"$2\" ] || [ \"$3\" = \"info\" ]; }}; then\n\
+  echo managed > \"{state}\"; rm -f \"{flip}\"\n\
+fi\n\
+TY=\"$(cat \"{state}\")\"\n\
+if [ \"$1\" = \"dev\" ] && [ -z \"$2\" ]; then\n\
+  printf 'phy#0\\n\\tInterface wlan0\\n\\t\\tifindex 3\\n\\t\\ttype managed\\n\\tInterface ap0\\n\\t\\tifindex 4\\n\\t\\ttype %s\\n' \"$TY\"\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"dev\" ] && [ \"$3\" = \"info\" ]; then\n\
+  printf 'Interface %s\\n\\tifindex 8\\n\\taddr aa:11:22:33:44:66\\n\\ttype %s\\n' \"$2\" \"$TY\"\n\
+  exit 0\n\
+fi\n\
+exit 0\n",
+                log = log.display(),
+                state = state.display(),
+                count = count.display(),
+                flip = flip.display(),
+                start = start,
+                mode = mode,
+            ),
+        )
+        .expect("write iw mock");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                &iw,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod mock");
+        }
+        iw
+    }
+
+    fn saved_hotspot_intent() -> NetworkIntent {
+        NetworkIntent {
+            wifi: WifiIntent {
+                ifname: "wlan0".to_string(),
+                ap_ssid: "evo-4466".to_string(),
+                ..WifiIntent::default()
+            },
+            fallback: FallbackIntent {
+                hotspot_enabled: true,
+                ..FallbackIntent::default()
+            },
+            ..NetworkIntent::default()
+        }
+    }
+
+    fn call_lines(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A steward restart on a hotspot that was up: holding the vif
+    /// off NetworkManager makes the supplicant let go of it, and
+    /// that puts the type back to `managed` after the load's first
+    /// re-type has already run. The gate then found a station and
+    /// the hotspot stayed down until the next restart.
+    ///
+    /// The gate still refuses a station. What changes is that the
+    /// load, finding the vif not an AP, holds it again, re-types it
+    /// once, reads it again, and raises once when it reads AP.
+    #[tokio::test]
+    async fn a_restart_repairs_a_vif_the_supplicant_turned_back() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (nmcli, _) = load_raise_mocks(dir.path(), "ap0");
+        let iw = clobbered_vif_iw(dir.path(), "managed", "late");
+        let mut p = recovery_plugin(dir.path(), &nmcli);
+        p.inner_mut().config.iw_path = iw.to_string_lossy().into_owned();
+        p.inner_mut().config.iw_timeout_ms = 2_000;
+
+        let steps =
+            p.raise_saved_hotspot_at_load(&saved_hotspot_intent()).await;
+        let calls = call_lines(dir.path());
+
+        let ups: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.starts_with("nmcli connection up"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ups.len(), 1, "raised once: {calls:?}");
+        assert_eq!(
+            calls[ups[0]], "nmcli connection up evo-network-hotspot ifname ap0",
+            "raised on ap0, as the profile names it: {calls:?}"
+        );
+        let retypes: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.starts_with("iw dev ap0 set type __ap"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            retypes.len(),
+            2,
+            "the load's own re-type, and the one repair: {calls:?}"
+        );
+        let holds_after_first_retype = calls[retypes[0]..retypes[1]]
+            .iter()
+            .filter(|c| c.starts_with("nmcli device set ap0 managed no"))
+            .count();
+        assert_eq!(
+            holds_after_first_retype, 1,
+            "the repair holds the vif off NetworkManager before it re-types: \
+             {calls:?}"
+        );
+        let handed_back = calls
+            .iter()
+            .rposition(|c| c.starts_with("nmcli device set ap0 managed yes"))
+            .expect("handed back");
+        assert!(
+            retypes[1] < handed_back && handed_back < ups[0],
+            "the vif is read as AP again, then handed back, then raised: \
+             {calls:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s.contains("raised the saved hotspot")),
+            "the raise is recorded: {steps:?}"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|s| s.contains("ap0") && s.contains("repair")),
+            "the repair is recorded: {steps:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("wlan0 managed")
+                || c.contains("up evo-network-hotspot ifname wlan0")),
+            "nothing is retargeted onto the station: {calls:?}"
+        );
+    }
+
+    /// The repair is one try. A vif that still reads a station after
+    /// it stops the load there: hotspot down, no second re-type, no
+    /// activation on a station, nothing handed back to NetworkManager.
+    #[tokio::test]
+    async fn a_vif_the_repair_cannot_turn_back_stops_the_load_there() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (nmcli, _) = load_raise_mocks(dir.path(), "ap0");
+        let iw = clobbered_vif_iw(dir.path(), "managed", "stuck");
+        let mut p = recovery_plugin(dir.path(), &nmcli);
+        p.inner_mut().config.iw_path = iw.to_string_lossy().into_owned();
+        p.inner_mut().config.iw_timeout_ms = 2_000;
+
+        let steps =
+            p.raise_saved_hotspot_at_load(&saved_hotspot_intent()).await;
+        let calls = call_lines(dir.path());
+
+        assert!(
+            !calls.iter().any(|c| c.contains("connection up")),
+            "no activation on a vif that is not an AP: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("nmcli device set ap0 managed yes")),
+            "a vif that is not an AP is not handed back: {calls:?}"
+        );
+        let retypes = calls
+            .iter()
+            .filter(|c| c.starts_with("iw dev ap0 set type __ap"))
+            .count();
+        assert_eq!(
+            retypes, 2,
+            "the load's own re-type and the repair's one, no third: {calls:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s.contains("ap0")
+                && s.contains("not AP")
+                && s.contains("not tried again")),
+            "the stop says what it found and that it does not retry: \
+             {steps:?}"
+        );
+        assert!(
+            !steps.iter().any(|s| s.contains("claimed the vif")),
+            "the repair's stop ends the load; the gate is not asked after \
+             it: {steps:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("wlan0 managed")
+                || c.contains("up evo-network-hotspot ifname wlan0")),
+            "nothing is retargeted onto the station: {calls:?}"
+        );
+    }
+
+    /// A vif that is already an AP is not touched by the repair: the
+    /// hold and the raise are the same calls as before it existed.
+    #[tokio::test]
+    async fn a_vif_that_is_already_an_ap_is_not_repaired() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (nmcli, _) = load_raise_mocks(dir.path(), "ap0");
+        let iw = clobbered_vif_iw(dir.path(), "AP", "ok");
+        let mut p = recovery_plugin(dir.path(), &nmcli);
+        p.inner_mut().config.iw_path = iw.to_string_lossy().into_owned();
+        p.inner_mut().config.iw_timeout_ms = 2_000;
+
+        let steps =
+            p.raise_saved_hotspot_at_load(&saved_hotspot_intent()).await;
+        let calls = call_lines(dir.path());
+
+        assert!(
+            !calls.iter().any(|c| c.contains("set type")),
+            "an AP is not re-typed: {calls:?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.starts_with("nmcli device set ap0 managed no"))
+                .count(),
+            2,
+            "the holds are the two the vif path already makes: {calls:?}"
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.starts_with("nmcli connection up"))
+                .count(),
+            1,
+            "raised once: {calls:?}"
+        );
+        assert!(
+            !steps.iter().any(|s| s.contains("repair")),
+            "nothing to repair, nothing recorded: {steps:?}"
+        );
+    }
+
+    /// Flight mode is still flight mode: the repair does not run, and
+    /// the vif is not touched.
+    #[tokio::test]
+    async fn a_restart_in_flight_mode_repairs_nothing() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (nmcli, _) = load_raise_mocks(dir.path(), "ap0");
+        let iw = clobbered_vif_iw(dir.path(), "managed", "ok");
+        let mut p = recovery_plugin(dir.path(), &nmcli);
+        p.inner_mut().config.iw_path = iw.to_string_lossy().into_owned();
+        p.inner_mut().config.iw_timeout_ms = 2_000;
+
+        let mut intent = saved_hotspot_intent();
+        intent.radio_policy.flight_mode = true;
+        let _ = p.raise_saved_hotspot_at_load(&intent).await;
+        let calls = call_lines(dir.path());
+
+        assert!(
+            !calls.iter().any(|c| c.contains("set type")
+                || c.contains("device set")
+                || c.contains("connection up")),
+            "flight mode touches nothing: {calls:?}"
+        );
+    }
+
     /// An `nmcli` and an `iw` that append to one log, so the order
     /// of calls across the two is visible. `ap_present` puts `ap0`
     /// in the `iw dev` listing; `iftype` is what every `info` read
@@ -16291,10 +16757,11 @@ exit 0\n",
                 && s.contains("managed")),
             "the reason must be recorded for the operator: {steps:?}"
         );
-        // The repair is not this path's to make. The profile is
-        // still written to point at the vif it belongs on — what
-        // must not happen is a retarget onto the station radio to
-        // get an access point up by another route.
+        // The raise sets the vif once and it still reads a station,
+        // so nothing is raised. The profile is still written to point
+        // at the vif it belongs on — what must not happen is a
+        // retarget onto the station radio to get an access point up
+        // by another route.
         assert!(
             !calls.contains("connection.interface-name wlan0"),
             "the hotspot must not be retargeted onto the station \
@@ -16322,6 +16789,187 @@ exit 0\n",
         assert!(
             calls.contains("connection up"),
             "the hotspot must actually be raised on an AP vif: {calls}"
+        );
+    }
+
+    /// Drive the operator's raise (`ensure_hotspot_profile`) with the
+    /// access point's vif reading `start` and a re-type doing `mode`
+    /// (see [`clobbered_vif_iw`]). `own_vif` is whether the access
+    /// point has a vif of its own. Returns the result, the recorded
+    /// steps, and every `nmcli` and `iw` call in order.
+    async fn operator_raise_on_vif(
+        start: &str,
+        mode: &str,
+        own_vif: bool,
+    ) -> (Result<(), PluginError>, Vec<String>, Vec<String>) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (nmcli, _) = load_raise_mocks(dir.path(), "ap0");
+        let iw = clobbered_vif_iw(dir.path(), start, mode);
+        let mut p = recovery_plugin(dir.path(), &nmcli);
+        p.inner_mut().config.iw_path = iw.to_string_lossy().into_owned();
+        p.inner_mut().config.iw_timeout_ms = 2_000;
+        let wifi = WifiIntent {
+            ifname: "wlan0".to_string(),
+            ap_ssid: "evo-4466".to_string(),
+            ..WifiIntent::default()
+        };
+        let fallback = FallbackIntent {
+            hotspot_enabled: true,
+            ..FallbackIntent::default()
+        };
+        let mut steps = Vec::new();
+        let got = p
+            .ensure_hotspot_profile(
+                "ap0", &wifi, None, &fallback, own_vif, &mut steps,
+            )
+            .await;
+        (got, steps, call_lines(dir.path()))
+    }
+
+    fn count_calls(calls: &[String], prefix: &str) -> usize {
+        calls.iter().filter(|c| c.starts_with(prefix)).count()
+    }
+
+    /// The access-point vif reads `managed` (claimed as a station since it
+    /// was made) on a radio that can be a station and an access point.
+    /// The operator's raise sets it to an access point once and raises the
+    /// saved hotspot on it. The operator does not get the refusal that
+    /// calls the access point's own vif a station interface.
+    #[tokio::test]
+    async fn an_operator_raise_sets_a_claimed_own_vif_to_an_access_point_and_raises_it(
+    ) {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let (got, steps, calls) =
+            operator_raise_on_vif("managed", "ok", true).await;
+
+        assert!(got.is_ok(), "the raise must succeed, got {got:?}");
+        assert_eq!(
+            count_calls(&calls, "iw dev ap0 set type __ap"),
+            1,
+            "set once: {calls:?}"
+        );
+        let set = calls
+            .iter()
+            .position(|c| c.starts_with("iw dev ap0 set type __ap"))
+            .unwrap();
+        let handed_back = calls
+            .iter()
+            .rposition(|c| c.starts_with("nmcli device set ap0 managed yes"))
+            .expect("a vif read as AP is handed back");
+        let ups: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.starts_with("nmcli connection up"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(ups.len(), 1, "one activation: {calls:?}");
+        assert_eq!(
+            calls[ups[0]], "nmcli connection up evo-network-hotspot ifname ap0",
+            "raised on ap0, as the profile names it: {calls:?}"
+        );
+        assert!(
+            set < handed_back && handed_back < ups[0],
+            "set to AP, then handed back, then raised: {calls:?}"
+        );
+        assert!(
+            !steps
+                .iter()
+                .any(|s| s.contains("refusing")
+                    || s.contains("station interface")),
+            "the old refusal is not what the operator receives: {steps:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("wlan0 managed")
+                || c.contains("up evo-network-hotspot ifname wlan0")),
+            "nothing is moved onto the station radio: {calls:?}"
+        );
+    }
+
+    /// A vif that cannot be set is one error and no activation. The error
+    /// says the access-point interface could not be set; it does not call
+    /// it a station interface, and nothing is tried a second time.
+    #[tokio::test]
+    async fn an_operator_raise_on_a_vif_that_cannot_be_set_is_one_error_and_no_activation(
+    ) {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let (got, steps, calls) =
+            operator_raise_on_vif("managed", "stuck", true).await;
+
+        match &got {
+            Err(PluginError::Permanent(m)) => {
+                assert!(
+                    m.contains("access point interface ap0")
+                        && m.contains("could not be set"),
+                    "says the access-point interface could not be set: {m}"
+                );
+                assert!(
+                    !m.contains("station") && !m.contains("refusing"),
+                    "does not call the vif a station or refuse on that \
+                     ground: {m}"
+                );
+            }
+            other => panic!("expected one permanent error: {other:?}"),
+        }
+        assert_eq!(
+            count_calls(&calls, "iw dev ap0 set type __ap"),
+            1,
+            "one try, no second: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("connection up")),
+            "no activation: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("nmcli device set ap0 managed yes")),
+            "not handed back: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| c.contains("wlan0 managed")
+                || c.contains("up evo-network-hotspot ifname wlan0")),
+            "nothing is moved onto the station radio: {calls:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s.contains("not tried again")),
+            "the stop is recorded as not retried: {steps:?}"
+        );
+    }
+
+    /// A vif that already reads AP is not touched.
+    #[tokio::test]
+    async fn an_operator_raise_does_not_set_a_vif_that_is_already_an_ap() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let (got, _steps, calls) =
+            operator_raise_on_vif("AP", "ok", true).await;
+
+        assert!(got.is_ok(), "an AP vif raises, got {got:?}");
+        assert_eq!(count_calls(&calls, "iw dev ap0 set type"), 0, "{calls:?}");
+        assert_eq!(
+            count_calls(&calls, "nmcli device set ap0 managed no"),
+            0,
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.starts_with("nmcli connection up")),
+            "and it is raised: {calls:?}"
+        );
+    }
+
+    /// A one-role access point has no vif of its own and reads `managed`
+    /// until its profile activates, so it is neither set nor gated here.
+    #[tokio::test]
+    async fn an_operator_raise_without_its_own_vif_is_not_set() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let (got, _steps, calls) =
+            operator_raise_on_vif("managed", "ok", false).await;
+
+        assert!(got.is_ok(), "a one-role raise goes ahead, got {got:?}");
+        assert_eq!(count_calls(&calls, "iw dev ap0 set type"), 0, "{calls:?}");
+        assert_eq!(
+            count_calls(&calls, "nmcli device set ap0 managed no"),
+            0,
+            "{calls:?}"
         );
     }
 
@@ -17457,5 +18105,467 @@ exit 0\n",
                 );
             }
         }
+    }
+
+    // ---- Wi-Fi hotplug re-apply ----------------------------------
+
+    /// Plugin with a mock `iw` that reports whatever radios the
+    /// test last wrote to `iwdev.txt` (no file: `iw` itself fails),
+    /// and a mock `nmcli` that logs every argv line and answers
+    /// ok. `phy0` is a 2.4 GHz radio; any other phy is dual-band.
+    fn hotplug_plugin(
+        dir: &std::path::Path,
+    ) -> (NetworkPlugin, std::path::PathBuf) {
+        let devs = dir.join("iwdev.txt");
+        let iw_path = dir.join("iw-hotplug.sh");
+        std::fs::write(
+            &iw_path,
+            format!(
+                "#!/usr/bin/env bash\n\
+if [[ \"$1\" == \"dev\" ]]; then\n\
+  cat \"{devs}\" || exit 1\n\
+  exit 0\n\
+fi\n\
+if [[ \"$2\" == \"info\" ]]; then\n\
+  printf 'Wiphy %s\\n\\tSupported interface modes:\\n\\t\\t * managed\\n\\t\\t * AP\\n\\tBand 1:\\n\\t\\tFrequencies:\\n\\t\\t\\t* 2412 MHz [1] (20.0 dBm)\\n' \"$1\"\n\
+  if [[ \"$1\" != \"phy0\" ]]; then\n\
+    printf '\\tBand 2:\\n\\t\\tFrequencies:\\n\\t\\t\\t* 5180 MHz [36] (22.0 dBm)\\n'\n\
+  fi\n\
+  exit 0\n\
+fi\n\
+exit 0\n",
+                devs = devs.display()
+            ),
+        )
+        .expect("write iw mock");
+        let nmcli_path = dir.join("nmcli-hotplug.sh");
+        std::fs::write(
+            &nmcli_path,
+            format!(
+                "#!/usr/bin/env bash\n\
+echo \"$@\" >> \"{log}\"\n\
+if [[ -f \"{grow}\" ]]; then cat \"{grow}\" >> \"{devs}\"; rm \"{grow}\"; fi\n\
+if [[ \"$1\" == \"-t\" && \"$2\" == \"-f\" && \"$3\" == \"WIFI-HW,WIFI,WWAN-HW,WWAN\" && \"$4\" == \"radio\" ]]; then\n\
+  echo \"enabled:enabled:enabled:enabled\"\n\
+  exit 0\n\
+fi\n\
+exit 0\n",
+                log = dir.join("nmcli-hotplug.log").display(),
+                grow = dir.join("apply-adds-a-netdev.txt").display(),
+                devs = devs.display()
+            ),
+        )
+        .expect("write nmcli mock");
+        #[cfg(unix)]
+        for path in [&iw_path, &nmcli_path] {
+            std::fs::set_permissions(
+                path,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("chmod");
+        }
+        let mut p = NetworkPlugin::new();
+        p.inner_mut().loaded.store(true, Relaxed);
+        p.inner_mut().state_dir = Some(dir.to_path_buf());
+        p.inner_mut().config = PluginConfig::defaults();
+        p.inner_mut().config.iw_path = iw_path.to_string_lossy().to_string();
+        p.inner_mut().config.nmcli_path =
+            nmcli_path.to_string_lossy().to_string();
+        (p, devs)
+    }
+
+    /// Write the `iw dev` listing for `radios` as `(ifname, phy)`.
+    fn host_has(devs: &std::path::Path, radios: &[(&str, &str)]) {
+        let mut out = String::new();
+        let mut last_phy = "";
+        for (ifname, phy) in radios {
+            if *phy != last_phy {
+                out.push_str(&format!(
+                    "phy#{}\n",
+                    phy.trim_start_matches("phy")
+                ));
+                last_phy = phy;
+            }
+            out.push_str(&format!(
+                "\tInterface {ifname}\n\t\tifindex 3\n\t\ttype managed\n"
+            ));
+        }
+        std::fs::write(devs, out).expect("write iw dev listing");
+    }
+
+    /// A saved intent that touches no station: role `sta`, no
+    /// SSID, no hotspot — an apply of it leaves a role-assignment
+    /// step and a `connection down` in the nmcli log, and nothing
+    /// slow.
+    fn saved_roles_intent(sta: &str, ap: &str) -> NetworkIntent {
+        let mut intent = NetworkIntent::default();
+        intent.ethernet.enabled = false;
+        intent.wifi.role = WifiRole::Sta;
+        intent.wifi.ifname = sta.to_string();
+        intent.wifi.sta_ssid = String::new();
+        intent.fallback.hotspot_enabled = false;
+        intent.fallback.hotspot_ifname = ap.to_string();
+        intent
+    }
+
+    fn assignment_step(report: &ApplyReport) -> String {
+        report
+            .steps
+            .iter()
+            .find(|s| s.starts_with("wifi role assignment"))
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!("no role assignment step in {:?}", report.steps)
+            })
+    }
+
+    fn nmcli_hotplug_log(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join("nmcli-hotplug.log"))
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_second_radio_with_no_pinned_name_runs_the_assigner_once() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(
+            p.reapply_on_wifi_hotplug().await.is_none(),
+            "the first look is a baseline, not a change"
+        );
+        assert!(nmcli_hotplug_log(dir.path()).is_empty());
+
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        let report = p
+            .reapply_on_wifi_hotplug()
+            .await
+            .expect("a second radio re-applies the saved intent");
+        let step = assignment_step(&report);
+        assert!(
+            step.contains("STA on wlan1") && step.contains("AP on wlan0"),
+            "the assigner ran over both radios: {step}"
+        );
+        assert!(!nmcli_hotplug_log(dir.path()).is_empty());
+
+        assert!(
+            p.reapply_on_wifi_hotplug().await.is_none(),
+            "one change is one re-apply"
+        );
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_second_radio_does_not_take_a_pinned_station_name() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("wlan0", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        let report = p.reapply_on_wifi_hotplug().await.expect("re-applied");
+        assert_eq!(
+            assignment_step(&report),
+            "wifi role assignment: STA pinned to wlan0 by operator; AP \
+             auto-assigned to wlan1 (2 radios in inventory)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_radio_does_not_take_a_pinned_access_point_name() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", "wlan1"))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        // The pinned radio is the better one and arrives second.
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        let report = p.reapply_on_wifi_hotplug().await.expect("re-applied");
+        assert_eq!(
+            assignment_step(&report),
+            "wifi role assignment: AP pinned to wlan1 by operator; STA \
+             auto-assigned to wlan0 (2 radios in inventory)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_radio_that_leaves_is_one_re_apply_too() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        host_has(&devs, &[("wlan0", "phy0")]);
+        let report = p.reapply_on_wifi_hotplug().await.expect("re-applied");
+        assert!(
+            assignment_step(&report).contains("only one radio"),
+            "{:?}",
+            report.steps
+        );
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn flight_mode_on_raises_no_radio_when_a_netdev_appears() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        for from_intent in [true, false] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (mut p, devs) = hotplug_plugin(dir.path());
+            let mut intent = saved_roles_intent("", "");
+            intent.fallback.hotspot_enabled = true;
+            intent.radio_policy.flight_mode = from_intent;
+            p.save_intent(&intent).await.expect("save");
+            p.inner_mut().wifi_flight_mode_enabled.store(true, Relaxed);
+            host_has(&devs, &[("wlan0", "phy0")]);
+            assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+            host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+            assert!(
+                p.reapply_on_wifi_hotplug().await.is_none(),
+                "flight mode on: nothing re-applied"
+            );
+            assert_eq!(
+                nmcli_hotplug_log(dir.path()),
+                "",
+                "flight mode on: NetworkManager is not asked for anything"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_radio_that_arrives_during_flight_is_applied_once_when_flight_ends(
+    ) {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        // Flight goes on, and a second radio arrives under it.
+        p.inner_mut().wifi_flight_mode_enabled.store(true, Relaxed);
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        for _ in 0..3 {
+            assert!(
+                p.reapply_on_wifi_hotplug().await.is_none(),
+                "nothing is applied while flight is on"
+            );
+        }
+        assert_eq!(
+            nmcli_hotplug_log(dir.path()),
+            "",
+            "NetworkManager is not asked for anything under flight"
+        );
+
+        // Flight goes off. The first look after it applies once.
+        p.wifi_flight_mode_enabled.store(false, Relaxed);
+        let report = p
+            .reapply_on_wifi_hotplug()
+            .await
+            .expect("the radio that arrived during flight is applied");
+        let step = assignment_step(&report);
+        assert!(
+            step.contains("STA on wlan1") && step.contains("AP on wlan0"),
+            "{step}"
+        );
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_radio_that_leaves_during_flight_is_applied_when_flight_ends() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        p.inner_mut().wifi_flight_mode_enabled.store(true, Relaxed);
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+
+        p.wifi_flight_mode_enabled.store(false, Relaxed);
+        let report = p.reapply_on_wifi_hotplug().await.expect("applied");
+        assert!(assignment_step(&report).contains("only one radio"));
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn flight_set_in_the_saved_intent_is_held_the_same_way() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        let mut intent = saved_roles_intent("", "");
+        intent.radio_policy.flight_mode = true;
+        p.save_intent(&intent).await.expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+
+        intent.radio_policy.flight_mode = false;
+        p.save_intent(&intent).await.expect("save");
+        assert!(p.reapply_on_wifi_hotplug().await.is_some());
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_re_apply_that_does_not_succeed_is_not_retried_on_every_look() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        // The radio is blocked in hardware, so the apply reports not ok.
+        let nmcli = dir.path().join("nmcli-hotplug.sh");
+        let script = std::fs::read_to_string(&nmcli).expect("read");
+        std::fs::write(
+            &nmcli,
+            script.replace(
+                "enabled:enabled:enabled:enabled",
+                "disabled:enabled:enabled:enabled",
+            ),
+        )
+        .expect("write");
+        let mut intent = saved_roles_intent("", "");
+        intent.wifi.sta_ssid = "Home".to_string();
+        intent.wifi.sta_open = true;
+        p.save_intent(&intent).await.expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        let report = p.reapply_on_wifi_hotplug().await.expect("tried once");
+        assert!(!report.ok, "{:?}", report.steps);
+        let after_first = nmcli_hotplug_log(dir.path());
+        for _ in 0..3 {
+            assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        }
+        assert_eq!(
+            nmcli_hotplug_log(dir.path()),
+            after_first,
+            "the unsuccessful apply stays consumed until the next change"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_flight_mode_in_the_saved_intent_alone_holds_the_radio_down() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        let mut intent = saved_roles_intent("", "");
+        intent.radio_policy.flight_mode = true;
+        p.save_intent(&intent).await.expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+    }
+
+    #[tokio::test]
+    async fn a_netdev_the_apply_itself_makes_is_not_a_second_hotplug() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+
+        // The re-apply makes a netdev of its own (a vif under a
+        // name the operator chose); that is not another change.
+        std::fs::write(
+            dir.path().join("apply-adds-a-netdev.txt"),
+            "\tInterface evoap\n\t\tifindex 9\n\t\ttype AP\n",
+        )
+        .expect("write");
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_some());
+        assert!(
+            std::fs::read_to_string(&devs)
+                .expect("read")
+                .contains("evoap"),
+            "the apply did make the netdev"
+        );
+        assert!(
+            p.reapply_on_wifi_hotplug().await.is_none(),
+            "what the apply made is not read back as a change"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_plugins_own_access_point_vif_is_not_a_hotplug() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0"), ("ap0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+    }
+
+    #[tokio::test]
+    async fn an_iw_that_cannot_answer_is_not_every_radio_leaving() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        std::fs::remove_file(&devs).expect("iw goes quiet");
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(
+            p.reapply_on_wifi_hotplug().await.is_none(),
+            "the same radio again is not a change"
+        );
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+    }
+
+    #[tokio::test]
+    async fn no_saved_intent_means_nothing_to_re_apply() {
+        let _exec_lock = MOCK_EXEC_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, devs) = hotplug_plugin(dir.path());
+        host_has(&devs, &[("wlan0", "phy0")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        host_has(&devs, &[("wlan0", "phy0"), ("wlan1", "phy1")]);
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
+        assert_eq!(nmcli_hotplug_log(dir.path()), "");
+
+        // The change was dealt with (nothing to apply); an intent
+        // saved afterwards is not applied for it on the next look.
+        p.save_intent(&saved_roles_intent("", ""))
+            .await
+            .expect("save");
+        assert!(p.reapply_on_wifi_hotplug().await.is_none());
     }
 }

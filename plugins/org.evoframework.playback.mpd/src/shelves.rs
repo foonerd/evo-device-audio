@@ -105,6 +105,9 @@ pub(crate) struct ShelfBundle {
     /// discovered.json sidecar and probes them on a fixed
     /// cadence. Held so unload can stop the task cleanly.
     pub(crate) dlna_sync: Option<DlnaSyncHandle>,
+    /// Walks each online DLNA source into the search index. Held so
+    /// unload can stop it.
+    pub(crate) dlna_index_worker: Option<crate::dlna_index::DlnaIndexHandle>,
     /// Opens the library's scan gate once MPD has settled after
     /// load, then runs the one restart pass. Held so unload can
     /// release waiting kicks and stop it.
@@ -203,6 +206,11 @@ impl ShelfBundle {
         );
 
         // Construct each shelf's context.
+        // One memory of what streams are called, shared by the queue
+        // and the stored playlists' view.
+        let stream_tags = crate::stream_tags::StreamTagStore::at(
+            state_dir.join("stream-tags.toml"),
+        );
         let queue = QueueContext::new(
             music_directory.clone(),
             registry.clone(),
@@ -215,6 +223,7 @@ impl ShelfBundle {
         .with_last_queue_store(crate::last_queue::LastQueueStore::at(
             state_dir.join("last-queue.toml"),
         ))
+        .with_stream_tags(stream_tags.clone())
         .with_artwork_hashes(artwork_hashes.clone());
         let playlist = PlaylistContext::new(
             music_directory.clone(),
@@ -223,6 +232,7 @@ impl ShelfBundle {
             DEFAULT_FAVOURITES_PLAYLIST_NAME.to_string(),
             shelf_dispatcher.clone(),
         )
+        .with_stream_tags(stream_tags)
         .with_artwork_hashes(artwork_hashes.clone());
         let favourites = FavouritesContext::new(
             music_directory.clone(),
@@ -244,6 +254,12 @@ impl ShelfBundle {
         .with_forgotten(
             crate::forgotten_tracks::ForgottenTracks::open(
                 state_dir.join("forgotten-tracks.toml"),
+            )
+            .await,
+        )
+        .with_dlna_index(
+            crate::dlna_index::DlnaIndex::open(
+                state_dir.join("dlna-index.json"),
             )
             .await,
         )
@@ -373,6 +389,13 @@ impl ShelfBundle {
         ));
 
         let dlna_sync = Some(library::spawn_dlna_sync(library.clone()));
+        // Keeps the searchable copy of each online DLNA source.
+        let dlna_index_worker = Some(crate::dlna_index::spawn_index_worker(
+            library.clone(),
+            crate::dlna_index::INDEX_TICK,
+            crate::dlna_index::INDEX_BROWSE_GAP,
+            crate::dlna_index::INDEX_MAX_BROWSES,
+        ));
 
         let scan_settle = Some(crate::scan_door::spawn_settle(
             library.clone(),
@@ -401,6 +424,7 @@ impl ShelfBundle {
             sticker_reconciler,
             idle_observer,
             dlna_sync,
+            dlna_index_worker,
             scan_settle,
             play_history,
             endpoint,
@@ -588,10 +612,16 @@ impl ShelfBundle {
                 "MPD unreachable at shutdown; the queue was not kept"
             ),
         }
+        // What streams are called is written with the queue, not left to
+        // the short delay that batches it.
+        self.queue.stream_tags.flush().await;
         if let Some(handle) = self.idle_observer.take() {
             handle.stop().await;
         }
         if let Some(handle) = self.dlna_sync.take() {
+            handle.stop().await;
+        }
+        if let Some(handle) = self.dlna_index_worker.take() {
             handle.stop().await;
         }
         if let Some(handle) = self.sticker_reconciler.take() {
@@ -1924,6 +1954,62 @@ mod tests {
         assert_eq!(kept.uris, vec!["INTERNAL/a/1.flac", "INTERNAL/b/2.flac"]);
         assert_eq!(kept.current, Some(1));
         assert_eq!(kept.reason, crate::last_queue::SnapshotReason::Shutdown);
+    }
+
+    /// What a stream is called is written when the plugin unloads, not
+    /// left to the short delay that batches changes: a stop inside that
+    /// delay would otherwise cost the titles.
+    #[tokio::test]
+    async fn shutdown_writes_what_streams_are_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = live_bundle(dir.path()).await;
+        let url = "http://192.0.2.9:32469/object/aaa/file.mp3";
+        bundle.queue.stream_tags.remember(
+            url,
+            crate::stream_tags::StreamTags {
+                title: Some("Kept at stop".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            !dir.path().join("stream-tags.toml").exists(),
+            "a change waits for the delay"
+        );
+
+        bundle.shutdown().await;
+
+        let again = crate::stream_tags::StreamTagStore::at(
+            dir.path().join("stream-tags.toml"),
+        );
+        assert_eq!(
+            again.get(url).and_then(|t| t.title).as_deref(),
+            Some("Kept at stop")
+        );
+    }
+
+    /// The stored playlists' view and the queue read one memory of what
+    /// streams are called: what the queue learns, the view names.
+    #[tokio::test]
+    async fn the_playlist_view_and_the_queue_share_what_streams_are_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = live_bundle(dir.path()).await;
+        let url = "http://192.0.2.9:32469/object/aaa/file.mp3";
+        bundle.queue.stream_tags.remember(
+            url,
+            crate::stream_tags::StreamTags {
+                title: Some("Shared title".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            bundle
+                .playlist
+                .stream_tags
+                .get(url)
+                .and_then(|t| t.title)
+                .as_deref(),
+            Some("Shared title")
+        );
     }
 
     /// A nested refusal by name reaches the glass by name, as a

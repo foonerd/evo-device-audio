@@ -27,13 +27,13 @@ has_os_dependencies: true
 
 capability_intent:
   - id: systemctl_reboot_invocation
-    need: invoke `sudo /usr/bin/systemctl reboot` to request an orderly host reboot from systemd PID 1. The verb is operator-gestured; the framework dispatcher's per-verb capability gate verifies the principal holds write:system_admin before the request reaches the plugin. The plugin's invocation is structurally narrow — exactly the one binary, exactly that one argument — surfaced as the `EVO_SYSTEM_POWER_REBOOT` sudoers Cmnd_Alias in `dist/sudoers.d/evo-system-power`.
+    need: invoke `sudo -n /usr/bin/systemctl reboot` to request an orderly host reboot from systemd PID 1. The verb is operator-gestured; the framework dispatcher's per-verb capability gate verifies the principal holds write:system_admin before the request reaches the plugin. The plugin's invocation is structurally narrow — exactly the one binary, exactly that one argument — surfaced as the `EVO_SYSTEM_POWER_REBOOT` sudoers Cmnd_Alias in `dist/sudoers.d/evo-system-power`.
     access_path: sudoers/command
-    failure_mode: every reboot_device call responds with PluginError::Transient carrying the underlying sudo / systemctl stderr; the steward keeps running; the operator sees the structured error.
+    failure_mode: "If sudo cannot be started, reboot_device answers PluginError::Transient with the OS error; if sudo or systemctl exits non-zero (for example no sudoers grant), it answers PluginError::Transient carrying the sudo / systemctl stderr. When the command succeeds the verb answers an empty Ok and the host goes down. The steward keeps running after a failure."
   - id: systemctl_poweroff_invocation
-    need: invoke `sudo /usr/bin/systemctl poweroff` to request an orderly host power-off from systemd PID 1. Same gate + sudoers Cmnd_Alias shape as the reboot variant; surfaced as `EVO_SYSTEM_POWER_POWEROFF`.
+    need: invoke `sudo -n /usr/bin/systemctl poweroff` to request an orderly host power-off from systemd PID 1. Same gate + sudoers Cmnd_Alias shape as the reboot variant; surfaced as `EVO_SYSTEM_POWER_POWEROFF`.
     access_path: sudoers/command
-    failure_mode: every power_off_device call responds with PluginError::Transient carrying the underlying sudo / systemctl stderr; the steward keeps running.
+    failure_mode: "If sudo cannot be started, power_off_device answers PluginError::Transient with the OS error; if sudo or systemctl exits non-zero (for example no sudoers grant), it answers PluginError::Transient carrying the sudo / systemctl stderr. When the command succeeds the verb answers an empty Ok and the host powers off. The steward keeps running after a failure."
 
 required_binaries:
   - name: systemctl

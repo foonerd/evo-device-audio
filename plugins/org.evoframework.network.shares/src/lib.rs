@@ -544,6 +544,59 @@ fn verb_error_to_plugin_error(e: VerbDispatchError) -> PluginError {
 mod tests {
     use super::*;
 
+    /// The `failure_mode` text of one capability intent in this
+    /// plugin's privileges record.
+    fn intent_failure_mode(id: &str) -> String {
+        let record = include_str!("../privileges.yaml");
+        let head = format!("  - id: {id}\n");
+        let start = record
+            .find(&head)
+            .unwrap_or_else(|| panic!("no capability intent {id}"));
+        record[start..]
+            .lines()
+            .skip(1)
+            .take_while(|l| l.starts_with("    "))
+            .find_map(|l| l.trim_start().strip_prefix("failure_mode: "))
+            .unwrap_or_else(|| panic!("intent {id} has no failure_mode"))
+            .to_string()
+    }
+
+    /// The error classes a failure_mode text names, as
+    /// `PluginError::<class>`.
+    fn claimed_classes(text: &str) -> Vec<&'static str> {
+        ["Permanent", "Transient"]
+            .into_iter()
+            .filter(|c| text.contains(&format!("PluginError::{c}")))
+            .collect()
+    }
+
+    fn class_of(e: VerbDispatchError) -> &'static str {
+        match verb_error_to_plugin_error(e) {
+            PluginError::Transient(_) => "Transient",
+            PluginError::Permanent(_) => "Permanent",
+            _ => "other",
+        }
+    }
+
+    /// The privileges record names the class the code returns when a
+    /// mount helper cannot be started or a mount fails, not a harsher
+    /// or softer one.
+    #[test]
+    fn the_privileges_record_names_the_class_the_code_returns() {
+        use crate::runtime::MountError;
+        let got = class_of(VerbDispatchError::Mount(MountError::SubprocessIo(
+            "x".to_string(),
+        )));
+        assert_eq!(got, "Transient");
+        for id in ["cifs_mount", "nfs_mount", "avahi_browse"] {
+            assert_eq!(
+                claimed_classes(&intent_failure_mode(id)),
+                vec![got],
+                "capability intent {id} names a class the code does not return"
+            );
+        }
+    }
+
     /// The connectivity subject as the network plugin actually
     /// publishes it today: `carrier` carries the uplink verdict,
     /// `ip_address` is unconditionally null because the rtnetlink

@@ -1,0 +1,67 @@
+schema_version: "1.0"
+plugin: org.evoframework.receiver.airplay
+owner: evo-device-audio
+isolation: oop
+has_os_dependencies: true
+
+# Out-of-process plugin shipped as a signed bundle. The plugin is the
+# receiver: it runs no host binary, starts no systemd unit and needs no
+# sudo. It does need the local mDNS daemon on the host (Avahi), which the
+# installer brings and keeps running. While enabled it holds one network
+# listener, one connection to the system message bus, and nothing else
+# outside its own state and credentials directories:
+#
+#   - TCP, one persisted port at or above 1024, for the AirPlay control
+#     connection, plus the per-session event, control and audio ports the
+#     receiver opens while a sender is streaming;
+#   - the system message bus, to register `_airplay._tcp` and `_raop._tcp`
+#     with the local mDNS daemon and withdraw them again, and to ask it for
+#     the one name a streaming sender's remote control is advertised under;
+#   - one outbound TCP connection at a time, to that remote control, on the
+#     address the sender's stream came from and nowhere else.
+#
+# Peers are accepted from the local network only (RFC1918, loopback,
+# link-local, unique-local). Nothing is open and nothing is registered
+# while the plugin is disabled, which is the default.
+
+capability_intent:
+  - id: control_listener
+    need: bind one TCP port at or above 1024 on all interfaces for the AirPlay control connection, and ephemeral UDP and TCP ports at or above 1024 for the streams of a session, answering local-network peers only.
+    access_path: direct socket
+    failure_mode: bind failure leaves the plugin enabled but degraded with reason `port_bind_failed`; nothing is advertised without a listener to point at.
+  - id: mdns_registration
+    need: connect to the system message bus and ask the local mDNS daemon to publish `_airplay._tcp` and `_raop._tcp` for the device, and to withdraw them.
+    access_path: system message bus
+    failure_mode: the daemon being absent or refusing leaves the plugin enabled but degraded with reason `avahi_unavailable`; the listener is closed, registration is retried, and nothing is left half open. If the daemon restarts, or another device on the network is using the name, the registration is lost and made again, with the next free name after a collision.
+
+  - id: sender_remote_control
+    need: while a sender streams, ask the local mDNS daemon, over the system message bus, for the sender's remote control service (`iTunes_Ctrl_<DACP-ID>._dacp._tcp`, the identifier the sender gave) and send it HTTP requests to play, pause, stop, skip and seek the sender's player, on the sender's own address only.
+    access_path: system message bus and outbound TCP
+    failure_mode: a sender that gave no identifier, or whose service is not found, is on a different address, does not answer or refuses has no remote control; the verb is refused as an error the caller can retry, nothing else changes and the stream plays on.
+  - id: loopback_substream
+    need: open the reserved ALSA Loopback playback substream `hw:Loopback,0,4` for writing, and write the decoded audio of one stream to it; the player plays the capture end of the same substream.
+    access_path: direct device (ALSA)
+    failure_mode: a missing Loopback or a substream held by something else refuses the stream with reason `loopback_unavailable`; nothing is queued in the player; the receiver stays enabled and advertising.
+  - id: player_verbs
+    need: ask the `playback.mpd` plugin, by its `audio.playback` verbs, to play, tag and end the capture, to say how far into its track the sender is and which cover it supplied, and to set the device volume and mute from the sender's volume.
+    access_path: peer dispatch
+    failure_mode: a player that is playing another capture (the Bluetooth sink's, say) refuses the stream with reason `capture_busy`, shown for a minute and shown again if a sender is refused again; a player that cannot be reached refuses it with reason `playback_refused`; a player that goes away mid-stream ends the stream; nothing is queued by a refused attempt and nothing is left half open.
+
+required_binaries:
+  - name: avahi-daemon
+    min_version: "0.7"
+    failure_mode: refuse to admit; without the mDNS responder `_airplay._tcp` and `_raop._tcp` cannot be registered and no sender can find the device. Declared as the daemon itself, not left to a package that only recommends it, so the installer brings it on a host provisioned without recommends.
+
+required_kernel_modules:
+  - snd_aloop
+
+required_system_services:
+  - avahi-daemon.service
+
+verification:
+  commands:
+    - "test -d /var/lib/evo"
+  expected:
+    - state directory exists as the steward identity
+
+host_provisioning: {}

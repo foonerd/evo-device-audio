@@ -34,6 +34,8 @@ required_binaries:
     failure_mode: sudo-piped write to the boot config or modules-load.d drop-in fails; verb returns a structured error.
   - name: cat
     failure_mode: sudo-piped read of the boot config falls through to direct-read; if direct-read also fails, current_config returns Unknown.
+  - name: amixer
+    failure_mode: refuse to admit; the mixer-control probe and the volume read-back run `amixer` (alsa-utils), and without it the plugin cannot see the selected card's controls.
 
 required_kernel_modules: []
 

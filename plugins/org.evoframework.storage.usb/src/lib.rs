@@ -343,6 +343,77 @@ fn verb_error_to_plugin_error(e: VerbDispatchError) -> PluginError {
 mod tests {
     use super::*;
 
+    /// The `failure_mode` text of one capability intent in this
+    /// plugin's privileges record.
+    fn intent_failure_mode(id: &str) -> String {
+        let record = include_str!("../privileges.yaml");
+        let head = format!("  - id: {id}\n");
+        let start = record
+            .find(&head)
+            .unwrap_or_else(|| panic!("no capability intent {id}"));
+        record[start..]
+            .lines()
+            .skip(1)
+            .take_while(|l| l.starts_with("    "))
+            .find_map(|l| l.trim_start().strip_prefix("failure_mode: "))
+            .unwrap_or_else(|| panic!("intent {id} has no failure_mode"))
+            .to_string()
+    }
+
+    /// The error classes a failure_mode text names, as
+    /// `PluginError::<class>`.
+    fn claimed_classes(text: &str) -> Vec<&'static str> {
+        ["Permanent", "Transient"]
+            .into_iter()
+            .filter(|c| text.contains(&format!("PluginError::{c}")))
+            .collect()
+    }
+
+    fn class_of(e: VerbDispatchError) -> &'static str {
+        match verb_error_to_plugin_error(e) {
+            PluginError::Transient(_) => "Transient",
+            PluginError::Permanent(_) => "Permanent",
+            _ => "other",
+        }
+    }
+
+    /// The privileges record names the classes the code returns: a
+    /// wrapper or sudo that cannot be started, or a drive listing that
+    /// cannot be read, is transient; a wrapper that runs and refuses
+    /// is permanent.
+    #[test]
+    fn the_privileges_record_names_the_class_the_code_returns() {
+        use crate::runtime::MountRefuseClass;
+        assert_eq!(
+            class_of(VerbDispatchError::SubprocessIo("x".to_string())),
+            "Transient"
+        );
+        assert_eq!(
+            class_of(VerbDispatchError::InputSource("x".to_string())),
+            "Transient"
+        );
+        assert_eq!(
+            class_of(VerbDispatchError::MountRefused(
+                MountRefuseClass::MountSubprocessFailed {
+                    stable_id: "s".to_string(),
+                    exit_code: 1,
+                    stderr: "x".to_string(),
+                }
+            )),
+            "Permanent"
+        );
+        assert_eq!(
+            claimed_classes(&intent_failure_mode(
+                "block_mount_umount_fsck_eject"
+            )),
+            vec!["Permanent", "Transient"]
+        );
+        assert_eq!(
+            claimed_classes(&intent_failure_mode("block_device_enumeration")),
+            vec!["Transient"]
+        );
+    }
+
     #[test]
     fn manifest_parses() {
         let _ = manifest();

@@ -100,7 +100,7 @@ Every rule in the role taxonomy has at least one fixture; see
 | `ext2` / `ext3` / `ext4` | no practical limit (1 EiB on ext4; plugin does not cap) | `noatime` | `dumpe2fs -h <dev>` needs_recovery flag OR feature-flag inspection | `e2fsck -p <dev>` (auto-repair; escalate to `-y` on operator confirm) | `e2fsprogs` |
 
 **Volume-size handling (large drives — > 2 TiB).** The
-plugin queries `blockdev --getsize64 <device>` at classify
+plugin reads each volume's size from the `lsblk` listing at classify
 time and stores the byte size on `DriveRecord.size_bytes`
 (§5). On mount attempt for FAT32 volumes reporting a device
 size above 2 TiB, the mounter refuses with `class:
@@ -111,7 +111,7 @@ FAT32; reformat as exFAT (Windows / macOS-compatible) or ext4
 mount-decision; do not silently truncate, silently switch FS
 driver, or silently fail without the operator hint. exFAT,
 NTFS, and ext4 have no plugin-enforced ceiling — they mount
-at whatever `blockdev` reports.
+at whatever `lsblk` reports.
 
 Support-matrix additions require an edit to this file. The
 plugin's runtime uses the FS family key to select the option
@@ -320,7 +320,7 @@ DriveRecord {
     model:                Option<string>   // udev ID_MODEL (e.g. "Cruzer-Blade", "Elements-25A2", "T7")
     serial_short:         Option<string>   // udev ID_SERIAL_SHORT (alias-key component)
     fs_type:              string           // "vfat" | "exfat" | "ntfs" | "ext4" | "unsupported"
-    size_bytes:           u64              // blockdev --getsize64; drives the >2TiB FAT32 refuse (§2)
+    size_bytes:           u64              // lsblk SIZE (bytes); drives the >2TiB FAT32 refuse (§2)
     class:                DriveClass       // enum below
     mount_root:           Option<string>   // "/var/lib/evo/music/USB/<stable_id>" when mounted
     library_source_id:    Option<string>   // library.add_source result when class=mounted-*

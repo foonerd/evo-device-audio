@@ -305,6 +305,70 @@ impl SystemPowerPlugin {
 mod tests {
     use super::*;
 
+    /// The `failure_mode` text of one capability intent in this
+    /// plugin's privileges record.
+    fn intent_failure_mode(id: &str) -> String {
+        let record = include_str!("../privileges.yaml");
+        let head = format!("  - id: {id}\n");
+        let start = record
+            .find(&head)
+            .unwrap_or_else(|| panic!("no capability intent {id}"));
+        let tail = &record[start..];
+        let at = tail
+            .find("    failure_mode: ")
+            .unwrap_or_else(|| panic!("intent {id} has no failure_mode"));
+        tail[at + "    failure_mode: ".len()..]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The error classes a failure_mode text names, as
+    /// `PluginError::<class>`.
+    fn claimed_classes(text: &str) -> Vec<&'static str> {
+        ["Permanent", "Transient"]
+            .into_iter()
+            .filter(|c| text.contains(&format!("PluginError::{c}")))
+            .collect()
+    }
+
+    /// The privileges record names the class the code returns: a sudo
+    /// that cannot be started and a sudo or systemctl that exits
+    /// non-zero are both Transient, and success is Ok.
+    #[tokio::test]
+    async fn the_privileges_record_names_the_class_the_code_returns() {
+        let with_sudo = |path: &str| {
+            let mut p = SystemPowerPlugin::new();
+            p.config.sudo_path = path.to_string();
+            p
+        };
+        let spawn = with_sudo("/nonexistent/evo-test-sudo")
+            .invoke_systemctl("reboot")
+            .await
+            .expect_err("a sudo that cannot be started is an error");
+        assert!(matches!(spawn, PluginError::Transient(_)), "{spawn:?}");
+        let exits = with_sudo("/bin/false")
+            .invoke_systemctl("reboot")
+            .await
+            .expect_err("a non-zero exit is an error");
+        assert!(matches!(exits, PluginError::Transient(_)), "{exits:?}");
+        with_sudo("/bin/true")
+            .invoke_systemctl("poweroff")
+            .await
+            .expect("a command that succeeds is Ok");
+        for id in [
+            "systemctl_reboot_invocation",
+            "systemctl_poweroff_invocation",
+        ] {
+            assert_eq!(
+                claimed_classes(&intent_failure_mode(id)),
+                vec!["Transient"],
+                "capability intent {id} names a class the code does not return"
+            );
+        }
+    }
+
     #[test]
     fn manifest_parses() {
         let _ = manifest();

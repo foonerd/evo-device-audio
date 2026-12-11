@@ -49,6 +49,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -576,22 +577,31 @@ impl SourceRegistry {
                 reason: format!("mkdir {parent:?}: {e}"),
             }
         })?;
+        // One staging file per call. Callers persist from several
+        // tasks at once (library, scan progress, share sync,
+        // triage, shelves); a shared staging name let one rename
+        // take the file another call had just written, and the
+        // loser's rename failed with ENOENT.
         let staging = parent.join(format!(
-            ".{}.tmp",
+            ".{}.{}.{}.tmp",
             path.file_name()
                 .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "sources.toml".to_string())
+                .unwrap_or_else(|| "sources.toml".to_string()),
+            std::process::id(),
+            STAGING_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        tokio::fs::write(&staging, body).await.map_err(|e| {
-            RegistryError::Persist {
+        if let Err(e) = tokio::fs::write(&staging, body).await {
+            let _ = tokio::fs::remove_file(&staging).await;
+            return Err(RegistryError::Persist {
                 reason: format!("write {staging:?}: {e}"),
-            }
-        })?;
-        tokio::fs::rename(&staging, path).await.map_err(|e| {
-            RegistryError::Persist {
+            });
+        }
+        if let Err(e) = tokio::fs::rename(&staging, path).await {
+            let _ = tokio::fs::remove_file(&staging).await;
+            return Err(RegistryError::Persist {
                 reason: format!("rename {staging:?} -> {path:?}: {e}"),
-            }
-        })?;
+            });
+        }
         Ok(())
     }
 }
@@ -601,6 +611,10 @@ impl Default for SourceRegistry {
         Self::new()
     }
 }
+
+/// Sequence for [`SourceRegistry::persist`] staging file names, so
+/// two calls in one process never share a staging path.
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Wire shape persisted to `sources.toml`. Carries the version
 /// and the source records; missing fields on rehydration get
@@ -1013,6 +1027,66 @@ mod tests {
         assert_eq!(n, 2);
         let snap = r2.snapshot().await;
         assert_eq!(snap.len(), 2);
+    }
+
+    /// Concurrent persists must all succeed. They used to share one
+    /// staging path, so a second writer's rename found the file the
+    /// first writer had already renamed away (`No such file or
+    /// directory`), and the library's track counts were not written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_persists_all_succeed_and_leave_no_staging_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sources.toml");
+        let r = SourceRegistry::with_state_path(path.clone());
+        r.register(local_record("a", PathBuf::from("/tmp/a")))
+            .await
+            .unwrap();
+        for _round in 0..20 {
+            let mut tasks = Vec::new();
+            for _ in 0..16 {
+                let r = r.clone();
+                tasks.push(tokio::spawn(async move { r.persist().await }));
+            }
+            for task in tasks {
+                task.await.unwrap().expect("a concurrent persist failed");
+            }
+        }
+        let r2 = SourceRegistry::with_state_path(path.clone());
+        assert_eq!(r2.load_from_disk().await.unwrap(), 1);
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "sources.toml")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging files left behind: {leftovers:?}"
+        );
+    }
+
+    /// A persist whose rename fails must not leave its staging file
+    /// behind: every call now owns a distinct staging name, so a
+    /// leftover would no longer be overwritten by the next persist.
+    #[tokio::test]
+    async fn failed_persist_removes_its_staging_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sources.toml");
+        // A directory at the destination makes the rename fail.
+        std::fs::create_dir(&path).unwrap();
+        let r = SourceRegistry::with_state_path(path.clone());
+        r.register(local_record("a", PathBuf::from("/tmp/a")))
+            .await
+            .unwrap();
+        assert!(r.persist().await.is_err());
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "sources.toml")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging files left behind: {leftovers:?}"
+        );
     }
 
     #[tokio::test]

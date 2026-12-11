@@ -535,6 +535,45 @@ toml_path.write_text(new_text)
 print("  workspace-member filter: applied", file=sys.stderr)
 PYEOF
 
+# The eng tree can carry a sibling path patch for framework crates
+# that are not in a published tag yet. The staging directory has no
+# sibling checkout, so that patch cannot resolve. Core is promoted
+# before audio, and this cut's tag is that published framework tag.
+# Drop the patch table when it is present, and point the framework
+# git dependencies at this cut.
+python3 - "${WORKSPACE_TOML}" "${TAG}" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+toml_path = Path(sys.argv[1])
+tag = sys.argv[2]
+text = toml_path.read_text()
+dropped, n_drop = re.subn(
+    r'\n# Unreleased framework work\.[\s\S]*?'
+    r'\n\[patch\."https://github.com/foonerd/evo-core\.git"\][\s\S]*?(?=\n# )',
+    "\n",
+    text,
+    count=1,
+)
+if n_drop == 0:
+    print("  framework pin: no sibling patch table", file=sys.stderr)
+    dropped = text
+pinned, n_pin = re.subn(
+    r'(git = "https://github.com/foonerd/evo-core\.git", tag = ")[^"]+(")',
+    lambda m: m.group(1) + tag + m.group(2),
+    dropped,
+)
+if n_pin < 1:
+    print("promote.sh: no framework git tags to point at this cut", file=sys.stderr)
+    sys.exit(1)
+toml_path.write_text(pinned)
+print(
+    f"  framework pin: patch tables dropped={n_drop}, git tags set to {tag}: {n_pin}",
+    file=sys.stderr,
+)
+PY
+
 # Keep the tag's Cargo.lock and let cargo metadata prune it to the
 # filtered workspace. Never delete it and resolve afresh: a fresh
 # resolution can pull a dependency the MSRV cannot build.
@@ -694,5 +733,28 @@ log_step "Pushing public main + tag ${TAG}"
     git push --force "origin" "refs/tags/${TAG}"
 )
 
+# Tag alone is not a cut. Every promote publishes a GitHub Release.
+ensure_github_release() {
+    local repo_dir="$1" tag="$2"
+    command -v gh >/dev/null 2>&1 || {
+        log_error "gh CLI required to create GitHub Release ${tag} (tag alone is refused)"
+        exit 1
+    }
+    local slug
+    slug="$(git -C "${repo_dir}" remote get-url origin \
+        | sed -E 's#.*[:/]([^/]+/[^/.]+)(\.git)?$#\1#')"
+    if gh release view "${tag}" --repo "${slug}" >/dev/null 2>&1; then
+        log_step "GitHub Release ${tag} already on ${slug}"
+    else
+        gh release create "${tag}" \
+            --repo "${slug}" \
+            --title "${tag}" \
+            --notes "Public cut ${tag}." \
+            --latest=false
+        log_step "Created GitHub Release ${tag} on ${slug}"
+    fi
+}
+ensure_github_release "${PUBLIC_REPO}" "${TAG}"
+
 write_promote_report promote-ok
-log_step "Promote complete: ${TAG} published to ${PUBLIC_REPO}"
+log_step "Promote complete: ${TAG} published to ${PUBLIC_REPO} (tag + GitHub Release)"

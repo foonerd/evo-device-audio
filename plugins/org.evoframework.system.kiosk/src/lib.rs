@@ -1064,6 +1064,62 @@ fn handle_get_display_state(req: &Request) -> Result<Response, PluginError> {
 mod tests {
     use super::*;
 
+    /// The `failure_mode` text of one capability intent in this
+    /// plugin's privileges record.
+    fn intent_failure_mode(id: &str) -> String {
+        let record = include_str!("../privileges.yaml");
+        let head = format!("  - id: {id}\n");
+        let start = record
+            .find(&head)
+            .unwrap_or_else(|| panic!("no capability intent {id}"));
+        let tail = &record[start..];
+        let at = tail
+            .find("    failure_mode: ")
+            .unwrap_or_else(|| panic!("intent {id} has no failure_mode"));
+        tail[at + "    failure_mode: ".len()..]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// The error classes a failure_mode text names, as
+    /// `PluginError::<class>`.
+    fn claimed_classes(text: &str) -> Vec<&'static str> {
+        ["Permanent", "Transient"]
+            .into_iter()
+            .filter(|c| text.contains(&format!("PluginError::{c}")))
+            .collect()
+    }
+
+    /// The privileges record names the classes the code returns: an I/O
+    /// failure writing an overlay is Transient, a value the crate
+    /// refuses is Permanent.
+    #[test]
+    fn the_privileges_record_names_the_class_the_code_returns() {
+        use evo_kiosk_config::KioskConfigError;
+        let io = kiosk_config_error(
+            "set_display_rotation",
+            KioskConfigError::Io(std::io::Error::other("x")),
+        );
+        assert!(matches!(io, PluginError::Transient(_)), "{io:?}");
+        let bad = kiosk_config_error(
+            "set_display_rotation",
+            KioskConfigError::InvalidRotation("45".to_string()),
+        );
+        assert!(matches!(bad, PluginError::Permanent(_)), "{bad:?}");
+        assert_eq!(
+            claimed_classes(&intent_failure_mode("kiosk_overlay_write")),
+            vec!["Permanent", "Transient"]
+        );
+        assert_eq!(
+            claimed_classes(&intent_failure_mode(
+                "kiosk_calibration_trigger_write"
+            )),
+            vec!["Transient"]
+        );
+    }
+
     #[test]
     fn manifest_parses() {
         let m = manifest();

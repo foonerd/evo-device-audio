@@ -5,7 +5,7 @@ Owns the `networking.link` shelf at shape 1; single-claimant per
 device. The plugin is the operator-facing surface for network
 intent (Ethernet + Wi-Fi STA + Wi-Fi AP + fallback hotspot +
 per-radio policy), the privileged-binary dispatch layer
-(`nmcli` + `iw` + `rfkill` + `curl`), and the runtime supervisor
+(`nmcli` + `iw` + `curl`), and the runtime supervisor
 that watches reachability and autonomously raises a critical-
 recovery hotspot when the device loses every uplink.
 
@@ -188,6 +188,10 @@ Role assignment (`wifi_roles::assign_wifi_roles`) resolves
 - **Explicit overrides** win: `intent.wifi.ifname` pins STA;
   `intent.fallback.hotspot_ifname` pins AP. Both pinned at once
   yields a split-radio assignment with no further inference.
+- **A pinned access point keeps its radio**: with only
+  `fallback.hotspot_ifname` pinned, the auto-picked station is chosen
+  from the other radios; it shares the pinned radio only when no
+  other radio can carry a station.
 - **Auto-pick STA**: highest-priority band (per
   `radio_policy.band_priority`) that any PHY supports drives the
   score; ties broken by connection class (onboard > USB for
@@ -205,44 +209,71 @@ overridable via `EVO_NETWORK_AP_IFNAME`). The vif is created via
 STA on same-PHY because the kernel's `valid interface
 combinations` reports `#channels <= 1`.
 
+### Radios that come and go
+
+The supervisor looks at the host's Wi-Fi netdevs after every probe
+cycle, as `(ifname, phy)` pairs read from `iw dev`. The virtual
+access-point interface the plugin makes for itself (`ap`, `ap0`, …)
+is left out. The first look is the baseline. When a netdev has
+appeared or disappeared since the last look, the saved intent is
+applied once more through the same pipeline as any apply, so
+`assign_wifi_roles` runs over the new inventory:
+
+- An explicit `wifi.ifname` stays the station, and an explicit
+  `fallback.hotspot_ifname` stays the access point, whatever else
+  appears. With neither pinned, the assigner chooses as it does at
+  any apply.
+- One change in the inventory is one re-apply. What the re-apply
+  itself does to the inventory is not counted as a second change.
+- Nothing is re-applied when `iw` cannot say what the host has or
+  when no intent has been saved.
+- While flight mode is on (in the saved intent or switched on since),
+  nothing is re-applied and NetworkManager is not asked for anything:
+  a netdev appearing never raises a radio the operator switched off.
+  The change is held, not forgotten. The first look after flight ends
+  sees the difference and applies the saved intent once; the new set
+  is the baseline from then on. The reason for the hold is logged once
+  per change, not on every look.
+- A re-apply that does not succeed is not retried on every look; the
+  next attempt waits for the next change in the inventory.
+
+No request, verb or setting is added.
+
 ## Privileged execution
 
-The plugin reaches the host through four privileged binaries:
+The plugin reaches the host through three programs:
 
 | Tool | Used for |
 |------|----------|
-| `nmcli` | NetworkManager state — profiles, radio, connectivity, scan, captive helpers |
-| `iw` | PHY capability detection + virtual AP vif lifecycle + STA link info |
-| `rfkill` | Hardware/software radio block toggle (Wi-Fi + Bluetooth coordination under flight mode) |
-| `curl` | Connectivity probes (RFC 8910 / HTTP 204) + captive-portal submission |
+| `nmcli` | NetworkManager state: profiles, radio, connectivity, scan, captive helpers. Privileged (`sudo -n` under a non-root service identity). |
+| `iw` | PHY capability detection, virtual AP vif lifecycle, STA link info. Privileged. |
+| `curl` | Connectivity probes (RFC 8910 / HTTP 204) when the operator opts in; unprivileged. |
 
-Each tool has a per-instance privilege dispatcher
-(`AutoPrivilegedExec`) resolved at `Plugin::load` from the
-framework's preflight result. Under root, the dispatcher
-exec's the binary directly. Under a non-root service identity,
-it dispatches `sudo -n <bin> ...` against narrow NOPASSWD
-sudoers drop-ins the distribution's bootstrap ships.
+The plugin runs no `rfkill` command. It reads the kernel's radio
+block state from `/sys/class/rfkill` (no privilege) and switches the
+radio through `nmcli`.
 
-The framework's Privilege Preflight Admission Gate (PPAG) probes
-each tool independently against four capability intents:
+`nmcli` and `iw` each have a per-instance privilege dispatcher
+(`AutoPrivilegedExec`) resolved at `Plugin::load`. Under root, the
+dispatcher exec's the binary directly. Under a non-root service
+identity, it dispatches `sudo -n <bin> ...` against narrow NOPASSWD
+sudoers drop-ins the distribution's bootstrap ships. The strategy
+comes from the framework's preflight result when the plugin is given
+one (the in-process form), and from the service identity's EUID
+otherwise; the out-of-process form that ships gets no preflight
+result and uses the EUID.
 
-- `nmcli_invocation`
-- `iw_invocation`
-- `rfkill_invocation`
-- `curl_invocation`
+When the framework does publish probe results, the plugin's
+capabilities-watch reactor re-resolves both dispatchers in lockstep
+without re-admission, and the rationale is in the plugin log line.
+The two capability intents are `nmcli_invocation` and
+`iw_invocation`.
 
-The plugin's capabilities-watch reactor subscribes to PPAG's
-re-probe channel; when the framework publishes a strategy
-change (sudoers drop-in removed mid-operation, etc.), every
-per-tool dispatcher re-resolves in lockstep without
-re-admission. Operators see the rationale in the plugin log
-line.
-
-`privileges.yaml` declares the four capability intents plus
-`required_binaries` entries with min-version guidance. `iw` and
-`nmcli` are required; `rfkill` and `curl` degrade gracefully
-when absent (flight-mode falls back to nmcli-only Wi-Fi toggle;
-connectivity probes report `unknown`).
+`privileges.yaml` declares those intents plus `required_binaries`
+entries with min-version guidance. The parity gate refuses to admit
+the plugin when `sudo`, `nmcli`, `iw` or `curl` is absent, and each
+entry's `failure_mode` says what the plugin does if the program goes
+missing after admission.
 
 ## Runtime supervisor
 
@@ -495,12 +526,10 @@ Every field has an `EVO_NETWORK_*` env override at boot.
 |----------|--------------|---------|
 | `nmcli_path` | — | `/usr/bin/nmcli` |
 | `iw_path` | `EVO_NETWORK_IW` | `/usr/sbin/iw` |
-| `rfkill_path` | `EVO_NETWORK_RFKILL` | `/usr/sbin/rfkill` |
 | `curl_path` | `EVO_NETWORK_CURL` | `/usr/bin/curl` |
 | `wifi_iface` | — | `wlan0` |
 | `nmcli_timeout_ms` | — | 8000 |
 | `iw_timeout_ms` | `EVO_NETWORK_IW_TIMEOUT_MS` | 5000 |
-| `rfkill_timeout_ms` | `EVO_NETWORK_RFKILL_TIMEOUT_MS` | 2000 |
 | `curl_timeout_ms` | — | 30000 |
 | `scan_cache_ttl_ms` | — | 3000 |
 

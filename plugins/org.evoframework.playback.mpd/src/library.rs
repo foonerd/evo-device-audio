@@ -132,6 +132,9 @@ pub(crate) struct LibraryContext {
     /// play-history reads — omits them. See
     /// [`crate::forgotten_tracks`].
     pub(crate) forgotten: crate::forgotten_tracks::ForgottenTracks,
+    /// What each online DLNA source holds, for search. See
+    /// [`crate::dlna_index`].
+    pub(crate) dlna_index: crate::dlna_index::DlnaIndex,
     /// When an index may start, and with which MPD handles. See
     /// [`crate::scan_door`].
     pub(crate) scan_gate: crate::scan_door::ScanGate,
@@ -157,6 +160,7 @@ impl LibraryContext {
             works_aggregate: Arc::new(Mutex::new(None)),
             shelf_dispatcher,
             forgotten: crate::forgotten_tracks::ForgottenTracks::default(),
+            dlna_index: crate::dlna_index::DlnaIndex::default(),
             scan_gate: crate::scan_door::ScanGate::settled(),
             artwork_hashes: Default::default(),
         }
@@ -179,6 +183,16 @@ impl LibraryContext {
         forgotten: crate::forgotten_tracks::ForgottenTracks,
     ) -> Self {
         self.forgotten = forgotten;
+        self
+    }
+
+    /// Keep the DLNA search index here. Without this the context
+    /// indexes nothing across a restart.
+    pub(crate) fn with_dlna_index(
+        mut self,
+        index: crate::dlna_index::DlnaIndex,
+    ) -> Self {
+        self.dlna_index = index;
         self
     }
 
@@ -707,7 +721,7 @@ const SOURCE_DLNA_BROWSE_VERB: &str = "source.dlna.browse";
 /// eliminating both the ownership violation and the MPD-`music_
 /// directory` error surface that leaked "source is not under
 /// music_directory" for network browses.
-async fn browse_dlna_via_source_dlna(
+pub(crate) async fn browse_dlna_via_source_dlna(
     dispatcher: &Arc<dyn ShelfRequestDispatcher>,
     source_id: &str,
     service_id: &str,
@@ -3878,16 +3892,12 @@ fn source_rank(kind: &SourceKind) -> u8 {
     }
 }
 
-/// How many `source.dlna.browse` calls one search may spend on one
-/// DLNA source. The ContentDirectory has no search this plugin
-/// speaks, so a search walks the tree breadth-first; a tree bigger
-/// than this is answered as far as the walk got and the source is
-/// named stale.
-pub(crate) const DLNA_SEARCH_MAX_BROWSES: usize = 32;
-
 /// Whether a DLNA entry matches the query: its name, title, artist
 /// or album contains it, case-insensitively.
-fn dlna_entry_matches(entry: &serde_json::Value, query_lower: &str) -> bool {
+pub(crate) fn dlna_entry_matches(
+    entry: &serde_json::Value,
+    query_lower: &str,
+) -> bool {
     ["name", "title", "artist", "album"].iter().any(|k| {
         entry
             .get(k)
@@ -3896,67 +3906,54 @@ fn dlna_entry_matches(entry: &serde_json::Value, query_lower: &str) -> bool {
     })
 }
 
-/// Search one online DLNA source through the browse this plugin
-/// already uses: walk containers from the root, breadth-first,
-/// keep the items whose name or tags contain the query, in the
-/// order the server lists them. Returns the hits and whether the
-/// walk was cut short by [`DLNA_SEARCH_MAX_BROWSES`].
-async fn dlna_search_via_browse(
-    dispatcher: &Arc<dyn ShelfRequestDispatcher>,
-    record: &SourceRecord,
-    service_id: &str,
-    query_lower: &str,
-) -> Result<(Vec<serde_json::Value>, bool), VerbError> {
-    let mut hits: Vec<serde_json::Value> = Vec::new();
-    let mut queue: std::collections::VecDeque<String> =
-        std::collections::VecDeque::from([String::new()]);
-    let mut browses = 0usize;
-    while let Some(container) = queue.pop_front() {
-        let mut page = 0usize;
-        loop {
-            if browses >= DLNA_SEARCH_MAX_BROWSES {
-                return Ok((hits, true));
-            }
-            browses += 1;
-            let answer = browse_dlna_via_source_dlna(
-                dispatcher,
-                &record.id,
-                service_id,
-                &container,
-                page,
-                evo_dlna::DLNA_PAGE_HARD_CAP as usize,
-                &record.state,
-            )
-            .await?;
-            let entries = answer
-                .get("entries")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            for entry in entries {
-                let kind = entry.get("kind").and_then(|v| v.as_str());
-                match kind {
-                    Some("directory") => {
-                        if let Some(id) =
-                            entry.get("uri").and_then(|v| v.as_str())
-                        {
-                            queue.push_back(id.to_string());
-                        }
-                    }
-                    _ => {
-                        if dlna_entry_matches(&entry, query_lower) {
-                            hits.push(entry);
-                        }
-                    }
-                }
-            }
-            match answer.get("next_page").and_then(|v| v.as_u64()) {
-                Some(next) => page = next as usize,
-                None => break,
-            }
+/// How well one hit matches the query, 0 to 100. The best match
+/// wins: the title equal to the query 100, starting with it 80,
+/// containing it 60; then the artist 40, the album 30, the file's
+/// own name 20. A hit that matched on some other tag scores 0 and
+/// is still in the list, after those that matched on these.
+///
+/// A DLNA item has no file name: its `name` is its title.
+fn search_score(item: &serde_json::Value, query_lower: &str) -> u32 {
+    let q = query_lower.trim();
+    if q.is_empty() {
+        return 0;
+    }
+    let field = |k: &str| {
+        item.get(k)
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_lowercase())
+    };
+    let uri = item.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+    let is_dlna = uri.starts_with("dlna:");
+    let title =
+        field("title").or_else(|| if is_dlna { field("name") } else { None });
+    if let Some(t) = &title {
+        let t = t.trim();
+        if t == q {
+            return 100;
+        }
+        if t.starts_with(q) {
+            return 80;
+        }
+        if t.contains(q) {
+            return 60;
         }
     }
-    Ok((hits, false))
+    if field("artist").is_some_and(|a| a.contains(q)) {
+        return 40;
+    }
+    if field("album").is_some_and(|a| a.contains(q)) {
+        return 30;
+    }
+    let leaf = if is_dlna {
+        None
+    } else {
+        uri.rsplit('/').next().map(|s| s.to_lowercase())
+    };
+    if leaf.is_some_and(|l| l.contains(q)) {
+        return 20;
+    }
+    0
 }
 
 /// `library.search_library` — one query, one ranked list.
@@ -3970,9 +3967,12 @@ async fn dlna_search_via_browse(
 /// filled with invented hits. A source that was asked and failed,
 /// or whose DLNA walk was cut short, is named there too.
 ///
-/// Order: the local library, then USB and NAS, then DLNA, then
-/// cloud; two sources of the same rank by source id; within one
-/// source, that source's own order. A forgotten track is omitted.
+/// Order: by how well the hit matches the query ([`search_score`]),
+/// best first; hits that match alike stay in source order: the
+/// local library, then USB and NAS, then DLNA, then cloud; two
+/// sources of the same rank by source id; within one source, that
+/// source's own order. The list is cut after it is ranked. A
+/// forgotten track is omitted.
 /// An offline or retired source stays out, as before.
 pub(crate) async fn handle_search_library(
     ctx: &LibraryContext,
@@ -4084,54 +4084,47 @@ pub(crate) async fn handle_search_library(
         }
     }
 
-    // DLNA, through its own browse.
+    // DLNA, through the index.
     let query_lower = payload.query.to_lowercase();
-    for (record, service_id) in &dlna {
-        let Some(dispatcher) = ctx.shelf_dispatcher.as_ref() else {
-            stale_sources.push(record.id.clone());
-            continue;
-        };
-        match dlna_search_via_browse(
-            dispatcher,
-            record,
-            service_id,
-            &query_lower,
-        )
-        .await
+    for (record, _service_id) in &dlna {
+        // The index, never a walk: a query does not wait on a media
+        // server. A source with no index yet is named stale and the
+        // worker is asked for one; one with a partial index is
+        // searched and named stale as well.
+        let hits = match ctx
+            .dlna_index
+            .search(&record.id, |item| dlna_entry_matches(item, &query_lower))
+            .await
         {
-            Ok((hits, cut_short)) => {
-                // A forgotten DLNA track is not a result either:
-                // the same set, matched on the `dlna:` identity
-                // the hit carries.
-                let stamped: Vec<serde_json::Value> =
-                    crate::forgotten_tracks::omit_forgotten(hits, &forgotten)
-                        .into_iter()
-                        .map(|mut h| {
-                            h.as_object_mut().unwrap().insert(
-                                "source_id".to_string(),
-                                serde_json::Value::String(record.id.clone()),
-                            );
-                            h
-                        })
-                        .collect();
-                by_source
-                    .entry(Some(record.id.clone()))
-                    .or_default()
-                    .extend(stamped);
-                if cut_short {
+            Some(answer) => {
+                if !answer.complete {
                     stale_sources.push(record.id.clone());
                 }
+                answer.hits
             }
-            Err(e) => {
-                tracing::warn!(
-                    plugin = PLUGIN_NAME,
-                    source_id = %record.id,
-                    error = %e,
-                    "search_library: dlna source asked and failed; named stale"
-                );
+            None => {
+                ctx.dlna_index.request();
                 stale_sources.push(record.id.clone());
+                continue;
             }
-        }
+        };
+        // A forgotten DLNA track is not a result either: the same
+        // set, matched on the `dlna:` identity the hit carries.
+        let stamped: Vec<serde_json::Value> =
+            crate::forgotten_tracks::omit_forgotten(hits, &forgotten)
+                .into_iter()
+                .map(|mut h| {
+                    h.as_object_mut().unwrap().insert(
+                        "source_id".to_string(),
+                        serde_json::Value::String(record.id.clone()),
+                    );
+                    h
+                })
+                .collect();
+        by_source
+            .entry(Some(record.id.clone()))
+            .or_default()
+            .extend(stamped);
     }
 
     // The one list: by rank, then source id, then the source's
@@ -4150,6 +4143,11 @@ pub(crate) async fn handle_search_library(
     if let Some(hits) = by_source.remove(&None) {
         results.extend(hits);
     }
+    // Rank by how well each hit matches. The sort is stable, so hits
+    // that score alike stay in the source order built above: local,
+    // then USB and NAS, then DLNA, then cloud. The cut comes after.
+    let q = payload.query.trim().to_lowercase();
+    results.sort_by_key(|r| std::cmp::Reverse(search_score(r, &q)));
     let truncated = results.len() > max_results;
     results.truncate(max_results);
     Ok(json!({
@@ -7718,6 +7716,105 @@ mod search_tests {
                         shelf: "audio.dlna".to_string(),
                     });
                 }
+                // A media server shaped like Plex: video, music and
+                // photo trees, and pseudo-containers that will not browse.
+                if service == "svc-plex" {
+                    let dir = |name: &str, id: &str| json!({ "kind": "directory", "name": name, "path": id, "uri": id });
+                    let item = |title: &str, id: &str| json!({ "kind": "item", "name": title, "title": title, "path": id, "uri": format!("dlna:svc-plex/{id}") });
+                    let entries = match object.as_str() {
+                        "0" => vec![
+                            dir("Video", "v"),
+                            dir("Music", "m"),
+                            dir("Photos", "p"),
+                        ],
+                        "v" => vec![
+                            dir("Watch Later", "wl"),
+                            dir("Recommended", "rec"),
+                            dir("Archive", "arch0"),
+                        ],
+                        "m" => vec![
+                            dir("Family Music", "fm"),
+                            dir("Pacanki's Music", "pm"),
+                            dir("Music Queue", "mq"),
+                            dir("Music Recommendations", "mr"),
+                        ],
+                        "fm" => vec![
+                            item("Blue Monday trust", "bm"),
+                            dir("Recently Added", "ra"),
+                            dir("Broken", "br"),
+                        ],
+                        "pm" => vec![dir("Recently Added", "ra")],
+                        "ra" => vec![
+                            item("Blue Monday trust", "bm"),
+                            item("Another trust", "at"),
+                        ],
+                        "p" => vec![dir("Photo Queue", "pq")],
+                        id if id.starts_with("arch") => {
+                            let n: usize = id[4..].parse().unwrap_or(0);
+                            vec![
+                                dir("Archive", &format!("arch{}", n + 1)),
+                                item("Home trust video", &format!("hv{n}")),
+                            ]
+                        }
+                        // wl, rec, mq, mr, pq: pseudo-containers.
+                        _ => {
+                            return Err(ShelfDispatchError::Permanent {
+                                detail: "soap: HTTP 500 Internal Server Error"
+                                    .to_string(),
+                            })
+                        }
+                    };
+                    let body = json!({
+                        "v": 1, "status": "ok", "service_id": service,
+                        "path": object, "entries": entries,
+                        "page": 0, "page_size": 100, "total": 2,
+                        "truncated": false, "next_page": null,
+                    });
+                    return Ok(serde_json::to_vec(&body).unwrap());
+                }
+                // Hits that match "autumn" in each way the score knows.
+                if service == "svc-rank" {
+                    let it = |title: &str,
+                              artist: Option<&str>,
+                              album: Option<&str>,
+                              id: &str| {
+                        let mut v = json!({ "kind": "item", "name": title, "title": title, "path": id, "uri": format!("dlna:svc-rank/{id}") });
+                        if let Some(a) = artist {
+                            v["artist"] = json!(a);
+                        }
+                        if let Some(a) = album {
+                            v["album"] = json!(a);
+                        }
+                        v
+                    };
+                    let entries = vec![
+                        it("Zzz", None, Some("Autumn Songs"), "album"),
+                        it("Other", Some("Autumn Band"), None, "artist"),
+                        it("Last Autumn", None, None, "contains"),
+                        it("Autumn Leaves", None, None, "prefix"),
+                        it("Autumn", None, None, "exact"),
+                    ];
+                    let body = json!({
+                        "v": 1, "status": "ok", "service_id": service,
+                        "path": object, "entries": entries,
+                        "page": 0, "page_size": 100, "total": 5,
+                        "truncated": false, "next_page": null,
+                    });
+                    return Ok(serde_json::to_vec(&body).unwrap());
+                }
+                // One hit that ties the USB hit's score.
+                if service == "svc-tie" {
+                    let entries = vec![
+                        json!({ "kind": "item", "name": "the trust", "title": "the trust", "path": "t", "uri": "dlna:svc-tie/t" }),
+                    ];
+                    let body = json!({
+                        "v": 1, "status": "ok", "service_id": service,
+                        "path": object, "entries": entries,
+                        "page": 0, "page_size": 100, "total": 1,
+                        "truncated": false, "next_page": null,
+                    });
+                    return Ok(serde_json::to_vec(&body).unwrap());
+                }
                 let entries = if service == "svc-deep" {
                     vec![
                         json!({ "kind": "directory", "name": "deeper", "path": format!("{object}/d"), "uri": format!("{object}/d") }),
@@ -7873,6 +7970,30 @@ mod search_tests {
         )
     }
 
+    /// Index every DLNA source in the registry, as the worker does,
+    /// with no pause between browses.
+    async fn index_all(h: &Harness) {
+        for record in h.ctx.registry.snapshot().await {
+            crate::dlna_index::refresh_source(
+                &h.ctx,
+                &record,
+                Duration::ZERO,
+                1_000,
+            )
+            .await;
+        }
+    }
+
+    fn browses_of(h: &Harness) -> Vec<String> {
+        h.dispatcher
+            .browses
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|b| b.rsplit(' ').next().unwrap().to_string())
+            .collect()
+    }
+
     fn cloud(id: &str) -> SourceRecord {
         record(
             id,
@@ -7935,23 +8056,28 @@ mod search_tests {
         let s = stamps(&v);
         assert_eq!(
             s,
+            // Ranked by match: the title "trust" is exact, "song trust"
+            // contains it, and the file under no source has no title.
             vec![
                 (LOCAL_HIT.to_string(), json!("local-internal")),
-                (NOWHERE_HIT.to_string(), serde_json::Value::Null),
                 (USB_HIT.to_string(), json!("usb-1")),
+                (NOWHERE_HIT.to_string(), serde_json::Value::Null),
             ],
             "{v}"
         );
         assert!(v["stale_sources"].as_array().unwrap().is_empty(), "{v}");
     }
 
-    /// The list is ranked: the local library, then USB and NAS,
-    /// then DLNA, then cloud — whatever order MPD or the registry
-    /// answered in. Within a source, that source's own order.
+    /// The list is one list, ranked by how well each hit matches,
+    /// across every source: the title "trust" exactly (local, 100),
+    /// a DLNA title starting with it (80), a USB title containing it
+    /// (60), a DLNA album match (30), a file that matched only on its
+    /// own name (20). The cloud source is named, not listed.
     #[tokio::test]
-    async fn the_list_is_ranked_local_then_usb_then_dlna() {
+    async fn the_list_is_ranked_by_match_across_sources() {
         let mut h =
             harness(vec![dlna("dlna-1", "svc-1"), cloud("cloud-1")]).await;
+        index_all(&h).await;
         let v = search(&mut h, false).await;
         let ids: Vec<serde_json::Value> =
             stamps(&v).into_iter().map(|(_, id)| id).collect();
@@ -7959,13 +8085,299 @@ mod search_tests {
             ids,
             vec![
                 json!("local-internal"),
-                serde_json::Value::Null,
+                json!("dlna-1"),
                 json!("usb-1"),
                 json!("dlna-1"),
-                json!("dlna-1"),
+                serde_json::Value::Null,
             ],
             "{v}"
         );
+        assert_eq!(v["stale_sources"], json!(["cloud-1"]), "{v}");
+    }
+
+    /// Hits that score alike keep the source order: local, then USB
+    /// and NAS, then DLNA, then cloud. The USB title "song trust" and
+    /// the DLNA title "the trust" both contain the query.
+    #[tokio::test]
+    async fn hits_that_tie_stay_in_source_order() {
+        let mut h = harness(vec![dlna("dlna-tie", "svc-tie")]).await;
+        index_all(&h).await;
+        let v = search(&mut h, false).await;
+        let ids: Vec<serde_json::Value> =
+            stamps(&v).into_iter().map(|(_, id)| id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                json!("local-internal"),
+                json!("usb-1"),
+                json!("dlna-tie"),
+                serde_json::Value::Null,
+            ],
+            "{v}"
+        );
+    }
+
+    async fn search_for(
+        h: &mut Harness,
+        query: &str,
+        max_results: u32,
+    ) -> serde_json::Value {
+        handle_search_library(
+            &h.ctx,
+            &mut h.conn,
+            SearchLibraryPayload {
+                v: 1,
+                query: query.into(),
+                source_ids: Some(vec!["dlna-rank".into()]),
+                include_offline: false,
+                max_results,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The score order, from one source that lists the hits worst
+    /// first: exact title 100, title prefix 80, title contains 60,
+    /// artist 40, album 30. The exact title is above its album-mates.
+    #[tokio::test]
+    async fn the_exact_title_is_above_the_title_prefix_contains_artist_and_album(
+    ) {
+        let mut h = harness(vec![dlna("dlna-rank", "svc-rank")]).await;
+        index_all(&h).await;
+        let v = search_for(&mut h, "autumn", 50).await;
+        let order: Vec<String> =
+            stamps(&v).into_iter().map(|(uri, _)| uri).collect();
+        assert_eq!(
+            order,
+            vec![
+                "dlna:svc-rank/exact",
+                "dlna:svc-rank/prefix",
+                "dlna:svc-rank/contains",
+                "dlna:svc-rank/artist",
+                "dlna:svc-rank/album",
+            ],
+            "{v}"
+        );
+    }
+
+    /// The list is cut after it is ranked: the best match survives a
+    /// cut that would have dropped it in the order the server listed.
+    #[tokio::test]
+    async fn the_cut_comes_after_the_ranking() {
+        let mut h = harness(vec![dlna("dlna-rank", "svc-rank")]).await;
+        index_all(&h).await;
+        let v = search_for(&mut h, "autumn", 2).await;
+        let order: Vec<String> =
+            stamps(&v).into_iter().map(|(uri, _)| uri).collect();
+        assert_eq!(
+            order,
+            vec!["dlna:svc-rank/exact", "dlna:svc-rank/prefix"],
+            "{v}"
+        );
+        assert_eq!(v["truncated"], json!(true), "{v}");
+    }
+
+    /// Pure scores, so a change to a weight is a failing line here.
+    #[test]
+    fn the_scores_are_the_ruled_ones() {
+        let t =
+            |title: &str| json!({ "title": title, "uri": "INTERNAL/x/y.flac" });
+        assert_eq!(search_score(&t("Autumn"), "autumn"), 100);
+        assert_eq!(search_score(&t("Autumn Leaves"), "autumn"), 80);
+        assert_eq!(search_score(&t("Last Autumn"), "autumn"), 60);
+        assert_eq!(
+            search_score(
+                &json!({ "title": "x", "artist": "The Autumn", "uri": "a/b.flac" }),
+                "autumn"
+            ),
+            40
+        );
+        assert_eq!(
+            search_score(
+                &json!({ "title": "x", "album": "Autumn", "uri": "a/b.flac" }),
+                "autumn"
+            ),
+            30
+        );
+        assert_eq!(
+            search_score(
+                &json!({ "uri": "INTERNAL/autumn/01.flac", "name": "01.flac" }),
+                "autumn"
+            ),
+            0,
+            "a folder name is not the file's own name"
+        );
+        assert_eq!(
+            search_score(&json!({ "uri": "INTERNAL/a/autumn.flac" }), "autumn"),
+            20
+        );
+        // A DLNA item's name is its title.
+        assert_eq!(
+            search_score(
+                &json!({ "name": "Autumn", "uri": "dlna:s/1" }),
+                "autumn"
+            ),
+            100
+        );
+        assert_eq!(search_score(&t("anything"), ""), 0);
+    }
+
+    /// A search never walks a media server and never waits on one: a
+    /// source with no index yet is named stale, the local and USB
+    /// hits are answered at once, and no browse is made.
+    #[tokio::test]
+    async fn a_search_never_walks_and_a_cold_source_is_named_stale() {
+        let mut h = harness(vec![dlna("dlna-plex", "svc-plex")]).await;
+        let v = search(&mut h, false).await;
+        assert!(h.dispatcher.browses.lock().unwrap().is_empty(), "no walk");
+        assert_eq!(v["stale_sources"], json!(["dlna-plex"]), "{v}");
+        assert!(
+            stamps(&v).iter().any(|(_, id)| id == "local-internal"),
+            "the local hits are still answered: {v}"
+        );
+    }
+
+    /// Once the source is indexed, its music is in the list with no
+    /// browse made by the search, and the source is not stale: the
+    /// index is the music tree, whole.
+    #[tokio::test]
+    async fn a_warm_source_answers_from_the_index_with_no_browse() {
+        let mut h = harness(vec![dlna("dlna-plex", "svc-plex")]).await;
+        index_all(&h).await;
+        let before = h.dispatcher.browses.lock().unwrap().len();
+        let v = search(&mut h, false).await;
+        assert_eq!(h.dispatcher.browses.lock().unwrap().len(), before);
+        let plex: Vec<String> = stamps(&v)
+            .into_iter()
+            .filter(|(_, id)| id == "dlna-plex")
+            .map(|(uri, _)| uri)
+            .collect();
+        assert!(
+            plex.contains(&"dlna:svc-plex/bm".to_string())
+                && plex.contains(&"dlna:svc-plex/at".to_string()),
+            "{plex:?}"
+        );
+    }
+
+    /// Music is walked first, and the video and photo trees and the
+    /// pseudo-containers are not entered at all.
+    #[tokio::test]
+    async fn music_is_walked_first_and_video_and_photo_are_not_entered() {
+        let h = harness(vec![dlna("dlna-plex", "svc-plex")]).await;
+        index_all(&h).await;
+        let order = browses_of(&h);
+        assert_eq!(&order[..3], &["0", "m", "fm"], "{order:?}");
+        for never in ["v", "p", "wl", "rec", "mq", "mr", "pq", "arch0"] {
+            assert!(
+                !order.iter().any(|o| o == never),
+                "{never} must not be browsed: {order:?}"
+            );
+        }
+    }
+
+    /// A container that will not browse is skipped and the walk goes
+    /// on: the items found before and after it are indexed, the
+    /// source is named stale because the walk was partial, and a
+    /// container reached by two routes is browsed once.
+    #[tokio::test]
+    async fn a_container_that_will_not_browse_is_skipped_and_the_rest_is_indexed(
+    ) {
+        let mut h = harness(vec![dlna("dlna-plex", "svc-plex")]).await;
+        index_all(&h).await;
+        let order = browses_of(&h);
+        assert!(order.iter().any(|o| o == "br"), "the broken one was tried");
+        assert_eq!(
+            order.iter().filter(|o| *o == "ra").count(),
+            1,
+            "reached through Family Music and Pacanki's Music, browsed once: {order:?}"
+        );
+        let v = search(&mut h, false).await;
+        assert_eq!(v["stale_sources"], json!(["dlna-plex"]), "{v}");
+        let plex: Vec<String> = stamps(&v)
+            .into_iter()
+            .filter(|(_, id)| id == "dlna-plex")
+            .map(|(uri, _)| uri)
+            .collect();
+        assert_eq!(
+            plex.iter().filter(|u| *u == "dlna:svc-plex/bm").count(),
+            1,
+            "an item reached twice is one hit: {plex:?}"
+        );
+        assert!(plex.contains(&"dlna:svc-plex/at".to_string()), "{plex:?}");
+    }
+
+    /// A tree bigger than the walk's budget is indexed as far as the
+    /// walk got, and the source is named stale.
+    #[tokio::test]
+    async fn a_bottomless_tree_is_indexed_as_far_as_the_budget_and_named_stale()
+    {
+        let mut h = harness(vec![dlna("dlna-deep", "svc-deep")]).await;
+        for record in h.ctx.registry.snapshot().await {
+            crate::dlna_index::refresh_source(
+                &h.ctx,
+                &record,
+                Duration::ZERO,
+                32,
+            )
+            .await;
+        }
+        assert_eq!(h.dispatcher.browses.lock().unwrap().len(), 32);
+        let v = search(&mut h, false).await;
+        let hits = stamps(&v)
+            .iter()
+            .filter(|(_, id)| id == "dlna-deep")
+            .count();
+        assert_eq!(hits, 32, "one item per browse, then stop: {v}");
+        assert_eq!(v["stale_sources"], json!(["dlna-deep"]), "{v}");
+    }
+
+    /// The walk is paced: a pause between browses.
+    #[tokio::test]
+    async fn the_walk_pauses_between_browses() {
+        let h = harness(vec![dlna("dlna-1", "svc-1")]).await;
+        let started = std::time::Instant::now();
+        for record in h.ctx.registry.snapshot().await {
+            crate::dlna_index::refresh_source(
+                &h.ctx,
+                &record,
+                Duration::from_millis(60),
+                100,
+            )
+            .await;
+        }
+        // Two browses, one pause between them.
+        assert!(
+            started.elapsed() >= Duration::from_millis(55),
+            "paced: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A cold search asks the worker, and the worker indexes the
+    /// source; the next search is answered from the index.
+    #[tokio::test]
+    async fn the_worker_indexes_a_source_a_search_found_cold() {
+        let mut h = harness(vec![dlna("dlna-plex", "svc-plex")]).await;
+        let worker = crate::dlna_index::spawn_index_worker(
+            h.ctx.clone(),
+            Duration::from_secs(3600),
+            Duration::ZERO,
+            1_000,
+        );
+        // The first tick of the interval fires at once and finds the
+        // source due; wait for the index to appear.
+        let mut warm = false;
+        for _ in 0..100 {
+            let v = search(&mut h, false).await;
+            if stamps(&v).iter().any(|(u, _)| u == "dlna:svc-plex/bm") {
+                warm = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        worker.stop().await;
+        assert!(warm, "the worker must have indexed the source");
     }
 
     /// An online DLNA source is searched through its browse: the
@@ -7975,6 +8387,7 @@ mod search_tests {
     #[tokio::test]
     async fn a_dlna_hit_from_an_online_source_is_in_the_list() {
         let mut h = harness(vec![dlna("dlna-1", "svc-1")]).await;
+        index_all(&h).await;
         let v = search(&mut h, false).await;
         let dlna_hits: Vec<String> = stamps(&v)
             .into_iter()
@@ -7982,6 +8395,8 @@ mod search_tests {
             .map(|(uri, _)| uri)
             .collect();
         assert_eq!(dlna_hits, vec!["dlna:svc-1/i1", "dlna:svc-1/i2"], "{v}");
+        // The browses were the index's, made before the search; the
+        // search itself made none.
         let browses = h.dispatcher.browses.lock().unwrap().clone();
         assert_eq!(
             browses,
@@ -8011,6 +8426,7 @@ mod search_tests {
         let mut h =
             harness(vec![dlna("dlna-1", "svc-1"), dlna("dlna-2", "svc-fail")])
                 .await;
+        index_all(&h).await;
         let v = search(&mut h, false).await;
         assert_eq!(v["stale_sources"], json!(["dlna-2"]), "{v}");
         assert!(stamps(&v).iter().any(|(_, id)| id == "dlna-1"));
@@ -8033,6 +8449,7 @@ mod search_tests {
     #[tokio::test]
     async fn a_forgotten_dlna_uri_is_omitted() {
         let mut h = harness(vec![dlna("dlna-1", "svc-1")]).await;
+        index_all(&h).await;
         h.ctx.forgotten.forget("dlna:svc-1/i1").await;
         let v = search(&mut h, false).await;
         let dlna_hits: Vec<String> = stamps(&v)
@@ -8059,26 +8476,5 @@ mod search_tests {
         let v = search(&mut h, true).await;
         assert!(stamps(&v).iter().all(|(uri, _)| uri != NAS_OFF_HIT), "{v}");
         assert_eq!(v["stale_sources"], json!(["nas-off"]));
-    }
-
-    /// A DLNA tree deeper than the walk's budget is answered as
-    /// far as the walk got, and the source is named stale.
-    #[tokio::test]
-    async fn a_bottomless_dlna_tree_is_cut_short_and_named_stale() {
-        let mut h = harness(vec![dlna("dlna-deep", "svc-deep")]).await;
-        let v = search(&mut h, false).await;
-        let hits = stamps(&v)
-            .iter()
-            .filter(|(_, id)| id == "dlna-deep")
-            .count();
-        assert_eq!(
-            hits, DLNA_SEARCH_MAX_BROWSES,
-            "one hit per browse, then stop"
-        );
-        assert_eq!(
-            h.dispatcher.browses.lock().unwrap().len(),
-            DLNA_SEARCH_MAX_BROWSES
-        );
-        assert_eq!(v["stale_sources"], json!(["dlna-deep"]), "{v}");
     }
 }

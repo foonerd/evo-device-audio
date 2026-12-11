@@ -683,15 +683,18 @@ pub(crate) fn render_now_playing_state(
             // `artwork_target_url_sized("mpd-path", …)` which keyed
             // only on the URL and missed the artist+album cover
             // cascade for DLNA-resolved streams.
-            "artwork_url":     evo_device_audio_shared::artwork_target_url_for_track_sized(
-                &song.file_path,
-                song.artist.as_deref(),
-                song.album.as_deref(),
-                // Now-playing is the hero surface; render at
-                // full source resolution rather than the
-                // list-scale small variant.
-                Some("original"),
-            ),
+            // A live capture whose sender supplied a cover shows that
+            // cover; every other song gets the artist-and-album lookup.
+            "artwork_url":     crate::capture_art::url_for_song(&song.file_path)
+                .unwrap_or_else(|| evo_device_audio_shared::artwork_target_url_for_track_sized(
+                    &song.file_path,
+                    song.artist.as_deref(),
+                    song.album.as_deref(),
+                    // Now-playing is the hero surface; render at
+                    // full source resolution rather than the
+                    // list-scale small variant.
+                    Some("original"),
+                )),
             "composer":        song.classical.composer,
             "composer_sort":   song.classical.composer_sort,
             "conductor":       song.classical.conductor,

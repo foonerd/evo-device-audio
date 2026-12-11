@@ -2755,7 +2755,7 @@ async fn fetch_discogs_artist(
             artist,
             outcome = "absent",
             reason = "no_token_wired",
-            "Discogs artist images: no Personal Access Token resolved at plugin load, so the client is not wired (no network call fired); the token is owned by org.evoframework.metadata.online and read here through the framework's provider-credential grant — store it once under `discogs_personal_access_token` and both the text and artwork surfaces light up"
+            "Discogs artist images: no usable Personal Access Token was read for this resolve, so Discogs is not called (no network call fired); the token is owned by org.evoframework.metadata.online and read here on each resolve through the framework's provider-credential grant — store it once under `discogs_personal_access_token` and both the text and artwork surfaces light up"
         );
         return ProviderOutcome::Absent;
     };

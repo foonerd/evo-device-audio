@@ -114,9 +114,9 @@ use evo_plugin_sdk::contract::audio_routing::{
     RouteChange, RouteChangeCallback,
 };
 use evo_plugin_sdk::contract::{
-    BuildInfo, ExternalAddressing, HealthReport, LoadContext, Plugin,
-    PluginDescription, PluginError, PluginIdentity, Request, Respondent,
-    Response, RuntimeCapabilities, ShelfRequestDispatcher,
+    BuildInfo, ExternalAddressing, HappeningEmitter, HealthReport, LoadContext,
+    Plugin, PluginDescription, PluginError, PluginIdentity, Request,
+    Respondent, Response, RuntimeCapabilities, ShelfRequestDispatcher,
     SubjectStateStreamError,
 };
 use evo_plugin_sdk::Manifest;
@@ -148,6 +148,13 @@ const REQUEST_COMPOSITION_SELECT_MODE: &str = "composition.select_mode";
 /// in the mode it did.
 const MODE_STATE_FILE: &str = "composition_mode";
 
+/// The plugin event announcing the composition mode in force. Emitted
+/// at load (restored or default), on every mode change, and when the
+/// fail-safe takes `eq_only` back. Not deduplicated: a consumer that
+/// starts after the plugin still learns the mode the first time the
+/// plugin loads, which a state-change feed would not tell it.
+const MODE_EVENT: &str = "composition.mode_changed";
+
 /// Wire-protocol payload version for the request/response
 /// envelope.
 const PAYLOAD_VERSION: u32 = 1;
@@ -159,6 +166,44 @@ const PAYLOAD_VERSION: u32 = 1;
 const MODE_PASSTHROUGH: &str = "passthrough";
 const MODE_EQ_ONLY: &str = "eq_only";
 const DECLARED_MODES: &[&str] = &[MODE_PASSTHROUGH, MODE_EQ_ONLY];
+
+/// Waits between attempts to report the active mode to audio
+/// options, in milliseconds.
+///
+/// The first report is made at load, and load runs before the
+/// steward's dispatcher is wired to its server: the dispatch is
+/// answered "not yet wired (retryable)" until boot completes, and
+/// audio options may not occupy its shelf yet either. A single
+/// attempt therefore loses to boot on every cold start, and the
+/// glass reads an empty mode for as long as nothing else reports.
+///
+/// The attempts are bounded. The schedule sums to a little under a
+/// minute, which is longer than a cold boot takes to wire the
+/// dispatcher and short enough that a shelf that never appears is
+/// reported once, at WARN, and left.
+const REPORT_RETRY_DELAYS_MS: &[u64] = &[
+    250, 500, 1_000, 2_000, 4_000, 8_000, 8_000, 8_000, 8_000, 8_000, 8_000,
+];
+
+/// Whether a failed report is worth another attempt.
+///
+/// What passes: the steward not wired yet, the destination shelf
+/// not occupied yet, a transient fault, a missed budget. What does
+/// not: a refusal, a verb the shelf does not stock, a permanent
+/// failure. Those are answers; asking again gets the same one.
+/// Anything this build does not know is treated as an answer.
+fn report_is_retryable(
+    e: &evo_plugin_sdk::contract::ShelfDispatchError,
+) -> bool {
+    use evo_plugin_sdk::contract::ShelfDispatchError as E;
+    matches!(
+        e,
+        E::Transient { .. }
+            | E::SubstrateFailure { .. }
+            | E::NoPluginOnShelf { .. }
+            | E::DeadlineExceeded { .. }
+    )
+}
 
 /// Parse the embedded plugin manifest.
 pub fn manifest() -> Manifest {
@@ -183,17 +228,20 @@ pub struct EqRuntimeState {
     /// bytes through unchanged even when the active mode is
     /// `eq_only`. Operator A/B switch within the EQ mode.
     pub engaged: bool,
-    /// 10 parametric band parameters. Schema-pinned count;
-    /// consumer DSP cascades 10 biquads per channel.
-    pub bands: [crate::eq_dsp::EqBandParams; crate::eq_dsp::EQ_BAND_COUNT],
+    /// The parametric bands. The operator's own EQ always has ten
+    /// (schema-pinned); a claimed zone's has from one to thirty-one.
+    /// The cascade runs one biquad per band that is not flat.
+    pub bands: Vec<crate::eq_dsp::EqBandParams>,
 }
 
 impl Default for EqRuntimeState {
     fn default() -> Self {
         Self {
             engaged: false,
-            bands: [crate::eq_dsp::EqBandParams::default();
-                crate::eq_dsp::EQ_BAND_COUNT],
+            bands: vec![
+                crate::eq_dsp::EqBandParams::default();
+                crate::eq_dsp::EQ_BAND_COUNT
+            ],
         }
     }
 }
@@ -211,8 +259,8 @@ pub enum ZoneEqClaim {
     Claimed {
         /// The claiming zone, for the log.
         zone_id: String,
-        /// Its ten bands.
-        bands: [crate::eq_dsp::EqBandParams; crate::eq_dsp::EQ_BAND_COUNT],
+        /// Its bands: from one to thirty-one.
+        bands: Vec<crate::eq_dsp::EqBandParams>,
     },
 }
 
@@ -236,7 +284,7 @@ pub fn sounding_eq(inputs: &EqInputs) -> EqRuntimeState {
     match &inputs.claim {
         ZoneEqClaim::Claimed { bands, .. } => EqRuntimeState {
             engaged: true,
-            bands: *bands,
+            bands: bands.clone(),
         },
         ZoneEqClaim::None => inputs.options.clone(),
     }
@@ -255,7 +303,7 @@ pub struct AlsaCompositionPlugin {
     /// pump loop observes mode changes inline and branches
     /// between passthrough and eq_only processing without
     /// restarting the substrate lifecycle.
-    mode_tx: watch::Sender<String>,
+    mode_tx: Arc<watch::Sender<String>>,
     /// Cross-shelf dispatcher, from
     /// [`LoadContext::shelf_request_dispatcher`]. Used to report
     /// the active mode onto the operator's audio-options
@@ -263,6 +311,14 @@ pub struct AlsaCompositionPlugin {
     /// mount. `None` in an in-process test harness; the steward's
     /// wire adapter always populates it in production.
     shelf_dispatcher: Option<Arc<dyn ShelfRequestDispatcher>>,
+    /// The plugin-event emitter, from [`LoadContext::happening_emitter`].
+    /// Used to announce the mode as [`MODE_EVENT`]. `None` in a unit
+    /// harness.
+    happening_emitter: Option<Arc<dyn HappeningEmitter>>,
+    /// Waits between attempts to report the mode. A field so a
+    /// test can shorten them; production takes
+    /// [`REPORT_RETRY_DELAYS_MS`].
+    report_delays: Vec<std::time::Duration>,
     /// The plugin's own state directory, from
     /// [`LoadContext::state_dir`]. `None` before load, which is
     /// how a unit-test construction stays off the filesystem.
@@ -336,6 +392,9 @@ struct WorkerHandle {
     task: JoinHandle<()>,
     shutdown: Arc<Notify>,
     status_rx: watch::Receiver<WorkerStatus>,
+    /// The task that drops `eq_only` back to passthrough when the
+    /// worker fails (see [`fall_back_when_the_worker_fails`]).
+    fallback: JoinHandle<()>,
 }
 
 /// Handle on the reactor task spawned at load. Owns the
@@ -363,9 +422,14 @@ impl AlsaCompositionPlugin {
         let (eq_state_tx, _) = watch::channel(EqRuntimeState::default());
         Self {
             shelf_dispatcher: None,
+            happening_emitter: None,
+            report_delays: REPORT_RETRY_DELAYS_MS
+                .iter()
+                .map(|ms| std::time::Duration::from_millis(*ms))
+                .collect(),
             state_dir: None,
             loaded: false,
-            mode_tx,
+            mode_tx: Arc::new(mode_tx),
             eq_state_tx,
             eq_inputs: Arc::new(std::sync::Mutex::new(EqInputs::default())),
             audio_routing: None,
@@ -425,43 +489,29 @@ impl AlsaCompositionPlugin {
     ///
     /// The options verb is idempotent — reporting the mode it
     /// already holds persists nothing and republishes nothing —
-    /// which is what makes it safe to call on every change and
-    /// again on the mode restored at load.
+    /// which is what makes it safe to call on every change, on the
+    /// mode restored at load, and again on a retry.
     ///
-    /// Best-effort and detached: a glass that paints a stale mode
-    /// is a worse outcome than a slow one, but neither is worth
+    /// The report made at load runs before the steward's dispatcher
+    /// is wired, so it is retried, a bounded number of times, while
+    /// the failure is one that passes (see [`report_is_retryable`]).
+    /// Each attempt reports the mode in force at that moment, not
+    /// the one the call started with: a retry still waiting when the
+    /// operator chooses another mode must not put the old one back.
+    ///
+    /// Best-effort and detached: a glass that paints a stale mode is
+    /// a worse outcome than a slow one, but neither is worth
     /// failing a load or a mode gesture over. Absent dispatcher
-    /// (an in-process harness) is silent.
-    fn report_mode_to_options(&self, mode: &str) {
-        let Some(dispatcher) = self.shelf_dispatcher.clone() else {
-            return;
-        };
-        let mode = mode.to_string();
-        tokio::spawn(async move {
-            let payload = serde_json::json!({ "v": 1, "mode": mode });
-            let Ok(bytes) = serde_json::to_vec(&payload) else {
-                return;
-            };
-            if let Err(e) = dispatcher
-                .dispatch(
-                    "audio.options",
-                    "options.set_composition_mode",
-                    bytes,
-                    None,
-                )
-                .await
-            {
-                tracing::warn!(
-                    plugin = PLUGIN_NAME,
-                    mode = %mode,
-                    error = %e,
-                    "could not report the composition mode to audio \
-                     options; the glass may paint a stale mode until the \
-                     next change. LOGGING.md §2: operator-visible state \
-                     diverging from the device."
-                );
-            }
-        });
+    /// (an in-process harness) is silent. When the attempts run
+    /// out, or the failure is an answer, it is logged once.
+    fn report_mode_to_options(&self, asked: &str) {
+        announce_mode(self.happening_emitter.clone(), self.mode_tx.subscribe());
+        report_mode_via(
+            self.shelf_dispatcher.clone(),
+            self.report_delays.clone(),
+            self.mode_tx.subscribe(),
+            asked.to_string(),
+        );
     }
 
     /// Record the active mode so the next load restores it.
@@ -471,20 +521,7 @@ impl AlsaCompositionPlugin {
     /// to warn about. A write that fails is logged, because the
     /// operator's next boot will not carry their choice.
     fn persist_mode(&self, mode: &str) {
-        let Some(path) = self.mode_state_path() else {
-            return;
-        };
-        if let Err(e) = std::fs::write(&path, format!("{}\n", mode.trim())) {
-            tracing::warn!(
-                plugin = PLUGIN_NAME,
-                path = %path.display(),
-                error = %e,
-                "could not record the active composition mode; the next \
-                 load will fall back to the default. LOGGING.md §2: an \
-                 operator's processing choice silently not surviving a \
-                 restart is the defect this records."
-            );
-        }
+        persist_mode_at(self.mode_state_path(), mode);
     }
 
     /// Read back the mode recorded by a previous load.
@@ -654,10 +691,23 @@ impl AlsaCompositionPlugin {
             .await;
         });
 
+        // A worker that fails while the EQ is the chosen path leaves
+        // the source writing into a pipe nobody reads. Drop back to
+        // passthrough so the direct chain carries the audio again.
+        let fallback = tokio::spawn(fall_back_when_the_worker_fails(
+            status_rx.clone(),
+            Arc::clone(&self.mode_tx),
+            self.mode_state_path(),
+            self.shelf_dispatcher.clone(),
+            self.happening_emitter.clone(),
+            self.report_delays.clone(),
+        ));
+
         self.worker = Some(WorkerHandle {
             task,
             shutdown,
             status_rx,
+            fallback,
         });
         Ok(())
     }
@@ -665,6 +715,7 @@ impl AlsaCompositionPlugin {
     /// Wind down the byte-flow worker task. Idempotent.
     async fn stop_worker(&mut self) {
         if let Some(handle) = self.worker.take() {
+            handle.fallback.abort();
             handle.shutdown.notify_one();
             let _ = handle.task.await;
         }
@@ -975,8 +1026,10 @@ fn parse_eq_runtime_state_from_state(
         .get("eq_engaged")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let mut bands =
-        [crate::eq_dsp::EqBandParams::default(); crate::eq_dsp::EQ_BAND_COUNT];
+    let mut bands = vec![
+        crate::eq_dsp::EqBandParams::default();
+        crate::eq_dsp::EQ_BAND_COUNT
+    ];
     if let Some(arr) = state.get("eq_bands").and_then(|v| v.as_array()) {
         for (i, entry) in
             arr.iter().take(crate::eq_dsp::EQ_BAND_COUNT).enumerate()
@@ -1008,9 +1061,9 @@ fn parse_eq_runtime_state_from_state(
 
 /// Extract the zone EQ claim from an `evo.audio.zones` /
 /// `eq_claim` subject-state payload. Only
-/// `{ claimed: true, engaged: true, bands: [10] }` with every
+/// `{ claimed: true, engaged: true, bands: [1 to 31] }` with every
 /// band carrying its three fields is a claim; anything else —
-/// `claimed: false`, a missing or short or long band list, a
+/// `claimed: false`, a missing or empty or over-long band list, a
 /// band missing a field — is `None`, and the options EQ sounds.
 fn parse_zone_eq_claim_from_state(state: &serde_json::Value) -> ZoneEqClaim {
     let claimed = state
@@ -1027,11 +1080,10 @@ fn parse_zone_eq_claim_from_state(state: &serde_json::Value) -> ZoneEqClaim {
     let Some(arr) = state.get("bands").and_then(|v| v.as_array()) else {
         return ZoneEqClaim::None;
     };
-    if arr.len() != crate::eq_dsp::EQ_BAND_COUNT {
+    if arr.is_empty() || arr.len() > crate::eq_dsp::EQ_BAND_MAX_COUNT {
         return ZoneEqClaim::None;
     }
-    let mut bands =
-        [crate::eq_dsp::EqBandParams::default(); crate::eq_dsp::EQ_BAND_COUNT];
+    let mut bands = vec![crate::eq_dsp::EqBandParams::default(); arr.len()];
     for (i, entry) in arr.iter().enumerate() {
         let (Some(freq_hz), Some(gain_db), Some(q)) = (
             entry.get("freq_hz").and_then(|v| v.as_u64()),
@@ -1166,9 +1218,183 @@ async fn resolve_addressing_with_backoff(
     None
 }
 
+/// Report `asked` onto the operator's audio-options settings, then
+/// keep reporting the mode in force (not `asked`) while the
+/// failure is one that passes. The body of
+/// [`AlsaCompositionPlugin::report_mode_to_options`], free of the
+/// plugin so a task that outlives a call can use it too.
+fn report_mode_via(
+    dispatcher: Option<Arc<dyn ShelfRequestDispatcher>>,
+    delays: Vec<std::time::Duration>,
+    current: watch::Receiver<String>,
+    asked: String,
+) {
+    let Some(dispatcher) = dispatcher else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut attempt = 0usize;
+        loop {
+            // The mode now, which is the mode asked for unless the
+            // operator has chosen again since.
+            let mode = current.borrow().clone();
+            let payload = serde_json::json!({ "v": 1, "mode": mode });
+            let Ok(bytes) = serde_json::to_vec(&payload) else {
+                return;
+            };
+            let failure = match dispatcher
+                .dispatch(
+                    "audio.options",
+                    "options.set_composition_mode",
+                    bytes,
+                    None,
+                )
+                .await
+            {
+                Ok(_) => {
+                    if attempt > 0 {
+                        tracing::info!(
+                            plugin = PLUGIN_NAME,
+                            mode = %mode,
+                            attempts = attempt + 1,
+                            "reported the composition mode to audio \
+                             options after retrying"
+                        );
+                    }
+                    return;
+                }
+                Err(e) => e,
+            };
+            if report_is_retryable(&failure) {
+                if let Some(wait) = delays.get(attempt) {
+                    tokio::time::sleep(*wait).await;
+                    attempt += 1;
+                    continue;
+                }
+            }
+            tracing::warn!(
+                plugin = PLUGIN_NAME,
+                mode = %mode,
+                asked = %asked,
+                attempts = attempt + 1,
+                error = %failure,
+                "could not report the composition mode to audio \
+                 options; the glass may paint a stale mode until the \
+                 next change. LOGGING.md §2: operator-visible state \
+                 diverging from the device."
+            );
+            return;
+        }
+    });
+}
+
+/// Announce the mode in force as a [`MODE_EVENT`] plugin event.
+///
+/// Detached and best-effort: a refused emit is logged once and not
+/// retried, because the next mode change announces again and the
+/// chain a missed event would leave is the direct one, which is a
+/// working path. The payload carries the mode as it is when the
+/// task runs, not as it was when it was asked for.
+fn announce_mode(
+    emitter: Option<Arc<dyn HappeningEmitter>>,
+    current: watch::Receiver<String>,
+) {
+    let Some(emitter) = emitter else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mode = current.borrow().clone();
+        if let Err(e) = emitter
+            .emit_plugin_event(
+                MODE_EVENT.to_string(),
+                serde_json::json!({ "v": 1, "mode": mode }),
+            )
+            .await
+        {
+            tracing::warn!(
+                plugin = PLUGIN_NAME,
+                mode = %mode,
+                error = %e,
+                "could not announce the composition mode; the audio chain \
+                 follows the next announcement. LOGGING.md §2: the chain \
+                 may not match the mode until then."
+            );
+        }
+    });
+}
+
+/// Write `mode` to `path` so the next load restores it. `None` is
+/// silent: a plugin with no state directory has nothing to write to
+/// and nothing to warn about. A failed write is logged, because the
+/// operator's next boot will not carry their choice.
+fn persist_mode_at(path: Option<PathBuf>, mode: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Err(e) = std::fs::write(&path, format!("{}\n", mode.trim())) {
+        tracing::warn!(
+            plugin = PLUGIN_NAME,
+            path = %path.display(),
+            error = %e,
+            "could not record the active composition mode; the next \
+             load will fall back to the default. LOGGING.md §2: an \
+             operator's processing choice silently not surviving a \
+             restart is the defect this records."
+        );
+    }
+}
+
+/// Drop `eq_only` back to passthrough when the byte-flow worker
+/// fails.
+///
+/// With the EQ in the path the source writes into a pipe this
+/// worker reads. A worker that has failed (its devices would not
+/// open for the whole retry window, or a read or write broke) reads
+/// nothing, and the listener hears silence. The plugin owns the
+/// mode, so it takes it back: the mode becomes passthrough, is
+/// recorded so the next load does not repeat the failure, and is
+/// reported to the options so the glass and the chain controller
+/// follow. Only `Failed` counts. `Unsupported` is a build that
+/// cannot drive the substrate at all, and is left to say so.
+async fn fall_back_when_the_worker_fails(
+    mut status_rx: watch::Receiver<WorkerStatus>,
+    mode_tx: Arc<watch::Sender<String>>,
+    state_path: Option<PathBuf>,
+    dispatcher: Option<Arc<dyn ShelfRequestDispatcher>>,
+    emitter: Option<Arc<dyn HappeningEmitter>>,
+    delays: Vec<std::time::Duration>,
+) {
+    while status_rx.changed().await.is_ok() {
+        let reason = match &*status_rx.borrow_and_update() {
+            WorkerStatus::Failed { reason } => reason.clone(),
+            _ => continue,
+        };
+        if *mode_tx.borrow() != MODE_EQ_ONLY {
+            continue;
+        }
+        tracing::warn!(
+            plugin = PLUGIN_NAME,
+            reason = %reason,
+            "the byte-flow worker failed while the EQ was the chosen \
+             path; returning to passthrough so the direct chain carries \
+             the audio. LOGGING.md §2: the operator's EQ is not being \
+             heard and this names why."
+        );
+        mode_tx.send_replace(MODE_PASSTHROUGH.to_string());
+        persist_mode_at(state_path.clone(), MODE_PASSTHROUGH);
+        announce_mode(emitter.clone(), mode_tx.subscribe());
+        report_mode_via(
+            dispatcher.clone(),
+            delays.clone(),
+            mode_tx.subscribe(),
+            MODE_PASSTHROUGH.to_string(),
+        );
+    }
+}
+
 async fn run_worker(
     mut endpoints_rx: watch::Receiver<Option<CompositionEndpoints>>,
-    mode_rx: watch::Receiver<String>,
+    mut mode_rx: watch::Receiver<String>,
     eq_state_rx: watch::Receiver<EqRuntimeState>,
     shutdown: Arc<Notify>,
     status_tx: watch::Sender<WorkerStatus>,
@@ -1178,11 +1404,28 @@ async fn run_worker(
         // seen so a subsequent `changed()` only fires for
         // the next publication.
         let snapshot = endpoints_rx.borrow_and_update().clone();
+        let mode = mode_rx.borrow_and_update().clone();
 
         let outcome = match snapshot {
             None => {
                 let _ = status_tx.send(WorkerStatus::Idle);
                 wait_for_next_event(&mut endpoints_rx, &shutdown).await
+            }
+            // An ALSA stage sits between the source and the
+            // output only while the EQ is in the path. In any other
+            // mode the direct chain carries the audio, and this
+            // stage must hold no device: the endpoints it was last
+            // given may be stale (a withdrawn chain is not pushed
+            // to a plugin), and opening them would take the output
+            // from the source that has it back.
+            Some(endpoints) if holds_off(&endpoints, &mode) => {
+                let _ = status_tx.send(WorkerStatus::Idle);
+                wait_for_endpoints_or_mode(
+                    &mut endpoints_rx,
+                    &mut mode_rx,
+                    &shutdown,
+                )
+                .await
             }
             Some(endpoints) => {
                 run_substrate_lifecycle(
@@ -1200,6 +1443,37 @@ async fn run_worker(
         if matches!(outcome, EventOutcome::Shutdown) {
             return;
         }
+    }
+}
+
+/// True when the worker must not drive `endpoints` in `mode`.
+///
+/// ALSA endpoints are driven only in `eq_only`. The test is made
+/// after the substrate-kind precheck so a build that cannot drive
+/// ALSA at all still reports `Unsupported` rather than going quiet.
+fn holds_off(endpoints: &CompositionEndpoints, mode: &str) -> bool {
+    alsa_waits_for_eq_only(endpoints.input.kind, mode)
+        && precheck_substrate(endpoints).is_ok()
+}
+
+/// The rule behind [`holds_off`], without the build's substrate
+/// support: an ALSA stage waits for `eq_only`; no other kind waits.
+fn alsa_waits_for_eq_only(kind: EndpointKind, mode: &str) -> bool {
+    kind == EndpointKind::AlsaPcm && mode != MODE_EQ_ONLY
+}
+
+/// Like [`wait_for_next_event`], and also wakes when the mode
+/// changes, so a held-off stage starts the moment `eq_only` is chosen.
+async fn wait_for_endpoints_or_mode(
+    endpoints_rx: &mut watch::Receiver<Option<CompositionEndpoints>>,
+    mode_rx: &mut watch::Receiver<String>,
+    shutdown: &Notify,
+) -> EventOutcome {
+    tokio::select! {
+        biased;
+        _ = shutdown.notified() => EventOutcome::Shutdown,
+        _ = endpoints_rx.changed() => EventOutcome::EndpointChanged,
+        _ = mode_rx.changed() => EventOutcome::EndpointChanged,
     }
 }
 
@@ -1268,6 +1542,11 @@ async fn run_substrate_lifecycle(
     let cancel = Arc::new(Notify::new());
     let cancel_for_run = Arc::clone(&cancel);
     let endpoints_for_run = endpoints.clone();
+    // A running ALSA stage stops when the mode leaves `eq_only`, so
+    // the output it holds goes back to the source at once. Other
+    // substrates keep pumping across a mode change, as before.
+    let mut mode_watch = mode_rx.clone();
+    let is_alsa = endpoints.input.kind == EndpointKind::AlsaPcm;
     let mode_rx_for_run = mode_rx.clone();
     let eq_state_rx_for_run = eq_state_rx.clone();
     let mut run_handle = tokio::spawn(async move {
@@ -1280,41 +1559,58 @@ async fn run_substrate_lifecycle(
         .await
     });
 
-    tokio::select! {
-        biased;
-        _ = shutdown.notified() => {
-            cancel.notify_one();
-            let _ = (&mut run_handle).await;
-            EventOutcome::Shutdown
-        }
-        res = endpoints_rx.changed() => {
-            cancel.notify_one();
-            let _ = (&mut run_handle).await;
-            if res.is_err() {
-                EventOutcome::Shutdown
-            } else {
-                EventOutcome::EndpointChanged
+    loop {
+        let outcome = tokio::select! {
+            biased;
+            _ = shutdown.notified() => {
+                cancel.notify_one();
+                let _ = (&mut run_handle).await;
+                Some(EventOutcome::Shutdown)
             }
-        }
-        result = &mut run_handle => {
-            match result {
-                Ok(Ok(())) => {
+            res = endpoints_rx.changed() => {
+                cancel.notify_one();
+                let _ = (&mut run_handle).await;
+                if res.is_err() {
+                    Some(EventOutcome::Shutdown)
+                } else {
+                    Some(EventOutcome::EndpointChanged)
+                }
+            }
+            res = mode_watch.changed(), if is_alsa => {
+                // Only a change away from `eq_only` ends the run; the
+                // same mode chosen again leaves the pump as it is.
+                if res.is_err() || *mode_watch.borrow_and_update() == MODE_EQ_ONLY {
+                    None
+                } else {
+                    cancel.notify_one();
+                    let _ = (&mut run_handle).await;
                     let _ = status_tx.send(WorkerStatus::Idle);
-                }
-                Ok(Err(e)) => {
-                    let _ = status_tx.send(WorkerStatus::Failed {
-                        reason: e.to_string(),
-                    });
-                }
-                Err(join_err) => {
-                    let _ = status_tx.send(WorkerStatus::Failed {
-                        reason: format!(
-                            "substrate task panicked: {join_err}"
-                        ),
-                    });
+                    Some(EventOutcome::EndpointChanged)
                 }
             }
-            wait_for_next_event(endpoints_rx, &shutdown).await
+            result = &mut run_handle => {
+                match result {
+                    Ok(Ok(())) => {
+                        let _ = status_tx.send(WorkerStatus::Idle);
+                    }
+                    Ok(Err(e)) => {
+                        let _ = status_tx.send(WorkerStatus::Failed {
+                            reason: e.to_string(),
+                        });
+                    }
+                    Err(join_err) => {
+                        let _ = status_tx.send(WorkerStatus::Failed {
+                            reason: format!(
+                                "substrate task panicked: {join_err}"
+                            ),
+                        });
+                    }
+                }
+                Some(wait_for_next_event(endpoints_rx, &shutdown).await)
+            }
+        };
+        if let Some(outcome) = outcome {
+            return outcome;
         }
     }
 }
@@ -1435,6 +1731,13 @@ impl Plugin for AlsaCompositionPlugin {
             self.state_dir = Some(ctx.state_dir.clone());
             self.shelf_dispatcher =
                 ctx.shelf_request_dispatcher.as_ref().map(Arc::clone);
+            self.happening_emitter = Some(Arc::clone(&ctx.happening_emitter));
+            // Take the routing handle first. `install_routing` puts the
+            // mode back to the default as part of coming up, so it has
+            // to run before the recorded mode is restored: the other
+            // way round it overwrote the operator's saved mode with
+            // passthrough on every load, after the report had gone out.
+            self.install_routing(ctx.audio_routing.clone())?;
             // Restore the operator's mode before the substrate
             // starts, so the first worker subscribes to the mode
             // they chose rather than to the default and then
@@ -1454,7 +1757,6 @@ impl Plugin for AlsaCompositionPlugin {
             // eq_only since before the glass existed still has to
             // say so the first time anything asks.
             self.report_mode_to_options(&self.current_mode());
-            self.install_routing(ctx.audio_routing.clone())?;
             self.spawn_reactor().await?;
             self.spawn_worker().await?;
             // Subscribe to `audio.options.settings` so operator
@@ -1842,6 +2144,22 @@ mod tests {
             restore < spawn,
             "the mode must be restored before the substrate starts"
         );
+        // And after the routing handle is taken. `install_routing`
+        // resets the mode to the default; a restore made before it
+        // is overwritten, and the device comes up in passthrough
+        // over a saved eq_only.
+        let install = body
+            .find("self.install_routing(")
+            .expect("load must install the routing handle");
+        assert!(
+            install < restore,
+            "the recorded mode must be restored after install_routing, \
+             which resets the mode"
+        );
+        let report = body
+            .find("self.report_mode_to_options(")
+            .expect("load must report the mode");
+        assert!(restore < report, "the mode reported is the restored one");
 
         // And the glass is told what this load came up in.
         // Persisting the mode is invisible to an operator whose
@@ -1956,6 +2274,196 @@ mod tests {
             calls[0].2.contains("eq_only"),
             "the report must carry the mode: {}",
             calls[0].2
+        );
+    }
+
+    /// A dispatcher that answers the first `fail` calls with `err`,
+    /// then succeeds, and records every payload it was sent.
+    struct FlakyDispatcher {
+        fail: usize,
+        err: evo_plugin_sdk::contract::ShelfDispatchError,
+        sent: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FlakyDispatcher {
+        fn new(
+            fail: usize,
+            err: evo_plugin_sdk::contract::ShelfDispatchError,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                fail,
+                err,
+                sent: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+        fn payloads(&self) -> Vec<String> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    impl ShelfRequestDispatcher for FlakyDispatcher {
+        fn dispatch<'a>(
+            &'a self,
+            _shelf: &'a str,
+            _request_type: &'a str,
+            payload: Vec<u8>,
+            _instance_id: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            Vec<u8>,
+                            evo_plugin_sdk::contract::ShelfDispatchError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push(String::from_utf8_lossy(&payload).to_string());
+                if sent.len() <= self.fail {
+                    Err(self.err.clone())
+                } else {
+                    Ok(b"{}".to_vec())
+                }
+            })
+        }
+    }
+
+    fn not_wired() -> evo_plugin_sdk::contract::ShelfDispatchError {
+        evo_plugin_sdk::contract::ShelfDispatchError::SubstrateFailure {
+            detail: "shelf request dispatcher not yet wired to server \
+                     (admission-time dispatch before boot complete; \
+                     retryable)"
+                .into(),
+        }
+    }
+
+    /// A plugin wired to `dispatcher` with millisecond waits.
+    fn plugin_with(
+        dispatcher: &Arc<FlakyDispatcher>,
+        retries: usize,
+    ) -> AlsaCompositionPlugin {
+        let mut p = AlsaCompositionPlugin::new();
+        p.shelf_dispatcher =
+            Some(Arc::clone(dispatcher) as Arc<dyn ShelfRequestDispatcher>);
+        p.report_delays = vec![std::time::Duration::from_millis(5); retries];
+        p
+    }
+
+    /// The report made at load runs before the steward's dispatcher
+    /// is wired. It is tried again until it lands, which is what
+    /// makes the glass read a mode after a cold boot.
+    #[tokio::test]
+    async fn a_report_refused_before_boot_lands_when_the_steward_is_wired() {
+        let d = FlakyDispatcher::new(3, not_wired());
+        let p = plugin_with(&d, 10);
+        p.report_mode_to_options("passthrough");
+        for _ in 0..200 {
+            if d.payloads().len() >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let sent = d.payloads();
+        assert_eq!(sent.len(), 4, "three refusals, then the one that lands");
+        assert!(
+            sent.iter().all(|s| s.contains("passthrough")),
+            "every attempt carries the mode: {sent:?}"
+        );
+    }
+
+    /// The retry is bounded. A shelf that never answers is tried
+    /// the scheduled number of times and then left.
+    #[tokio::test]
+    async fn the_report_retry_is_bounded() {
+        let d = FlakyDispatcher::new(usize::MAX, not_wired());
+        let p = plugin_with(&d, 4);
+        p.report_mode_to_options("passthrough");
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(
+            d.payloads().len(),
+            5,
+            "one attempt and four retries, then no more"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(d.payloads().len(), 5, "nothing after the bound");
+    }
+
+    /// The production schedule is bounded and spans a cold boot.
+    #[test]
+    fn the_production_schedule_spans_a_cold_boot_and_no_more() {
+        let total: u64 = REPORT_RETRY_DELAYS_MS.iter().sum();
+        assert!(
+            (30_000..=90_000).contains(&total),
+            "the retry window must cover boot and stay bounded: {total} ms"
+        );
+        assert!(REPORT_RETRY_DELAYS_MS.len() <= 16);
+        let p = AlsaCompositionPlugin::new();
+        assert_eq!(p.report_delays.len(), REPORT_RETRY_DELAYS_MS.len());
+    }
+
+    /// An answer is not retried. A refusal, a verb the shelf does
+    /// not stock and a permanent failure are the same on the next
+    /// ask.
+    #[tokio::test]
+    async fn an_answer_is_not_retried() {
+        use evo_plugin_sdk::contract::ShelfDispatchError as E;
+        for err in [
+            E::Refused {
+                subclass: "household_policy_locked".into(),
+                detail: "locked".into(),
+            },
+            E::VerbNotStockedOnShelf {
+                shelf: "audio.options".into(),
+                request_type: "options.set_composition_mode".into(),
+            },
+            E::Permanent {
+                detail: "no".into(),
+            },
+        ] {
+            let d = FlakyDispatcher::new(usize::MAX, err.clone());
+            let p = plugin_with(&d, 5);
+            p.report_mode_to_options("passthrough");
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            assert_eq!(d.payloads().len(), 1, "{err} must not be retried");
+        }
+    }
+
+    /// What passes is retried: the steward not wired, the shelf not
+    /// occupied yet, a transient fault, a missed budget.
+    #[test]
+    fn what_passes_is_retryable() {
+        use evo_plugin_sdk::contract::ShelfDispatchError as E;
+        assert!(report_is_retryable(&not_wired()));
+        assert!(report_is_retryable(&E::NoPluginOnShelf {
+            shelf: "audio.options".into()
+        }));
+        assert!(report_is_retryable(&E::Transient { detail: "t".into() }));
+        assert!(report_is_retryable(&E::DeadlineExceeded { budget_ms: 1 }));
+        assert!(!report_is_retryable(&E::Permanent { detail: "p".into() }));
+    }
+
+    /// A retry still waiting when the operator chooses another mode
+    /// must not put the old one back: each attempt reports the mode
+    /// in force then.
+    #[tokio::test]
+    async fn a_waiting_retry_reports_the_mode_in_force_then() {
+        let d = FlakyDispatcher::new(1, not_wired());
+        let p = plugin_with(&d, 10);
+        p.report_mode_to_options("passthrough");
+        // The first attempt fails at once; before the retry fires the
+        // operator chooses eq_only.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        p.mode_tx.send_replace("eq_only".to_string());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let sent = d.payloads();
+        assert!(sent.len() >= 2, "{sent:?}");
+        assert!(
+            sent.last().unwrap().contains("eq_only"),
+            "the landed report carries the mode now in force: {sent:?}"
         );
     }
 
@@ -2904,7 +3412,7 @@ mod tests {
         };
         p.eq_state_tx.send_replace(EqRuntimeState {
             engaged: true,
-            bands,
+            bands: bands.to_vec(),
         });
 
         p.spawn_worker().await.unwrap();
@@ -3048,11 +3556,11 @@ mod tests {
 
     // ---- the zone EQ claim: which bands the one cascade sounds ----
 
-    fn boosted(
-        gain: f32,
-    ) -> [crate::eq_dsp::EqBandParams; crate::eq_dsp::EQ_BAND_COUNT] {
-        let mut b = [crate::eq_dsp::EqBandParams::default();
-            crate::eq_dsp::EQ_BAND_COUNT];
+    fn boosted(gain: f32) -> Vec<crate::eq_dsp::EqBandParams> {
+        let mut b = vec![
+            crate::eq_dsp::EqBandParams::default();
+            crate::eq_dsp::EQ_BAND_COUNT
+        ];
         b[0].gain_db = gain;
         b
     }
@@ -3126,12 +3634,12 @@ mod tests {
                 json!({ "v": 1, "claimed": true, "engaged": false, "bands": vec![band.clone(); 10] }),
             ),
             (
-                "nine bands",
-                json!({ "v": 1, "claimed": true, "engaged": true, "bands": vec![band.clone(); 9] }),
+                "an empty band list",
+                json!({ "v": 1, "claimed": true, "engaged": true, "bands": Vec::<serde_json::Value>::new() }),
             ),
             (
-                "eleven bands",
-                json!({ "v": 1, "claimed": true, "engaged": true, "bands": vec![band.clone(); 11] }),
+                "thirty-two bands, one over the most",
+                json!({ "v": 1, "claimed": true, "engaged": true, "bands": vec![band.clone(); 32] }),
             ),
             (
                 "no bands",
@@ -3147,6 +3655,30 @@ mod tests {
                 ZoneEqClaim::None,
                 "{what}"
             );
+        }
+    }
+
+    /// A zone's EQ can have from one to thirty-one bands, and the claim
+    /// carries them all, in order, whatever the count.
+    #[test]
+    fn a_claim_carries_from_one_to_thirty_one_bands_in_order() {
+        for n in [1usize, 9, 10, 11, 20, 31] {
+            let bands: Vec<serde_json::Value> = (0..n)
+                .map(|i| json!({ "freq_hz": 100 + i as u32, "gain_db": i as f64 / 10.0, "q": 1.5 }))
+                .collect();
+            let state = json!({ "v": 1, "claimed": true, "zone_id": "zone:2", "engaged": true, "bands": bands });
+            match parse_zone_eq_claim_from_state(&state) {
+                ZoneEqClaim::Claimed { zone_id, bands } => {
+                    assert_eq!(zone_id, "zone:2");
+                    assert_eq!(bands.len(), n, "{n} bands in, {n} out");
+                    for (i, b) in bands.iter().enumerate() {
+                        assert_eq!(b.freq_hz, 100 + i as u32);
+                        assert_eq!(b.gain_db, (i as f64 / 10.0) as f32);
+                        assert_eq!(b.q, 1.5);
+                    }
+                }
+                other => panic!("{n} bands: {other:?}"),
+            }
         }
     }
 
@@ -3298,7 +3830,7 @@ mod tests {
             &p.eq_state_tx,
             ZoneEqClaim::Claimed {
                 zone_id: "zone:1".to_string(),
-                bands,
+                bands: bands.to_vec(),
             },
         );
 
@@ -3430,7 +3962,7 @@ mod tests {
             &p.eq_state_tx,
             ZoneEqClaim::Claimed {
                 zone_id: "zone:1".to_string(),
-                bands,
+                bands: bands.to_vec(),
             },
         );
 
@@ -3533,5 +4065,261 @@ mod tests {
         );
         assert!(p.worker.is_none());
         assert!(p.reactor.is_none());
+    }
+
+    // ----- the EQ-in-path fail-safe and the eq_only gate ----------
+
+    #[test]
+    fn an_alsa_stage_waits_for_eq_only_and_no_other_kind_does() {
+        assert!(alsa_waits_for_eq_only(EndpointKind::AlsaPcm, "passthrough"));
+        assert!(!alsa_waits_for_eq_only(EndpointKind::AlsaPcm, MODE_EQ_ONLY));
+        assert!(!alsa_waits_for_eq_only(
+            EndpointKind::NamedPipe,
+            "passthrough"
+        ));
+        assert!(!alsa_waits_for_eq_only(
+            EndpointKind::NamedPipe,
+            MODE_EQ_ONLY
+        ));
+    }
+
+    /// Run the fail-safe against a status channel the test drives.
+    struct FailSafe {
+        status_tx: watch::Sender<WorkerStatus>,
+        mode_tx: Arc<watch::Sender<String>>,
+        dispatcher: Arc<RecordingDispatcher>,
+        emitter: Arc<RecordingEmitter>,
+        dir: tempfile::TempDir,
+        task: JoinHandle<()>,
+    }
+
+    fn fail_safe_in(mode: &str) -> FailSafe {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let dispatcher = Arc::new(RecordingDispatcher::default());
+        let emitter = Arc::new(RecordingEmitter::default());
+        let (status_tx, status_rx) = watch::channel(WorkerStatus::Idle);
+        let (mode_tx, _) = watch::channel(mode.to_string());
+        let mode_tx = Arc::new(mode_tx);
+        let task = tokio::spawn(fall_back_when_the_worker_fails(
+            status_rx,
+            Arc::clone(&mode_tx),
+            Some(dir.path().join(MODE_STATE_FILE)),
+            Some(Arc::clone(&dispatcher) as Arc<dyn ShelfRequestDispatcher>),
+            Some(Arc::clone(&emitter) as Arc<dyn HappeningEmitter>),
+            vec![std::time::Duration::from_millis(5); 2],
+        ));
+        FailSafe {
+            status_tx,
+            mode_tx,
+            dispatcher,
+            emitter,
+            dir,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_worker_in_eq_only_returns_to_passthrough_and_says_so() {
+        let f = fail_safe_in(MODE_EQ_ONLY);
+        f.status_tx
+            .send(WorkerStatus::Failed {
+                reason: "substrate open failed: busy".into(),
+            })
+            .unwrap();
+        let calls = wait_for_dispatch(&f.dispatcher, 1).await;
+        assert_eq!(
+            *f.mode_tx.borrow(),
+            MODE_PASSTHROUGH,
+            "the mode is taken back"
+        );
+        assert_eq!(calls.len(), 1, "one report: {calls:?}");
+        assert_eq!(calls[0].0, "audio.options");
+        assert_eq!(calls[0].1, "options.set_composition_mode");
+        assert!(calls[0].2.contains("passthrough"), "{}", calls[0].2);
+        let recorded =
+            std::fs::read_to_string(f.dir.path().join(MODE_STATE_FILE))
+                .unwrap();
+        assert_eq!(
+            recorded.trim(),
+            MODE_PASSTHROUGH,
+            "so the next load does not repeat it"
+        );
+        f.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_failed_worker_in_passthrough_changes_nothing() {
+        let f = fail_safe_in(MODE_PASSTHROUGH);
+        f.status_tx
+            .send(WorkerStatus::Failed { reason: "x".into() })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(*f.mode_tx.borrow(), MODE_PASSTHROUGH);
+        assert!(f.dispatcher.calls.lock().unwrap().is_empty());
+        assert!(!f.dir.path().join(MODE_STATE_FILE).exists());
+        f.task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_substrate_does_not_take_the_mode_back() {
+        let f = fail_safe_in(MODE_EQ_ONLY);
+        f.status_tx
+            .send(WorkerStatus::Unsupported {
+                kind: EndpointKind::AlsaPcm,
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(*f.mode_tx.borrow(), MODE_EQ_ONLY, "left to say so");
+        assert!(f.dispatcher.calls.lock().unwrap().is_empty());
+        f.task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_running_or_idle_worker_leaves_the_mode_alone() {
+        let f = fail_safe_in(MODE_EQ_ONLY);
+        f.status_tx
+            .send(WorkerStatus::Running {
+                kind: EndpointKind::AlsaPcm,
+            })
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        f.status_tx.send(WorkerStatus::Idle).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(*f.mode_tx.borrow(), MODE_EQ_ONLY);
+        assert!(f.dispatcher.calls.lock().unwrap().is_empty());
+        f.task.abort();
+    }
+
+    /// An emitter that records the plugin events it is asked to emit.
+    #[derive(Default)]
+    struct RecordingEmitter {
+        events: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    impl HappeningEmitter for RecordingEmitter {
+        fn emit_plugin_event<'a>(
+            &'a self,
+            event_type: String,
+            payload: serde_json::Value,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            (),
+                            evo_plugin_sdk::contract::ReportError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                self.events.lock().unwrap().push((event_type, payload));
+                Ok(())
+            })
+        }
+        fn emit_audio_playback_ended<'a>(
+            &'a self,
+            _claim_uri: Option<String>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            (),
+                            evo_plugin_sdk::contract::ReportError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Wait for the detached announcement to land, or give up.
+    async fn wait_for_events(
+        e: &Arc<RecordingEmitter>,
+        n: usize,
+    ) -> Vec<(String, serde_json::Value)> {
+        for _ in 0..100 {
+            {
+                let events = e.events.lock().unwrap();
+                if events.len() >= n {
+                    return events.clone();
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        e.events.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn the_fail_safe_announces_the_mode_it_returns_to() {
+        let f = fail_safe_in(MODE_EQ_ONLY);
+        f.status_tx
+            .send(WorkerStatus::Failed {
+                reason: "substrate open failed: busy".into(),
+            })
+            .unwrap();
+        let events = wait_for_events(&f.emitter, 1).await;
+        assert_eq!(events.len(), 1, "one announcement: {events:?}");
+        assert_eq!(events[0].0, MODE_EVENT);
+        assert_eq!(events[0].1["mode"], "passthrough");
+        assert_eq!(events[0].1["v"], 1);
+        f.task.abort();
+    }
+
+    #[tokio::test]
+    async fn choosing_a_mode_announces_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let emitter = Arc::new(RecordingEmitter::default());
+        let mut p = AlsaCompositionPlugin::new();
+        p.state_dir = Some(dir.path().to_path_buf());
+        p.happening_emitter =
+            Some(Arc::clone(&emitter) as Arc<dyn HappeningEmitter>);
+        p.install_routing(Some(Arc::new(StubAudioRouting::new()) as _))
+            .unwrap();
+        let req = Request {
+            request_type: REQUEST_COMPOSITION_SELECT_MODE.to_string(),
+            payload: json!({ "v": 1, "mode": "eq_only" })
+                .to_string()
+                .into_bytes(),
+            correlation_id: 11,
+            deadline: None,
+            instance_id: None,
+            principal_scope: None,
+            has_step_up: false,
+        };
+        let resp = p.handle_request(&req).await.unwrap();
+        assert_eq!(decode_payload(&resp.payload)["status"], "ok");
+        let events = wait_for_events(&emitter, 1).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "composition.mode_changed");
+        assert_eq!(events[0].1["mode"], "eq_only");
+    }
+
+    #[tokio::test]
+    async fn a_refused_mode_is_not_announced() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let emitter = Arc::new(RecordingEmitter::default());
+        let mut p = AlsaCompositionPlugin::new();
+        p.state_dir = Some(dir.path().to_path_buf());
+        p.happening_emitter =
+            Some(Arc::clone(&emitter) as Arc<dyn HappeningEmitter>);
+        p.install_routing(Some(Arc::new(StubAudioRouting::new()) as _))
+            .unwrap();
+        let req = Request {
+            request_type: REQUEST_COMPOSITION_SELECT_MODE.to_string(),
+            payload: json!({ "v": 1, "mode": "no_such_mode" })
+                .to_string()
+                .into_bytes(),
+            correlation_id: 12,
+            deadline: None,
+            instance_id: None,
+            principal_scope: None,
+            has_step_up: false,
+        };
+        let _ = p.handle_request(&req).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(emitter.events.lock().unwrap().is_empty());
     }
 }

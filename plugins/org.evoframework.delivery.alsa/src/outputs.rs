@@ -175,10 +175,51 @@ impl GlobalMixer {
         }
     }
 
+    /// The chain's hardware mixer, whether or not the operator has
+    /// chosen one.
+    ///
+    /// The operator's settings win when they name a hardware mixer,
+    /// and an explicit `software` or `none` choice means the card's
+    /// own control is not the global volume. When the operator has
+    /// chosen no mixer at all (no options saved, or the field
+    /// unset) the chain is the bootstrap baseline, whose volume is
+    /// the active DAC's own mixer control: the catalogue's
+    /// `mixer_hint` on the card its `alsacard_hint` names. Without
+    /// this the guard saw no global mixer on a device that had
+    /// never saved an option, and a per-output volume on the DAC
+    /// moved the global volume.
+    pub(crate) fn resolve(
+        settings: &OptionsSettings,
+        card_hint: Option<&str>,
+        mixer_hint: Option<&str>,
+    ) -> Option<Self> {
+        if let Some(named) = Self::from_settings(settings) {
+            return Some(named);
+        }
+        if settings.mixer_type.is_some() {
+            return None;
+        }
+        let control = mixer_hint.filter(|c| !c.is_empty())?;
+        let card = card_hint.filter(|c| !c.is_empty()).map(str::to_string);
+        let card = card.unwrap_or_else(|| {
+            let device = settings
+                .output_device
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(crate::options_render::DEFAULT_OUTPUT_DEVICE);
+            parse_card_name(device).to_string()
+        });
+        Some(Self {
+            card,
+            control: control.to_string(),
+        })
+    }
+
     fn is_control_of(&self, output: &ResolvedAlsaOutput) -> bool {
         output.default_mixer_control.as_deref() == Some(self.control.as_str())
             && (self.card == output.card_idx.to_string()
-                || self.card == output.card_name)
+                || self.card == output.card_name
+                || (!output.card_id.is_empty() && self.card == output.card_id))
     }
 }
 
@@ -251,7 +292,9 @@ pub(crate) fn resolve_output_device<'a>(
     let device = parse_card_device(descriptor);
     outputs.iter().find(|o| {
         o.device_idx == device
-            && (o.card_name == card || o.card_idx.to_string() == card)
+            && (o.card_name == card
+                || (!o.card_id.is_empty() && o.card_id == card)
+                || o.card_idx.to_string() == card)
     })
 }
 
@@ -550,6 +593,7 @@ pub(crate) mod tests {
             card_idx,
             device_idx: 0,
             card_name: card_name.to_string(),
+            card_id: String::new(),
             alsa_id: format!("hw:{card_idx},0"),
             label: card_name.to_string(),
             output_class: OutputClass::Unknown,
@@ -736,6 +780,60 @@ pub(crate) mod tests {
         assert!(p.volume_target(&outs, Some(&global), "hw:0,0", 50).is_err());
     }
 
+    /// A device that never saved an option has the baseline chain,
+    /// whose volume is the active DAC's own mixer control: the
+    /// per-output volume on that card is the global volume and is
+    /// refused; another card's control is not. An explicit
+    /// software or no-mixer choice leaves the card's control free.
+    #[test]
+    fn unsaved_options_fall_back_to_the_active_dacs_mixer() {
+        let outs = vec![
+            output(3, "DAC", Some("Digital")),
+            output(1, "Other", Some("PCM")),
+        ];
+        let p = OutputPolicy::default();
+        let unsaved = OptionsSettings::default();
+        let global =
+            GlobalMixer::resolve(&unsaved, Some("DAC"), Some("Digital"))
+                .expect("the baseline chain has a global mixer");
+        assert_eq!(
+            p.volume_target(&outs, Some(&global), "hw:3,0", 40),
+            Err(Refusal::GlobalMixer {
+                output: "hw:3,0".to_string(),
+                control: "Digital".to_string()
+            })
+        );
+        assert!(p.volume_target(&outs, Some(&global), "hw:1,0", 40).is_ok());
+
+        // No DAC mixer hint: nothing to refuse on.
+        assert_eq!(GlobalMixer::resolve(&unsaved, Some("DAC"), None), None);
+        assert_eq!(GlobalMixer::resolve(&unsaved, Some("DAC"), Some("")), None);
+
+        // An explicit software or no-mixer choice is not the card's control.
+        for kind in [MixerType::Software, MixerType::None] {
+            let chosen = OptionsSettings {
+                mixer_type: Some(kind),
+                ..Default::default()
+            };
+            assert_eq!(
+                GlobalMixer::resolve(&chosen, Some("DAC"), Some("Digital")),
+                None
+            );
+        }
+
+        // The operator's own hardware mixer wins over the hint.
+        let named = OptionsSettings {
+            mixer_type: Some(MixerType::Hardware),
+            mixer_control: Some("Master".to_string()),
+            output_device: Some("hw:CARD=Other,DEV=0".to_string()),
+            ..Default::default()
+        };
+        let global =
+            GlobalMixer::resolve(&named, Some("DAC"), Some("Digital")).unwrap();
+        assert_eq!(global.control, "Master");
+        assert_eq!(global.card, "Other");
+    }
+
     /// Out of range and no mixer control are refused.
     #[test]
     fn volume_needs_a_control_and_a_percentage() {
@@ -833,5 +931,74 @@ pub(crate) mod tests {
         assert_eq!(id("hw:1,1").as_deref(), Some("hw:1,1"));
         assert_eq!(id("hw:CARD=HDMI").as_deref(), Some("hw:1,0"));
         assert_eq!(id("hw:CARD=Nope,DEV=0"), None);
+    }
+
+    /// The DAC as `.24` reports it: ALSA's short id is `DAC`, the
+    /// long name is `I-Sabre Q2M DAC`, and the card is number 3.
+    pub(crate) fn real_dac() -> ResolvedAlsaOutput {
+        ResolvedAlsaOutput {
+            card_id: "DAC".to_string(),
+            ..output(3, "I-Sabre Q2M DAC", Some("Digital"))
+        }
+    }
+
+    /// `hw:CARD=DAC` names the card by its id, not its long name.
+    /// A descriptor resolves by id, by long name and by index.
+    #[test]
+    fn a_descriptor_resolves_by_the_cards_short_id() {
+        let outs = vec![real_dac()];
+        let id = |d: &str| {
+            resolve_output_device(&outs, d).map(|o| o.alsa_id.clone())
+        };
+        assert_eq!(id("hw:CARD=DAC,DEV=0").as_deref(), Some("hw:3,0"));
+        assert_eq!(id("hw:3,0").as_deref(), Some("hw:3,0"));
+        assert_eq!(
+            id("hw:CARD=I-Sabre Q2M DAC,DEV=0").as_deref(),
+            Some("hw:3,0")
+        );
+        assert_eq!(id("hw:CARD=Nope,DEV=0"), None);
+        // A row that carries no id does not match an empty card.
+        let bare = vec![output(3, "I-Sabre Q2M DAC", None)];
+        assert_eq!(resolve_output_device(&bare, "hw:CARD=DAC,DEV=0"), None);
+    }
+
+    /// The baseline chain follows `hw:CARD=DAC,DEV=0`; on this card
+    /// that is the output playing, so a pause quiets it and a play
+    /// on it is already playing.
+    #[test]
+    fn the_baseline_follow_device_is_the_playing_output_and_pause_quiets_it() {
+        let outs = vec![real_dac()];
+        let follow = crate::options_render::DEFAULT_OUTPUT_DEVICE;
+        let mut p = OutputPolicy::default();
+        assert!(p.snapshot(&outs, follow, "hw:3,0").playing);
+        assert_eq!(p.pause(&outs, follow, "hw:3,0"), Ok(Effect::Rebind));
+        assert_eq!(p.binding(), &OutputBinding::Silent);
+        assert!(!p.snapshot(&outs, follow, "hw:3,0").playing);
+    }
+
+    /// With no option saved, the DAC's mixer is the global volume
+    /// even though the catalogue names the card by id and the
+    /// enumeration by long name.
+    #[test]
+    fn the_dacs_mixer_is_the_global_volume_by_id_when_the_name_differs() {
+        let outs = vec![real_dac()];
+        let global = GlobalMixer::resolve(
+            &OptionsSettings::default(),
+            Some("DAC"),
+            Some("Digital"),
+        )
+        .unwrap();
+        assert_eq!(
+            OutputPolicy::default().volume_target(
+                &outs,
+                Some(&global),
+                "hw:3,0",
+                40
+            ),
+            Err(Refusal::GlobalMixer {
+                output: "hw:3,0".to_string(),
+                control: "Digital".to_string()
+            })
+        );
     }
 }

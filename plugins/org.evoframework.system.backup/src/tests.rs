@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Just a Nerd
 // SPDX-License-Identifier: Apache-2.0
 //! Tests for the system.backup plugin, against a stub that stands
-//! in for the four owners: audio.delivery, audio.zones,
-//! audio.playlist and audio.options.
+//! in for the six owners: audio.delivery, audio.zones,
+//! audio.playlist, audio.options, audio.favourites and audio.alarm
+//! (audio.zones also answers the scene verbs) and system.locale.
 
 use std::sync::Mutex;
 
@@ -16,8 +17,8 @@ use super::*;
 struct Owners {
     /// The `hw:N,M` outputs this device has.
     hardware: Vec<String>,
-    /// The output devices `options.set_output_device` accepts.
-    devices: Vec<String>,
+    /// The mixer controls each card has, by card index.
+    mixers: Vec<(u32, Vec<String>)>,
     logical_outputs: Vec<Value>,
     zones: Vec<Value>,
     next_logical: u32,
@@ -26,6 +27,19 @@ struct Owners {
     playlists: Vec<(String, String)>,
     record: Value,
     presets: Vec<Value>,
+    /// The alarm, as `alarm.get` answers it.
+    alarm: Option<Value>,
+    /// The scenes, as `scene.get` answers them, in first-saved order.
+    scenes: Vec<Value>,
+    /// The operator's language, and the tags `language.set` applies.
+    language: String,
+    catalogues: Vec<String>,
+    /// The zone in force, and the zones the host holds.
+    timezone: String,
+    host_zones: Vec<String>,
+    /// Whether `timezone.set`, dispatched by the backup, is refused for
+    /// want of `system_admin`, as the framework's dispatcher does.
+    zone_gated: bool,
 }
 
 fn flat() -> Value {
@@ -36,7 +50,10 @@ impl Owners {
     fn empty() -> Self {
         Self {
             hardware: vec!["hw:0,0".into(), "hw:1,0".into()],
-            devices: vec![String::new(), "hw:0,0".into(), "hw:1,0".into()],
+            mixers: vec![
+                (0, vec!["Master".into()]),
+                (1, vec!["PCM".into(), "Digital".into()]),
+            ],
             logical_outputs: Vec::new(),
             zones: Vec::new(),
             next_logical: 1,
@@ -63,6 +80,17 @@ impl Owners {
                 "eq_presets": [],
             }),
             presets: Vec::new(),
+            alarm: None,
+            scenes: Vec::new(),
+            language: "en".into(),
+            catalogues: vec!["en".into()],
+            timezone: "Europe/London".into(),
+            host_zones: vec![
+                "Europe/London".into(),
+                "Asia/Kolkata".into(),
+                "Etc/UTC".into(),
+            ],
+            zone_gated: true,
         }
     }
 
@@ -92,7 +120,25 @@ impl Owners {
                 "Late".into(),
                 "#EXTM3U\n#PLAYLIST:Late\nNAS/x/b.flac\n".into(),
             ),
+            (
+                "Quiet".into(),
+                "#EXTM3U\n#PLAYLIST:Quiet\n".into(),
+            ),
+            (
+                "__favourites__".into(),
+                "#EXTM3U\n#PLAYLIST:__favourites__\nINTERNAL/a.flac\nNAS/x/b.flac\n"
+                    .into(),
+            ),
         ];
+        o.scenes = vec![
+            json!({ "name": "Evening", "zones": o.zones.clone() }),
+            json!({ "name": "Quiet", "zones": [] }),
+        ];
+        o.alarm = Some(json!({
+            "weekdays": ["mon", "fri"],
+            "time": "06:30",
+            "playlist_name": "Morning",
+        }));
         o.record["mixer_type"] = json!("hardware");
         o.record["mixer_device"] = json!("hw:1");
         o.record["mixer_control"] = json!("PCM");
@@ -196,7 +242,9 @@ impl Stub {
                 o.zones.push(zone.clone());
                 Ok(json!({ "v": 1, "zone": zone }))
             }
-            "zone.set_eq_band" | "zone.set_eq_engaged" => {
+            "zone.set_eq_band"
+            | "zone.set_eq_engaged"
+            | "zone.remove_eq_band" => {
                 let id = p["id"].clone();
                 let zone = o
                     .zones
@@ -205,11 +253,20 @@ impl Stub {
                     .ok_or("unknown zone")?;
                 if verb == "zone.set_eq_engaged" {
                     zone["eq"]["engaged"] = p["engaged"].clone();
+                } else if verb == "zone.remove_eq_band" {
+                    let i = p["index"].as_u64().unwrap() as usize;
+                    zone["eq"]["bands"].as_array_mut().unwrap().remove(i);
                 } else {
                     let i = p["index"].as_u64().unwrap() as usize;
-                    zone["eq"]["bands"][i] = json!({
+                    let band = json!({
                         "freq_hz": p["freq_hz"], "gain_db": p["gain_db"], "q": p["q"],
                     });
+                    let bands = zone["eq"]["bands"].as_array_mut().unwrap();
+                    if i == bands.len() {
+                        bands.push(band);
+                    } else {
+                        bands[i] = band;
+                    }
                 }
                 Ok(json!({ "v": 1, "zone": zone.clone() }))
             }
@@ -233,8 +290,155 @@ impl Stub {
                     "filename": format!("{name}.m3u"), "entries": 1, "content": text,
                 }))
             }
+            "delivery.list_mixers" => {
+                // As the delivery plugin: the card by index, short id or
+                // name; a card it does not have answers no controls.
+                let card = s("card");
+                let controls: Vec<String> = o
+                    .mixers
+                    .iter()
+                    .find(|(idx, _)| {
+                        card == idx.to_string()
+                            || card == format!("card{idx}")
+                            || card == format!("Card{idx}")
+                    })
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or_default();
+                Ok(json!({ "v": 1, "card": card, "controls": controls }))
+            }
+            "delivery.list_outputs" => {
+                let rows: Vec<Value> = o
+                    .hardware
+                    .iter()
+                    .map(|id| {
+                        let (card, dev) = id
+                            .trim_start_matches("hw:")
+                            .split_once(',')
+                            .unwrap();
+                        json!({
+                            "card_idx": card.parse::<u32>().unwrap(),
+                            "device_idx": dev.parse::<u32>().unwrap(),
+                            "card_name": format!("Card{card}"),
+                            "card_id": format!("card{card}"),
+                            "alsa_id": id,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "v": 1, "outputs": rows }))
+            }
+            "playlist.create_playlist" => {
+                let name = s("name");
+                if o.playlists.iter().any(|(n, _)| *n == name) {
+                    return Err(format!("playlist {name} exists"));
+                }
+                o.playlists.push((
+                    name.clone(),
+                    format!("#EXTM3U\n#PLAYLIST:{name}\n"),
+                ));
+                Ok(ok)
+            }
+            "favourites.add_favourite" => {
+                let uri = s("uri");
+                if uri.starts_with("GONE/") {
+                    return Err(format!("{uri} is not in the library"));
+                }
+                let at =
+                    o.playlists.iter().position(|(n, _)| n == "__favourites__");
+                let at = at.unwrap_or_else(|| {
+                    o.playlists.push((
+                        "__favourites__".into(),
+                        "#EXTM3U\n#PLAYLIST:__favourites__\n".into(),
+                    ));
+                    o.playlists.len() - 1
+                });
+                if !o.playlists[at].1.lines().any(|l| l == uri) {
+                    o.playlists[at].1.push_str(&format!("{uri}\n"));
+                }
+                Ok(ok)
+            }
+            "scene.list" => Ok(json!({
+                "v": 1,
+                "scenes": o.scenes.iter().map(|s| s["name"].clone()).collect::<Vec<_>>(),
+            })),
+            "scene.get" => {
+                let name = s("name");
+                let scene = o
+                    .scenes
+                    .iter()
+                    .find(|sc| sc["name"] == json!(name))
+                    .ok_or("unknown scene")?;
+                Ok(json!({ "v": 1, "scene": scene }))
+            }
+            "scene.put" => {
+                let scene = p["scene"].clone();
+                let name =
+                    scene["name"].as_str().unwrap_or_default().to_string();
+                if p.get("overwrite") == Some(&json!(true)) {
+                    return Err("the backup never overwrites a scene".into());
+                }
+                if o.scenes.iter().any(|sc| {
+                    sc["name"].as_str().unwrap().eq_ignore_ascii_case(&name)
+                }) {
+                    return Err(format!("a scene named {name} already exists"));
+                }
+                for z in scene["zones"].as_array().unwrap() {
+                    for id in z["logical_output_ids"].as_array().unwrap() {
+                        if !o.logical_outputs.iter().any(|l| l["id"] == *id) {
+                            return Err(format!("unknown logical output {id}"));
+                        }
+                    }
+                }
+                o.scenes.push(scene.clone());
+                Ok(json!({ "v": 1, "scene": scene }))
+            }
+            "language.get" => Ok(json!({ "v": 1, "language": o.language })),
+            "language.set" => {
+                let asked = s("language");
+                if let Some(tag) = o
+                    .catalogues
+                    .iter()
+                    .find(|c| c.eq_ignore_ascii_case(asked.trim()))
+                    .cloned()
+                {
+                    o.language = tag;
+                }
+                Ok(json!({ "v": 1, "language": o.language }))
+            }
+            "timezone.get" => Ok(json!({ "v": 1, "timezone": o.timezone })),
+            "timezone.set" => {
+                if o.zone_gated {
+                    return Err(
+                        "verb_capability_scope_not_granted: timezone.set needs write:system_admin"
+                            .into(),
+                    );
+                }
+                let asked = s("timezone");
+                if o.host_zones.contains(&asked) {
+                    o.timezone = asked;
+                }
+                Ok(json!({ "v": 1, "timezone": o.timezone }))
+            }
+            "alarm.get" => Ok(json!({ "v": 1, "alarm": o.alarm })),
+            "alarm.set" => {
+                o.alarm = Some(json!({
+                    "weekdays": p["weekdays"], "time": p["time"],
+                    "playlist_name": p["playlist_name"],
+                }));
+                Ok(json!({ "v": 1, "alarm": o.alarm }))
+            }
             "playlist.import_file" => {
                 let (name, text) = (s("name"), s("content"));
+                if name == "__favourites__" {
+                    return Err(
+                        "the system-managed favourites playlist; use the favourites shelf"
+                            .into(),
+                    );
+                }
+                if !text.lines().any(|l| !l.is_empty() && !l.starts_with('#')) {
+                    return Err(
+                        "nothing to import: the file holds no rows".into()
+                    );
+                }
                 if o.playlists.iter().any(|(n, _)| *n == name)
                     && p["overwrite"] != json!(true)
                 {
@@ -282,14 +486,9 @@ impl Stub {
                     .ok_or_else(|| {
                         format!("{v} is not a setter this stub knows")
                     })?;
+                // As the real owner: `output_device` is taken whatever it
+                // names.
                 let value = p[key].clone();
-                if field == "output_device"
-                    && !o.devices.contains(
-                        &value.as_str().unwrap_or_default().to_string(),
-                    )
-                {
-                    return Err(format!("no output device {value}"));
-                }
                 if field == "startup_volume_percent"
                     && value.as_u64() > o.record["max_volume_percent"].as_u64()
                 {
@@ -381,6 +580,11 @@ const READS: &[&str] = &[
     "playlist.export_file",
     "options.get_settings",
     "options.list_eq_presets",
+    "alarm.get",
+    "scene.list",
+    "scene.get",
+    "language.get",
+    "timezone.get",
 ];
 
 // ----- manifest / surface -----
@@ -446,7 +650,9 @@ async fn export_answers_the_three_domains_from_their_owners() {
             "audio.delivery",
             "audio.zones",
             "audio.playlist",
-            "audio.options"
+            "audio.options",
+            "audio.alarm",
+            "system.locale"
         ]
         .contains(&shelf.as_str()));
         if verb == "playlist.export_file" {
@@ -474,6 +680,30 @@ async fn an_owner_that_cannot_answer_refuses_the_export() {
 }
 
 // ----- import_backup -----
+
+/// A zone whose EQ was grown past ten bands, or cut below ten, goes
+/// back with the band count it had, each band in its place.
+#[tokio::test]
+async fn a_zone_eq_goes_back_at_the_band_count_it_had() {
+    for count in [31usize, 20, 10, 6, 1] {
+        let mut owners = Owners::set_up();
+        let bands: Vec<Value> = (0..count)
+            .map(|i| json!({ "freq_hz": 100 + i as u32, "gain_db": (i as f64) / 10.0, "q": 1.25 }))
+            .collect();
+        owners.zones[0]["eq"]["bands"] = json!(bands);
+        let (backup, _) = export_from(owners).await;
+        let stub = Stub::new(Owners::empty());
+        let refused = import_into(&stub, backup).await.unwrap();
+        assert!(refused.is_empty(), "{count}: {refused:?}");
+        let after = stub.owners();
+        let got = after.zones[0]["eq"]["bands"].as_array().unwrap();
+        assert_eq!(got.len(), count, "{count} bands in, {} out", got.len());
+        for (i, b) in got.iter().enumerate() {
+            assert_eq!(b["freq_hz"], 100 + i as u32, "{count}: band {i}");
+            assert_eq!(b["gain_db"], (i as f64) / 10.0, "{count}: band {i}");
+        }
+    }
+}
 
 /// A backup taken on one device goes back onto an empty one:
 /// config, then settings, then playlists, zone membership mapped
@@ -528,6 +758,25 @@ async fn a_backup_goes_back_onto_an_empty_device() {
     );
     assert_eq!(after.presets, set_up.presets);
     assert_eq!(after.playlists, set_up.playlists);
+    assert_eq!(after.alarm, set_up.alarm, "the alarm went back");
+    assert_eq!(after.scenes.len(), 2, "both scenes went back");
+    assert_eq!(
+        after.scenes[1], set_up.scenes[1],
+        "the empty scene as it was"
+    );
+    assert_eq!(
+        after.scenes[0]["zones"][0]["logical_output_ids"],
+        json!([lo("Porch"), lo("Kitchen")]),
+        "the scene's outputs are the ids the device minted, not the old ones"
+    );
+    assert_eq!(
+        after.scenes[0]["zones"][0]["id"], "zone:2",
+        "its zone id as it was"
+    );
+    assert_eq!(
+        after.scenes[0]["zones"][0]["eq"], set_up.scenes[0]["zones"][0]["eq"],
+        "its EQ as it was"
+    );
 
     let verbs = stub.verbs();
     let first = |v: &str| verbs.iter().position(|x| x == v).unwrap();
@@ -540,6 +789,26 @@ async fn a_backup_goes_back_onto_an_empty_device() {
     assert!(
         last("options.") < first("playlist.import_file"),
         "settings before playlists"
+    );
+    assert!(
+        last("zone.") < first("scene.put"),
+        "the scenes go back after the zones they snapshot"
+    );
+    assert!(
+        last("scene.") < first("options.set_resampling"),
+        "scenes are config, before settings"
+    );
+    assert!(
+        last("options.") < first("language.get"),
+        "the locale goes back after the settings"
+    );
+    assert!(
+        last("language.") < first("playlist.create_playlist"),
+        "and before the playlists"
+    );
+    assert!(
+        last("playlist.") < first("alarm.set"),
+        "the alarm goes back after the playlists it names"
     );
     assert!(
         first("options.set_mixer_device") < first("options.set_mixer_type")
@@ -558,7 +827,6 @@ async fn a_missing_device_is_a_refusal_not_a_guess() {
     let (backup, _) = export_from(Owners::set_up()).await;
     let mut lacking = Owners::empty();
     lacking.hardware = vec!["hw:0,0".into()];
-    lacking.devices = vec![String::new(), "hw:0,0".into()];
     let stub = Stub::new(lacking);
     let refused = import_into(&stub, backup).await.unwrap();
     let items: Vec<&str> = refused
@@ -567,19 +835,37 @@ async fn a_missing_device_is_a_refusal_not_a_guess() {
         .collect();
     assert_eq!(
         items,
-        ["logical output Porch", "zone Downstairs", "output_device"],
+        [
+            "logical output Porch",
+            "zone Downstairs",
+            "scene Evening",
+            "output_device"
+        ],
         "{refused:?}"
     );
     assert_eq!(
         refused[1]["reason"],
         "its logical output logical:5 did not go back"
     );
+    assert_eq!(
+        refused[2]["reason"], "its logical output logical:5 did not go back",
+        "a scene that names it is not put"
+    );
     let after = stub.owners();
     assert_eq!(after.logical_outputs.len(), 1, "Kitchen went back");
+    assert_eq!(
+        after
+            .scenes
+            .iter()
+            .map(|s| s["name"].clone())
+            .collect::<Vec<_>>(),
+        [json!("Quiet")],
+        "the scene with no zones went back; the one that names Porch did not"
+    );
     assert!(after.zones.is_empty(), "no zone with a shrunken membership");
     assert_eq!(after.record["output_device"], "", "not replaced by a guess");
     assert_eq!(after.record["mixer_type"], "hardware", "the rest went back");
-    assert_eq!(after.playlists.len(), 2);
+    assert_eq!(after.playlists.len(), 4, "every playlist went back");
 }
 
 /// Pin: import removes nothing the device already has. A name it
@@ -605,12 +891,15 @@ async fn import_removes_nothing_the_device_has() {
         "zone Downstairs",
         "playlist Morning",
         "playlist Late",
+        "scene Evening",
+        "scene Quiet",
     ] {
         assert!(items.contains(&held), "{held} not reported: {items:?}");
     }
     let after = stub.owners();
     assert_eq!(after.logical_outputs, before.logical_outputs);
     assert_eq!(after.zones, before.zones);
+    assert_eq!(after.scenes, before.scenes, "the device's own scenes stay");
     assert_eq!(
         after.playlists, before.playlists,
         "the device's own Morning stays"
@@ -671,6 +960,41 @@ async fn a_foreign_or_broken_backup_is_refused_before_any_write() {
     }
 }
 
+/// The refusal for a backup of another version says the number it
+/// found, in words, not the debug form of an `Option` (`Some(2)`). A
+/// backup with no whole-number version says it is missing.
+#[tokio::test]
+async fn the_version_refusal_names_the_version_in_words() {
+    let (backup, _) = export_from(Owners::set_up()).await;
+    let mut v2 = backup.clone();
+    v2["v"] = json!(2);
+    let mut unversioned = backup.clone();
+    unversioned.as_object_mut().unwrap().remove("v");
+    let mut textual = backup.clone();
+    textual["v"] = json!("1");
+    for (bad, want) in [
+        (
+            v2,
+            "import_backup: backup version 2 unsupported; expected 1",
+        ),
+        (
+            unversioned,
+            "import_backup: backup version missing; expected 1",
+        ),
+        (textual, "import_backup: backup version missing; expected 1"),
+    ] {
+        let stub = Stub::new(Owners::empty());
+        match import_into(&stub, bad).await {
+            Err(PluginError::Permanent(msg)) => {
+                assert_eq!(msg, want);
+                assert!(!msg.contains("Some("), "{msg}");
+                assert!(!msg.contains("None"), "{msg}");
+            }
+            other => panic!("expected Permanent, got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn without_the_dispatcher_both_verbs_refuse() {
     let mut p = BackupPlugin::new();
@@ -686,6 +1010,690 @@ async fn without_the_dispatcher_both_verbs_refuse() {
             other => panic!("expected Permanent, got {other:?}"),
         }
     }
+}
+
+// ----- favourites, empty playlists, the alarm, output_device -----
+
+/// The favourites list is exported as the playlist `__favourites__`
+/// and goes back one row at a time through the favourites shelf, in
+/// order. The playlist owner is never asked to import it.
+#[tokio::test]
+async fn favourites_go_back_through_the_favourites_shelf() {
+    let (backup, _) = export_from(Owners::set_up()).await;
+    let stub = Stub::new(Owners::empty());
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let held = stub
+        .owners()
+        .playlists
+        .into_iter()
+        .find(|(n, _)| n == "__favourites__")
+        .expect("favourites went back")
+        .1;
+    assert_eq!(
+        held,
+        "#EXTM3U\n#PLAYLIST:__favourites__\nINTERNAL/a.flac\nNAS/x/b.flac\n"
+    );
+    let adds: Vec<Value> = stub
+        .calls()
+        .into_iter()
+        .filter(|(s, v, _)| {
+            s == "audio.favourites" && v == "favourites.add_favourite"
+        })
+        .map(|(_, _, p)| p["uri"].clone())
+        .collect();
+    assert_eq!(adds, [json!("INTERNAL/a.flac"), json!("NAS/x/b.flac")]);
+    for (_, verb, payload) in stub.calls() {
+        if verb == "playlist.import_file" {
+            assert_ne!(payload["name"], "__favourites__");
+        }
+    }
+}
+
+/// A favourite the favourites owner refuses is reported by row, and the
+/// rest still go back. One the device already holds is not a refusal.
+#[tokio::test]
+async fn a_favourite_the_owner_refuses_is_reported_by_row() {
+    let mut owners = Owners::set_up();
+    owners.playlists.retain(|(n, _)| n != "__favourites__");
+    owners.playlists.push((
+        "__favourites__".into(),
+        "#EXTM3U\n#PLAYLIST:__favourites__\nGONE/x.flac\nINTERNAL/a.flac\n"
+            .into(),
+    ));
+    let (backup, _) = export_from(owners).await;
+    let mut holding = Owners::empty();
+    holding.playlists.push((
+        "__favourites__".into(),
+        "#EXTM3U\n#PLAYLIST:__favourites__\nINTERNAL/a.flac\n".into(),
+    ));
+    let stub = Stub::new(holding);
+    let refused = import_into(&stub, backup).await.unwrap();
+    let rows: Vec<&Value> = refused
+        .iter()
+        .filter(|r| r["item"].as_str().unwrap().starts_with("favourite"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{refused:?}");
+    assert_eq!(rows[0]["item"], "favourite GONE/x.flac");
+    assert_eq!(rows[0]["domain"], "playlists");
+}
+
+/// A playlist with no rows goes back as an empty playlist, made, not
+/// imported. An empty list of favourites asks nothing of anyone.
+#[tokio::test]
+async fn an_empty_playlist_goes_back_empty() {
+    let mut owners = Owners::set_up();
+    owners.playlists.retain(|(n, _)| n != "__favourites__");
+    owners.playlists.push((
+        "__favourites__".into(),
+        "#EXTM3U\n#PLAYLIST:__favourites__\n".into(),
+    ));
+    let (backup, _) = export_from(owners).await;
+    let stub = Stub::new(Owners::empty());
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let after = stub.owners();
+    let quiet = after.playlists.iter().find(|(n, _)| n == "Quiet").unwrap();
+    assert_eq!(quiet.1, "#EXTM3U\n#PLAYLIST:Quiet\n");
+    assert!(
+        !after.playlists.iter().any(|(n, _)| n == "__favourites__"),
+        "no favourites to add, none made"
+    );
+    let created: Vec<Value> = stub
+        .calls()
+        .into_iter()
+        .filter(|(_, v, _)| v == "playlist.create_playlist")
+        .map(|(_, _, p)| p["name"].clone())
+        .collect();
+    assert_eq!(created, [json!("Quiet")]);
+    for (_, verb, payload) in stub.calls() {
+        if verb == "playlist.import_file" {
+            assert_ne!(payload["name"], "Quiet");
+        }
+        assert_ne!(verb, "favourites.add_favourite");
+    }
+}
+
+/// A name the device already holds is refused for an empty playlist as
+/// for any other.
+#[tokio::test]
+async fn an_empty_playlist_the_device_holds_is_reported() {
+    let (backup, _) = export_from(Owners::set_up()).await;
+    let mut holding = Owners::empty();
+    holding
+        .playlists
+        .push(("Quiet".into(), "#EXTM3U\n#PLAYLIST:Quiet\n".into()));
+    let stub = Stub::new(holding);
+    let refused = import_into(&stub, backup).await.unwrap();
+    let items: Vec<&str> = refused
+        .iter()
+        .map(|r| r["item"].as_str().unwrap())
+        .collect();
+    assert_eq!(items, ["playlist Quiet"], "{refused:?}");
+}
+
+/// The alarm is read on export, `null` when none is set, and set on
+/// import with the fields it was read with.
+#[tokio::test]
+async fn the_alarm_is_exported_and_set_on_import() {
+    let (backup, _) = export_from(Owners::set_up()).await;
+    assert_eq!(
+        backup["settings"]["alarm"],
+        json!({ "weekdays": ["mon", "fri"], "time": "06:30", "playlist_name": "Morning" })
+    );
+    let (none, _) = export_from(Owners::empty()).await;
+    assert_eq!(none["settings"]["alarm"], Value::Null);
+
+    let stub = Stub::new(Owners::empty());
+    import_into(&stub, backup).await.unwrap();
+    let sets: Vec<Value> = stub
+        .calls()
+        .into_iter()
+        .filter(|(s, v, _)| s == "audio.alarm" && v == "alarm.set")
+        .map(|(_, _, p)| p)
+        .collect();
+    assert_eq!(
+        sets,
+        [json!({
+            "v": 1, "weekdays": ["mon", "fri"], "time": "06:30",
+            "playlist_name": "Morning",
+        })]
+    );
+    let stub = Stub::new(Owners::empty());
+    import_into(&stub, none).await.unwrap();
+    assert!(
+        !stub.verbs().iter().any(|v| v == "alarm.set"),
+        "no alarm, none set"
+    );
+}
+
+/// A backup taken before the alarm was part of one has no `alarm`
+/// key. It goes back as it always did and sets no alarm.
+#[tokio::test]
+async fn a_backup_without_an_alarm_key_still_goes_back() {
+    let (mut backup, _) = export_from(Owners::set_up()).await;
+    backup["settings"].as_object_mut().unwrap().remove("alarm");
+    let mut holding = Owners::empty();
+    holding.alarm = Some(
+        json!({ "weekdays": ["sun"], "time": "09:00", "playlist_name": "Mine" }),
+    );
+    let stub = Stub::new(holding);
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(!stub.verbs().iter().any(|v| v == "alarm.set"));
+    assert_eq!(stub.owners().alarm.unwrap()["playlist_name"], "Mine");
+}
+
+/// An alarm its owner refuses is reported and nothing else is lost.
+#[tokio::test]
+async fn an_alarm_the_owner_refuses_is_reported() {
+    let stub = Arc::new(Stub {
+        owners: Mutex::new(Owners::empty()),
+        calls: Mutex::new(Vec::new()),
+        broken: Some("alarm.set"),
+    });
+    let (backup, _) = export_from(Owners::set_up()).await;
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["domain"], "settings");
+    assert_eq!(refused[0]["item"], "alarm");
+}
+
+/// `output_device` goes back only if the device has that output, named
+/// as the delivery plugin reads a descriptor: `hw:N,M`, `hw:CARD=id,DEV=M`
+/// or a bare card. The empty default always goes back.
+#[tokio::test]
+async fn output_device_goes_back_only_if_the_device_has_it() {
+    let (base, _) = export_from(Owners::set_up()).await;
+    let with = |device: &str| {
+        let mut b = base.clone();
+        b["settings"]["record"]["output_device"] = json!(device);
+        b
+    };
+    for (device, goes_back) in [
+        ("hw:1,0", true),
+        ("hw:CARD=card1,DEV=0", true),
+        ("hw:CARD=Card0", true),
+        ("hw:1", true),
+        ("card1", true),
+        ("", true),
+        ("hw:9,9", false),
+        ("hw:1,3", false),
+        ("hw:CARD=Gone,DEV=0", false),
+        ("nonsense", false),
+    ] {
+        let stub = Stub::new(Owners::empty());
+        let refused = import_into(&stub, with(device)).await.unwrap();
+        let named = refused.iter().any(|r| r["item"] == "output_device");
+        assert_eq!(named, !goes_back, "{device:?}: {refused:?}");
+        let sent = stub
+            .verbs()
+            .iter()
+            .any(|v| v == "options.set_output_device");
+        assert_eq!(sent, goes_back, "{device:?}: sent={sent}");
+        let stored = stub.owners().record["output_device"].clone();
+        if goes_back {
+            assert_eq!(stored, json!(device), "{device:?}");
+        } else {
+            assert_eq!(stored, json!(""), "the device's own value stays");
+        }
+    }
+}
+
+/// Outputs the device cannot list: the value is not applied, and the
+/// reason says why.
+#[tokio::test]
+async fn an_unreadable_output_list_leaves_output_device_alone() {
+    let stub = Arc::new(Stub {
+        owners: Mutex::new(Owners::empty()),
+        calls: Mutex::new(Vec::new()),
+        broken: Some("delivery.list_outputs"),
+    });
+    let (backup, _) = export_from(Owners::set_up()).await;
+    let refused = import_into(&stub, backup).await.unwrap();
+    let row = refused
+        .iter()
+        .find(|r| r["item"] == "output_device")
+        .expect("reported");
+    assert!(row["reason"].as_str().unwrap().contains("could not check"));
+    assert_eq!(stub.owners().record["output_device"], "");
+}
+
+// ----- the mixer -----
+
+/// The three mixer fields, as the settings record carries them.
+fn with_mixer(base: &Value, kind: &str, device: &str, control: &str) -> Value {
+    let mut b = base.clone();
+    b["settings"]["record"]["mixer_type"] = json!(kind);
+    b["settings"]["record"]["mixer_device"] = json!(device);
+    b["settings"]["record"]["mixer_control"] = json!(control);
+    b
+}
+
+fn mixer_setters(stub: &Stub) -> Vec<String> {
+    stub.verbs()
+        .into_iter()
+        .filter(|v| v.starts_with("options.set_mixer_"))
+        .collect()
+}
+
+/// A mixer the device has goes back whole, in its order.
+#[tokio::test]
+async fn a_mixer_the_device_has_goes_back_whole() {
+    let (base, _) = export_from(Owners::set_up()).await;
+    for (device, control) in [
+        ("hw:1", "PCM"),
+        ("hw:1", "Digital"),
+        ("hw:CARD=card1", "PCM"),
+        ("hw:1,0", "PCM"),
+        ("card1", "PCM"),
+    ] {
+        let stub = Stub::new(Owners::empty());
+        let refused =
+            import_into(&stub, with_mixer(&base, "hardware", device, control))
+                .await
+                .unwrap();
+        assert!(refused.is_empty(), "{device} {control}: {refused:?}");
+        assert_eq!(mixer_setters(&stub).len(), 3, "{device} {control}");
+        let rec = stub.owners().record;
+        assert_eq!(rec["mixer_type"], "hardware");
+        assert_eq!(rec["mixer_device"], json!(device));
+        assert_eq!(rec["mixer_control"], json!(control));
+    }
+}
+
+/// A mixer the device lacks is refused as one item that names it, none
+/// of the three goes back, and the device keeps its own mixer.
+#[tokio::test]
+async fn a_mixer_the_device_lacks_is_refused_whole_and_its_own_stays() {
+    let (base, _) = export_from(Owners::set_up()).await;
+    for (kind, device, control) in [
+        ("hardware", "hw:3", "Digital"),
+        ("hardware", "hw:1", "Nope"),
+        ("hardware", "hw:CARD=Gone", "PCM"),
+        ("hardware", "hw:0", "PCM"),
+        ("software", "hw:3", "Digital"),
+    ] {
+        let stub = Stub::new(Owners::empty());
+        let refused =
+            import_into(&stub, with_mixer(&base, kind, device, control))
+                .await
+                .unwrap();
+        let rows: Vec<&Value> =
+            refused.iter().filter(|r| r["item"] == "mixer").collect();
+        assert_eq!(rows.len(), 1, "{kind} {device} {control}: {refused:?}");
+        assert_eq!(rows[0]["domain"], "settings");
+        let reason = rows[0]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(device) && reason.contains(control),
+            "the reason names the mixer: {reason}"
+        );
+        assert!(
+            !refused.iter().any(|r| {
+                ["mixer_type", "mixer_device", "mixer_control"]
+                    .contains(&r["item"].as_str().unwrap())
+            }),
+            "the three are not reported one by one: {refused:?}"
+        );
+        assert!(
+            mixer_setters(&stub).is_empty(),
+            "{kind} {device} {control}: none of the three is sent"
+        );
+        let rec = stub.owners().record;
+        assert_eq!(rec["mixer_type"], "software", "its own stays");
+        assert_eq!(rec["mixer_device"], "");
+        assert_eq!(rec["mixer_control"], "");
+    }
+}
+
+/// A software mixer that names nothing needs nothing from the device.
+#[tokio::test]
+async fn a_software_mixer_naming_nothing_always_goes_back() {
+    let (base, _) = export_from(Owners::set_up()).await;
+    let mut holding = Owners::empty();
+    holding.record["mixer_type"] = json!("hardware");
+    holding.record["mixer_device"] = json!("hw:0");
+    holding.record["mixer_control"] = json!("Master");
+    holding.mixers = Vec::new(); // the device can list nothing
+    let stub = Stub::new(holding);
+    let refused = import_into(&stub, with_mixer(&base, "software", "", ""))
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(mixer_setters(&stub).len(), 3);
+    assert!(
+        !stub.verbs().iter().any(|v| v == "delivery.list_mixers"),
+        "nothing to check, nothing asked"
+    );
+    assert_eq!(stub.owners().record["mixer_type"], "software");
+}
+
+/// Hardware with no device or no control is not a mixer any device has.
+#[tokio::test]
+async fn a_hardware_mixer_without_a_device_or_control_is_refused() {
+    let (base, _) = export_from(Owners::set_up()).await;
+    for (device, control) in [("", "PCM"), ("hw:1", ""), ("", "")] {
+        let stub = Stub::new(Owners::empty());
+        let refused =
+            import_into(&stub, with_mixer(&base, "hardware", device, control))
+                .await
+                .unwrap();
+        let row = refused
+            .iter()
+            .find(|r| r["item"] == "mixer")
+            .unwrap_or_else(|| panic!("{device:?} {control:?}: {refused:?}"));
+        assert!(
+            row["reason"]
+                .as_str()
+                .unwrap()
+                .contains("no complete device"),
+            "{row:?}"
+        );
+        assert!(
+            !stub.verbs().iter().any(|v| v == "delivery.list_mixers"),
+            "an incomplete mixer is refused without asking the device"
+        );
+        assert!(mixer_setters(&stub).is_empty());
+        assert_eq!(stub.owners().record["mixer_type"], "software");
+    }
+}
+
+/// A device that cannot list its mixers does not guess: the mixer is
+/// left alone and the reason says why.
+#[tokio::test]
+async fn an_unreadable_mixer_list_leaves_the_mixer_alone() {
+    let stub = Arc::new(Stub {
+        owners: Mutex::new(Owners::empty()),
+        calls: Mutex::new(Vec::new()),
+        broken: Some("delivery.list_mixers"),
+    });
+    let (backup, _) = export_from(Owners::set_up()).await;
+    let refused = import_into(&stub, backup).await.unwrap();
+    let row = refused
+        .iter()
+        .find(|r| r["item"] == "mixer")
+        .expect("reported");
+    assert!(row["reason"].as_str().unwrap().contains("could not check"));
+    assert!(mixer_setters(&stub).is_empty());
+    assert_eq!(stub.owners().record["mixer_type"], "software");
+}
+
+/// The card is read once, by the token the descriptor names, before any
+/// of the three is sent; the rest of the record is not held back.
+#[tokio::test]
+async fn the_mixer_is_checked_once_before_it_is_sent_and_the_rest_goes_back() {
+    let (base, _) = export_from(Owners::set_up()).await;
+    let stub = Stub::new(Owners::empty());
+    let refused =
+        import_into(&stub, with_mixer(&base, "hardware", "hw:1", "PCM"))
+            .await
+            .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let calls = stub.calls();
+    let asked: Vec<&Value> = calls
+        .iter()
+        .filter(|(_, v, _)| v == "delivery.list_mixers")
+        .map(|(_, _, p)| p)
+        .collect();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["card"], "1");
+    let verbs = stub.verbs();
+    let at = |v: &str| verbs.iter().position(|x| x == v).unwrap();
+    assert!(at("delivery.list_mixers") < at("options.set_mixer_device"));
+
+    let stub = Stub::new(Owners::empty());
+    let refused =
+        import_into(&stub, with_mixer(&base, "hardware", "hw:3", "Digital"))
+            .await
+            .unwrap();
+    assert_eq!(refused.iter().filter(|r| r["item"] == "mixer").count(), 1);
+    assert_eq!(
+        stub.owners().record["crossfade_seconds"],
+        json!(4),
+        "the rest of the record went back"
+    );
+}
+
+// ----- the language and the timezone -----
+
+/// The locale is read on export, as the owners answer it.
+#[tokio::test]
+async fn the_locale_is_exported() {
+    let mut owners = Owners::set_up();
+    owners.timezone = "Asia/Kolkata".into();
+    let (backup, stub) = export_from(owners).await;
+    assert_eq!(
+        backup["settings"]["locale"],
+        json!({ "language": "en", "timezone": "Asia/Kolkata" })
+    );
+    let gets: Vec<String> = stub
+        .verbs()
+        .into_iter()
+        .filter(|v| v == "language.get" || v == "timezone.get")
+        .collect();
+    assert_eq!(gets, ["language.get", "timezone.get"]);
+}
+
+/// A language or zone the device already holds is not sent, and a
+/// restore onto it reports nothing.
+#[tokio::test]
+async fn a_locale_the_device_holds_is_not_sent() {
+    let (backup, _) = export_from(Owners::set_up()).await;
+    let stub = Stub::new(Owners::empty());
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let verbs = stub.verbs();
+    assert!(!verbs.iter().any(|v| v == "language.set"), "{verbs:?}");
+    assert!(
+        !verbs.iter().any(|v| v == "timezone.set"),
+        "no apply, no wait, no alarm reschedule for nothing: {verbs:?}"
+    );
+}
+
+/// A language the device has a catalogue for goes back, whatever the
+/// case; one it has none for is reported with the language in force and
+/// the device's own language stays.
+#[tokio::test]
+async fn a_language_goes_back_or_is_reported() {
+    let mut source = Owners::set_up();
+    source.language = "fr-CA".into();
+    let (backup, _) = export_from(source).await;
+
+    let mut has = Owners::empty();
+    has.catalogues = vec!["en".into(), "fr-CA".into()];
+    let stub = Stub::new(has);
+    let refused = import_into(&stub, backup.clone()).await.unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(stub.owners().language, "fr-CA");
+
+    let stub = Stub::new(Owners::empty());
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["domain"], "settings");
+    assert_eq!(refused[0]["item"], "language");
+    let reason = refused[0]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("fr-CA") && reason.contains("\"en\""),
+        "{reason}"
+    );
+    assert_eq!(stub.owners().language, "en", "the device's own stays");
+}
+
+/// The zone is attempted through the owner. Dispatched by the backup it
+/// carries no `system_admin`, so the owner refuses; the restore reports
+/// the zone from the backup with the owner's reason, and the device's
+/// zone stays. Nothing else is lost.
+#[tokio::test]
+async fn a_zone_the_owner_refuses_is_reported_with_its_value() {
+    let mut source = Owners::set_up();
+    source.timezone = "Asia/Kolkata".into();
+    let (backup, _) = export_from(source).await;
+    let stub = Stub::new(Owners::empty());
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["item"], "timezone");
+    let reason = refused[0]["reason"].as_str().unwrap();
+    assert!(reason.contains("Asia/Kolkata"), "{reason}");
+    assert!(reason.contains("system_admin"), "{reason}");
+    assert_eq!(
+        stub.owners().timezone,
+        "Europe/London",
+        "the device's own stays"
+    );
+    assert_eq!(
+        stub.verbs().iter().filter(|v| *v == "timezone.set").count(),
+        1,
+        "attempted once"
+    );
+    assert_eq!(stub.owners().playlists.len(), 4, "the rest went back");
+}
+
+/// If the owner accepts, as a framework that carried the operator's
+/// sitting would, the zone goes back with no change here, before the
+/// alarm; a zone the host does not hold is reported.
+#[tokio::test]
+async fn a_zone_the_owner_accepts_goes_back_before_the_alarm() {
+    let mut source = Owners::set_up();
+    source.timezone = "Asia/Kolkata".into();
+    let (backup, _) = export_from(source).await;
+    let mut open = Owners::empty();
+    open.zone_gated = false;
+    let stub = Stub::new(open);
+    let refused = import_into(&stub, backup.clone()).await.unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(stub.owners().timezone, "Asia/Kolkata");
+    let verbs = stub.verbs();
+    let at = |v: &str| verbs.iter().position(|x| x == v).unwrap();
+    assert!(at("timezone.set") < at("alarm.set"), "{verbs:?}");
+
+    let mut lacking = Owners::empty();
+    lacking.zone_gated = false;
+    lacking.host_zones = vec!["Europe/London".into()];
+    let stub = Stub::new(lacking);
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["item"], "timezone");
+    assert!(refused[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("does not hold"));
+    assert_eq!(stub.owners().timezone, "Europe/London");
+}
+
+/// A backup taken before the locale was part of one has no `locale`
+/// key. It goes back as it did and touches neither.
+#[tokio::test]
+async fn a_backup_without_a_locale_still_goes_back() {
+    let (mut backup, _) = export_from(Owners::set_up()).await;
+    backup["settings"].as_object_mut().unwrap().remove("locale");
+    let mut other = Owners::empty();
+    other.timezone = "Asia/Kolkata".into();
+    let stub = Stub::new(other);
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(!stub
+        .verbs()
+        .iter()
+        .any(|v| v.starts_with("language.") || v.starts_with("timezone.")));
+    assert_eq!(stub.owners().timezone, "Asia/Kolkata");
+}
+
+// ----- scenes -----
+
+/// A scene is read whole, with `scene.get`, one call per name
+/// `scene.list` gave.
+#[tokio::test]
+async fn scenes_are_exported_whole() {
+    let owners = Owners::set_up();
+    let (backup, stub) = export_from(owners.clone()).await;
+    assert_eq!(backup["config"]["scenes"], json!(owners.scenes));
+    let gets: Vec<Value> = stub
+        .calls()
+        .into_iter()
+        .filter(|(_, v, _)| v == "scene.get")
+        .map(|(_, _, p)| p["name"].clone())
+        .collect();
+    assert_eq!(gets, [json!("Evening"), json!("Quiet")]);
+    let (none, _) = export_from(Owners::empty()).await;
+    assert_eq!(none["config"]["scenes"], json!([]));
+}
+
+/// A restore stores scenes as given and recalls nothing: the live zones
+/// are the ones the zones import made, and no verb that saves, recalls
+/// or removes a scene is sent.
+#[tokio::test]
+async fn a_restore_stores_scenes_and_never_recalls_one() {
+    let (backup, _) = export_from(Owners::set_up()).await;
+    let stub = Stub::new(Owners::empty());
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    for (_, verb, payload) in stub.calls() {
+        assert!(
+            !["scene.save", "scene.recall", "scene.remove"]
+                .contains(&verb.as_str()),
+            "a restore sent {verb}"
+        );
+        if verb == "scene.put" {
+            assert!(payload.get("overwrite").is_none(), "{payload}");
+        }
+    }
+    let after = stub.owners();
+    assert_eq!(after.zones.len(), 1, "the zones import made the live zones");
+    assert_eq!(after.zones[0]["name"], "Downstairs");
+}
+
+/// A scene that names a logical output the backup does not carry is
+/// reported and not put; one the owner refuses, as one the device holds,
+/// is reported too, and the rest still go back.
+#[tokio::test]
+async fn a_scene_that_cannot_go_back_is_reported() {
+    let (mut backup, _) = export_from(Owners::set_up()).await;
+    backup["config"]["scenes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "name": "Stale",
+            "zones": [{
+                "id": "zone:8", "name": "Gone", "logical_output_ids": ["logical:99"],
+                "eq": { "engaged": false, "bands": [flat()] },
+            }],
+        }));
+    let stub = Stub::new(Owners::empty());
+    let refused = import_into(&stub, backup.clone()).await.unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0]["domain"], "config");
+    assert_eq!(refused[0]["item"], "scene Stale");
+    assert_eq!(
+        refused[0]["reason"],
+        "its logical output logical:99 did not go back"
+    );
+    assert_eq!(stub.owners().scenes.len(), 2, "the others went back");
+
+    // The owner's own refusal is reported with its reason.
+    let stub = Arc::new(Stub {
+        owners: Mutex::new(Owners::empty()),
+        calls: Mutex::new(Vec::new()),
+        broken: Some("scene.put"),
+    });
+    let refused = import_into(&stub, backup).await.unwrap();
+    let items: Vec<&str> = refused
+        .iter()
+        .map(|r| r["item"].as_str().unwrap())
+        .collect();
+    assert!(items.contains(&"scene Evening"), "{items:?}");
+    assert!(items.contains(&"scene Quiet"), "{items:?}");
+}
+
+/// A backup taken before scenes were part of one has no `scenes` key.
+/// It goes back as it did and puts no scene.
+#[tokio::test]
+async fn a_backup_without_scenes_still_goes_back() {
+    let (mut backup, _) = export_from(Owners::set_up()).await;
+    backup["config"].as_object_mut().unwrap().remove("scenes");
+    let stub = Stub::new(Owners::empty());
+    let refused = import_into(&stub, backup).await.unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(!stub.verbs().iter().any(|v| v.starts_with("scene.")));
 }
 
 // ----- the 16 MiB bound -----
@@ -854,8 +1862,9 @@ async fn no_music_file_no_share_secret_and_no_share_add() {
             "read_dir",
             "/var/lib/evo",
             "remove_logical_output",
-            "zone.remove",
-            "scene.",
+            "scene.save",
+            "scene.recall",
+            "scene.remove",
             "delete_",
             "reset_to_defaults",
             "restore_last_known_good",
@@ -863,5 +1872,13 @@ async fn no_music_file_no_share_secret_and_no_share_add() {
         ] {
             assert!(!source.contains(token), "{file} names {token:?}");
         }
+        // A restore never removes a zone. The one verb of that name it
+        // may use is the one that trims a restored zone's extra EQ
+        // bands, so every mention of `zone.remove` must be that verb.
+        assert_eq!(
+            source.matches("zone.remove").count(),
+            source.matches("zone.remove_eq_band").count(),
+            "{file} names a zone removal other than the band trim"
+        );
     }
 }

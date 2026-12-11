@@ -9,7 +9,10 @@ members = [
     "crates/evo-multiroom",
     "crates/evo-online-providers",
     "crates/evo-parity-harness",
+    "crates/evo-apply-update",
     "crates/evo-dlna",
+    "crates/evo-airplay",
+    "crates/evo-sbc",
     "plugins/org.evoframework.source.dlna",
     "plugins/org.evoframework.playback.mpd",
     "plugins/org.evoframework.metadata.local",
@@ -26,13 +29,17 @@ members = [
     "plugins/org.evoframework.audio.terminus",
     "plugins/org.evoframework.network.shares",
     "plugins/org.evoframework.network.smb-server",
+    "plugins/org.evoframework.receiver.dlna",
+    "plugins/org.evoframework.receiver.airplay",
+    "plugins/org.evoframework.receiver.bluetooth",
     "plugins/org.evoframework.system.notifications",
     "plugins/org.evoframework.system.kiosk",
     "plugins/org.evoframework.storage.usb",
     "plugins/org.evoframework.alarm",
     "plugins/org.evoframework.system.info",
     "plugins/org.evoframework.system.backup",
-    "plugins/org.evoframework.identity.locale",]
+    "plugins/org.evoframework.identity.locale",
+    "plugins/org.evoframework.system.updater",]
 
 # Each plugin crate lives under plugins/<full.dotted.name>/ matching
 # its manifest plugin name. New plugins are added to the members
@@ -64,16 +71,16 @@ repository = "https://github.com/foonerd/evo-device-audio"
 # Framework pins — git+tag against the matching published
 # framework tag. Every framework crate this workspace links
 # resolves through these entries so a version bump is one edit.
-evo-plugin-sdk = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.2" }
-evo = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.2" }
-evo-primitives = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.2" }
-evo-witness = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.2" }
+evo-plugin-sdk = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.3" }
+evo = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.3" }
+evo-primitives = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.3" }
+evo-witness = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.3" }
 # Consumed by the distribution's HTTPS hookup. Mounting product
 # routes on the router the framework hands back means naming its
 # types and gating on its auth; these are that surface.
-evo-runtime-http = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.2" }
-evo-auth-bearer = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.2" }
-evo-projection-core = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.2" }
+evo-runtime-http = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.3" }
+evo-auth-bearer = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.3" }
+evo-projection-core = { git = "https://github.com/foonerd/evo-core.git", tag = "v0.1.13.3" }
 evo-device-audio-shared = { path = "crates/evo-device-audio-shared", version = "0.1.0" }
 evo-device-audio-http = { path = "crates/evo-device-audio-http", version = "0.1.0" }
 async-trait = "0.1"
@@ -99,9 +106,11 @@ base64 = "0.22"
 chacha20poly1305 = "0.10"
 getrandom = "0.3"
 sha2 = "0.10"
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 regex = "1"
 hex = "0.4"
+tar = "0.4"
+flate2 = "1"
 # image: image decoding + resize (Lanczos3) for the artwork
 # pipeline. default-features off + explicit format gates keeps
 # the dep surface tight (jpeg + png for decode; lossless WebP
@@ -118,6 +127,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # convenience helper which would pull in a parallel image-crate
 # version axis; we encode from raw rgba8 buffers directly.
 webp = { version = "0.3", default-features = false }
+
 
 # Mirrors evo-core's workspace lints. No unsafe; all public items
 # documented.

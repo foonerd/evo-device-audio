@@ -467,6 +467,87 @@ fn verb_error_to_plugin_error(e: VerbDispatchError) -> PluginError {
 mod tests {
     use super::*;
 
+    /// The `failure_mode` text of one capability intent in this
+    /// plugin's privileges record.
+    fn intent_failure_mode(id: &str) -> String {
+        let record = include_str!("../privileges.yaml");
+        let head = format!("  - id: {id}\n");
+        let start = record
+            .find(&head)
+            .unwrap_or_else(|| panic!("no capability intent {id}"));
+        record[start..]
+            .lines()
+            .skip(1)
+            .take_while(|l| l.starts_with("    "))
+            .find_map(|l| l.trim_start().strip_prefix("failure_mode: "))
+            .unwrap_or_else(|| panic!("intent {id} has no failure_mode"))
+            .to_string()
+    }
+
+    /// The error classes a failure_mode text names, as
+    /// `PluginError::<class>`.
+    fn claimed_classes(text: &str) -> Vec<&'static str> {
+        ["Permanent", "Transient"]
+            .into_iter()
+            .filter(|c| text.contains(&format!("PluginError::{c}")))
+            .collect()
+    }
+
+    fn class_of(e: runtime::ApplyError) -> &'static str {
+        match verb_error_to_plugin_error(VerbDispatchError::Apply(e)) {
+            PluginError::Transient(_) => "Transient",
+            PluginError::Permanent(_) => "Permanent",
+            _ => "other",
+        }
+    }
+
+    /// The privileges record names the class the code returns when
+    /// testparm, the restart or the user-sync wrapper cannot run or
+    /// fails, not a harsher or softer one.
+    #[test]
+    fn the_privileges_record_names_the_class_the_code_returns() {
+        use runtime::ApplyError;
+        let cases = [
+            (
+                "smbd_config_validate",
+                ApplyError::TestparmFailed {
+                    exit_code: Some(1),
+                    stderr: "x".to_string(),
+                },
+            ),
+            (
+                "smbd_restart",
+                ApplyError::RestartFailed {
+                    exit_code: Some(1),
+                    stderr: "x".to_string(),
+                },
+            ),
+            (
+                "smb_user_provision",
+                ApplyError::UserSyncFailed {
+                    username: "u".to_string(),
+                    exit_code: Some(1),
+                    stderr: "x".to_string(),
+                },
+            ),
+        ];
+        for (id, err) in cases {
+            let got = class_of(err);
+            assert_eq!(got, "Transient", "{id}");
+            assert_eq!(
+                claimed_classes(&intent_failure_mode(id)),
+                vec![got],
+                "capability intent {id} names a class the code does not return"
+            );
+        }
+        assert_eq!(
+            class_of(ApplyError::SubprocessIo {
+                detail: "x".to_string()
+            }),
+            "Transient"
+        );
+    }
+
     #[test]
     fn manifest_parses() {
         let _ = manifest();
