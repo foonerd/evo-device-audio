@@ -154,6 +154,15 @@ jobs:
             -p "${STEWARD_CRATE}" --bin evo-device-audio \
             --features alsa-substrate
 
+      # install-updater.sh exits 2 when either helper is absent from
+      # the bundle bin/. The slot is append-only, so a re-run of an
+      # existing cut publishes only these new files.
+      - name: Cross-build updater helpers for ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cross build --release --target ${{ matrix.target }} \
+            -p evo-apply-update --bin evo-apply-update --bin evo-apply-update-worker
+
       - name: Stage and sign steward for ${{ matrix.target }}
         env:
           PLUGIN_SIGNING_KEY_PEM: ${{ secrets.PLUGIN_SIGNING_KEY_PEM }}
@@ -198,6 +207,14 @@ jobs:
           chmod 755 "$dst"
           openssl pkeyutl -sign -inkey /tmp/key.pem -rawin -in "$dst" -out "${dst}.sig"
           sha256sum "$dst" | awk '{print $1}' > "${dst}.sha256"
+          for helper in evo-apply-update evo-apply-update-worker; do
+            hsrc="target/${TARGET}/release/${helper}"
+            hdst="${STAGE}/${helper}"
+            cp "$hsrc" "$hdst"
+            chmod 755 "$hdst"
+            openssl pkeyutl -sign -inkey /tmp/key.pem -rawin -in "$hdst" -out "${hdst}.sig"
+            sha256sum "$hdst" | awk '{print $1}' > "${hdst}.sha256"
+          done
 
           {
             echo "schema_version = 0"
@@ -205,7 +222,7 @@ jobs:
             echo "piece = \"${STEWARD_PIECE}\""
             echo "version = \"${VERSION}\""
             echo "target = \"${TARGET}\""
-            echo "binaries = [\"evo-device-audio\"]"
+            echo "binaries = [\"evo-device-audio\", \"evo-apply-update\", \"evo-apply-update-worker\"]"
             echo "built_at = \"$(date -u +%FT%TZ)\""
             echo "publisher = \"org.evoframework\""
             echo "git_rev = \"$(git rev-parse HEAD)\""
