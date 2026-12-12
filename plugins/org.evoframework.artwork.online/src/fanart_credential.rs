@@ -634,7 +634,24 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let guard =
             tracing::subscriber::set_default(Warnings(Arc::clone(&seen)));
+        // A parallel test can emit this same warning with no subscriber.
+        // Tracing then caches the callsite as Interest::never for the
+        // whole process, and this subscriber never hears it. Recompute
+        // on this thread, where the subscriber is the default.
+        tracing::callsite::rebuild_interest_cache();
         (seen, guard)
+    }
+
+    async fn apply_while_capturing(
+        ev: &CredentialChangeEvent,
+        vault: &Arc<FakeVault>,
+        slot: &FanartSlot,
+    ) {
+        // The callsite may be registered by another thread after the
+        // subscriber was installed. Recompute again immediately before
+        // the event.
+        tracing::callsite::rebuild_interest_cache();
+        apply(ev, vault, slot).await;
     }
 
     #[test]
@@ -656,7 +673,7 @@ mod tests {
         let vault = FakeVault::holding(None);
         vault.set(Ok(Some(vec![0xff, 0xfe])));
         let slot = slot_holding("OLD_KEY");
-        apply(
+        apply_while_capturing(
             &event(&[FANART_VAULT_KEY], CredentialChangeKind::Put),
             &vault,
             &slot,
@@ -679,7 +696,7 @@ mod tests {
         let vault = FakeVault::holding(None);
         vault.set(Err(CredentialVaultError::Persistence("busy".into())));
         let slot = slot_holding("OLD_KEY");
-        apply(
+        apply_while_capturing(
             &event(&[FANART_VAULT_KEY], CredentialChangeKind::Put),
             &vault,
             &slot,
