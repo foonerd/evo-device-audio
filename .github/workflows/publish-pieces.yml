@@ -26,7 +26,7 @@
 # its own scope so an existing all run does not change.
 #
 # Slots (append-only):
-#   binaries/evo-device-audio/<version>/<target>/
+#   binaries/evo-device-audio/<version>/<target>/   (steward + evo-apply-update + evo-apply-update-worker)
 #   bundles/<plugin>/<target>/<plugin>-<version>-<target>.tar.gz
 #   bundles/evo-kiosk/<version>/
 #   binaries/evo-plugin-tool/<version>/<target>/
@@ -359,6 +359,15 @@ jobs:
             -p "${STEWARD_CRATE}" --bin evo-device-audio \
             --features alsa-substrate
 
+      # The updater helper pair rides the steward slot. install-updater.sh
+      # exits 2 when either is absent from the bundle's bin/, and compose
+      # dies when the slot lacks them.
+      - name: Cross-build updater helpers for ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cross build --release --target ${{ matrix.target }} \
+            -p evo-apply-update --bin evo-apply-update --bin evo-apply-update-worker
+
       - name: Stage and sign steward for ${{ matrix.target }}
         env:
           PLUGIN_SIGNING_KEY_PEM: ${{ secrets.PLUGIN_SIGNING_KEY_PEM }}
@@ -385,6 +394,14 @@ jobs:
           chmod 755 "$dst"
           openssl pkeyutl -sign -inkey /tmp/key.pem -rawin -in "$dst" -out "${dst}.sig"
           sha256sum "$dst" | awk '{print $1}' > "${dst}.sha256"
+          for helper in evo-apply-update evo-apply-update-worker; do
+            hsrc="target/${TARGET}/release/${helper}"
+            hdst="${STAGE}/${helper}"
+            cp "$hsrc" "$hdst"
+            chmod 755 "$hdst"
+            openssl pkeyutl -sign -inkey /tmp/key.pem -rawin -in "$hdst" -out "${hdst}.sig"
+            sha256sum "$hdst" | awk '{print $1}' > "${hdst}.sha256"
+          done
 
           {
             echo "schema_version = 0"
@@ -392,7 +409,7 @@ jobs:
             echo "piece = \"${STEWARD_PIECE}\""
             echo "version = \"${VERSION}\""
             echo "target = \"${TARGET}\""
-            echo "binaries = [\"evo-device-audio\"]"
+            echo "binaries = [\"evo-device-audio\", \"evo-apply-update\", \"evo-apply-update-worker\"]"
             echo "built_at = \"$(date -u +%FT%TZ)\""
             echo "publisher = \"org.evoframework\""
             echo "git_rev = \"$(git rev-parse HEAD)\""

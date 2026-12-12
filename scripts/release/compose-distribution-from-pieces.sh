@@ -129,6 +129,15 @@ steward_src="${ARTEFACTS}/binaries/evo-device-audio/${STEWARD_VER}/${TARGET}/evo
 require_file "${steward_src}"
 mkdir -p "${STAGE}/bin"
 install -m 0755 "${steward_src}" "${STAGE}/bin/evo-device-audio"
+# The updater helper pair rides the same slot as the steward.
+# install-updater.sh reads both from bin/ and exits 2 when either is
+# absent; bootstrap.sh runs it after wipe-config has removed /etc/evo.
+for helper in evo-apply-update evo-apply-update-worker; do
+    helper_src="${ARTEFACTS}/binaries/evo-device-audio/${STEWARD_VER}/${TARGET}/${helper}"
+    [[ -f "${helper_src}" ]] || die \
+        "steward slot has no ${helper} (${helper_src}); install-updater.sh exits 2 without it"
+    install -m 0755 "${helper_src}" "${STAGE}/bin/${helper}"
+done
 
 # Plugins (already signed). The slot key is the cut number,
 # not the version inside manifest.oop.toml.
@@ -220,7 +229,7 @@ grep -q 'chown_tree_same_fs /var/lib/evo' "${STAGE}/dist/scripts/bootstrap.sh" \
 grep -q 'chown_tenant_state_trees' "${STAGE}/dist/scripts/bootstrap.sh" \
     || die "composed bootstrap does not tenant-own kiosk state trees after layer installers"
 log "evo.service present ($(wc -c < "${STAGE}/dist/systemd/evo.service") bytes)"
-log "install surface overlaid (bootstrap, chown lib, rtc-wake, set-timezone)"
+log "install surface overlaid (bootstrap, chown lib, rtc-wake, set-timezone, NM drop-in, updater)"
 
 {
     echo "schema_version = 1"
@@ -239,6 +248,12 @@ log "install surface overlaid (bootstrap, chown lib, rtc-wake, set-timezone)"
         echo "${p_name} = true"
     done
 } > "${STAGE}/bundle-manifest.toml"
+
+# Not skippable: no environment flag reaches this check. A tree that
+# lacks a path the installer exits on is not packaged.
+"${REPO_ROOT}/scripts/release/check-staged-tree.sh" \
+    --root "${STAGE}" --target "${TARGET}" \
+    || die "composed tree is missing paths the installer exits on"
 
 mkdir -p "${BUNDLE_DIR}"
 BUNDLE_BASE="evo-device-audio-${TARGET}-${CARGO_VERSION}"

@@ -119,5 +119,37 @@ else
     fail "overlay dropped exec-start.conf"
 fi
 
+# The frozen piece predates the NM drop-in and the updater. Each of
+# these is a path bootstrap.sh / install-updater.sh exits on after
+# wipe-config; the overlay is what puts them on the composed tree.
+for rel in \
+    networkmanager.conf.d/evo-ap-vif.conf \
+    scripts/install-updater.sh \
+    systemd/evo-apply-update@.service \
+    etc-updater/allow.toml \
+    etc-updater/updater.toml; do
+    if [[ -s "$DEST/$rel" ]]; then
+        pass "overlay places $rel"
+    else
+        fail "overlay missing $rel"
+    fi
+done
+if [[ -x "$DEST/scripts/install-updater.sh" ]]; then
+    pass "overlay places install-updater.sh executable"
+else
+    fail "install-updater.sh is not executable after overlay"
+fi
+
+# A repo root without one of the seven is refused, not skipped.
+BAD_ROOT="$(mktemp -d)"
+cp -a "$REPO_ROOT/dist" "$BAD_ROOT/dist"
+rm "$BAD_ROOT/dist/networkmanager.conf.d/evo-ap-vif.conf"
+if bash "$OVERLAY" --repo-root "$BAD_ROOT" --dest-dist "$(mktemp -d)" 2>/dev/null; then
+    fail "overlay accepted a repo without the NM drop-in"
+else
+    pass "overlay refuses a repo without the NM drop-in"
+fi
+rm -rf "$BAD_ROOT"
+
 echo "summary: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

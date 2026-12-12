@@ -48,5 +48,22 @@ else
     fail "bundle packager does not name the AP vif drop-in"
 fi
 
+for rel in \
+    dist/scripts/install-updater.sh \
+    dist/systemd/evo-apply-update@.service \
+    dist/etc-updater/allow.toml \
+    dist/etc-updater/updater.toml; do
+    if [[ -s "$OUT/$rel" ]]; then
+        pass "stage writes $rel"
+    else
+        fail "stage wrote no $rel"
+    fi
+done
+if [[ -x "$OUT/dist/scripts/install-updater.sh" ]]; then
+    pass "stage writes install-updater.sh executable"
+else
+    fail "stage install-updater.sh is not executable"
+fi
+
 echo "summary: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

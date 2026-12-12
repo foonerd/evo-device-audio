@@ -50,6 +50,28 @@ fi
 mkdir -p "${OUT}/dist/networkmanager.conf.d"
 install -m 0644 "${REPO_ROOT}/dist/networkmanager.conf.d/evo-ap-vif.conf" \
     "${OUT}/dist/networkmanager.conf.d/evo-ap-vif.conf"
+# bootstrap.sh runs install-updater.sh, which exits 2 on a missing
+# unit or config, and bash exits 127 on a missing script. All of
+# these are read after wipe-config; the staged tree must carry them.
+for updater_path in \
+    dist/scripts/install-updater.sh \
+    dist/systemd/evo-apply-update@.service \
+    dist/etc-updater/allow.toml \
+    dist/etc-updater/updater.toml; do
+    if [[ ! -f "${REPO_ROOT}/${updater_path}" ]]; then
+        echo "stage-audio-dist-tree: missing ${updater_path}" >&2
+        exit 1
+    fi
+done
+mkdir -p "${OUT}/dist/etc-updater"
+install -m 0755 "${REPO_ROOT}/dist/scripts/install-updater.sh" \
+    "${OUT}/dist/scripts/install-updater.sh"
+install -m 0644 "${REPO_ROOT}/dist/systemd/evo-apply-update@.service" \
+    "${OUT}/dist/systemd/evo-apply-update@.service"
+install -m 0644 "${REPO_ROOT}/dist/etc-updater/allow.toml" \
+    "${OUT}/dist/etc-updater/allow.toml"
+install -m 0644 "${REPO_ROOT}/dist/etc-updater/updater.toml" \
+    "${OUT}/dist/etc-updater/updater.toml"
 cp -a "${REPO_ROOT}/dist/keys/." "${OUT}/dist/keys/"
 install -m 0644 "${REPO_ROOT}/dist/README.md" "${OUT}/dist/README.md"
 

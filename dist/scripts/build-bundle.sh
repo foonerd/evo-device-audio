@@ -298,6 +298,14 @@ fi
 install -d -m 0755 "${STAGE_DIR}/dist/scripts"
 install -m 0755 "${REPO_ROOT}/dist/scripts/bootstrap.sh" \
     "${STAGE_DIR}/dist/scripts/bootstrap.sh"
+# bootstrap.sh runs install-updater.sh from this directory; a missing
+# script is bash exit 127, after wipe-config has removed /etc/evo.
+if [[ ! -f "${REPO_ROOT}/dist/scripts/install-updater.sh" ]]; then
+    echo "FAIL: missing dist/scripts/install-updater.sh" >&2
+    exit 1
+fi
+install -m 0755 "${REPO_ROOT}/dist/scripts/install-updater.sh" \
+    "${STAGE_DIR}/dist/scripts/install-updater.sh"
 install -d -m 0755 "${STAGE_DIR}/dist/scripts/lib"
 cp -a "${REPO_ROOT}/dist/scripts/lib/." \
     "${STAGE_DIR}/dist/scripts/lib/"
@@ -409,7 +417,8 @@ KIOSK_ROOT="$(cd "${REPO_ROOT}/../evo-kiosk-eng" 2>/dev/null && pwd)" || {
     echo "FAIL: evo-kiosk-eng repo not found at ${REPO_ROOT}/../evo-kiosk-eng" >&2
     echo "      (the audio distribution's bundle composes the kiosk session" >&2
     echo "       layer — check out foonerd/evo-kiosk-eng adjacent to" >&2
-    echo "       evo-device-audio, or set EVO_BUNDLE_SKIP_KIOSK_LAYER=1)" >&2
+    echo "       evo-device-audio; a bundle without the kiosk installer fails" >&2
+    echo "       the staged-tree check at step 4b)" >&2
     if [[ "${EVO_BUNDLE_SKIP_KIOSK_LAYER:-0}" != "1" ]]; then exit 2; fi
     KIOSK_ROOT=""
 }
@@ -436,7 +445,8 @@ UI_SHELL_ROOT="$(cd "${REPO_ROOT}/../evo-ui-eng/apps/evo-ui-shell" 2>/dev/null &
     echo "FAIL: evo-ui-eng/apps/evo-ui-shell not found at ${REPO_ROOT}/../evo-ui-eng/apps/evo-ui-shell" >&2
     echo "      (the audio distribution's bundle composes the UI shell — " >&2
     echo "       check out foonerd/evo-ui-eng adjacent to evo-device-audio, or" >&2
-    echo "       set EVO_BUNDLE_SKIP_UI_SHELL=1)" >&2
+    echo "       a bundle without ui/index.html fails the staged-tree check" >&2
+    echo "       at step 4b)" >&2
     if [[ "${EVO_BUNDLE_SKIP_UI_SHELL:-0}" != "1" ]]; then exit 2; fi
     UI_SHELL_ROOT=""
 }
@@ -553,6 +563,15 @@ echo "[4/5] compose bundle-manifest.toml ..."
     done
 } > "${STAGE_DIR}/bundle-manifest.toml"
 echo "  ok"
+
+# The staged tree must hold every path the installer exits on. This is
+# not skippable: EVO_BUNDLE_SKIP_* and EVO_INSTALL_* flags do not reach it.
+echo "[4b/5] check staged tree ..."
+"${REPO_ROOT}/scripts/release/check-staged-tree.sh" \
+    --root "${STAGE_DIR}" --target "${TARGET_TRIPLE}" || {
+    echo "FAIL: staged tree is missing paths the installer exits on" >&2
+    exit 4
+}
 
 echo "[5/5] tar + sign bundle ..."
 BUNDLE_BASE="evo-device-audio-${TARGET_TRIPLE}-${DIST_VERSION}"
