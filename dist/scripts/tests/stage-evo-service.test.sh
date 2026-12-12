@@ -52,7 +52,9 @@ for rel in \
     dist/scripts/install-updater.sh \
     dist/systemd/evo-apply-update@.service \
     dist/etc-updater/allow.toml \
-    dist/etc-updater/updater.toml; do
+    dist/etc-updater/updater.toml \
+    dist/scripts/check-staged-tree.sh \
+    dist/scripts/lib/plugin-admission-verdict.sh; do
     if [[ -s "$OUT/$rel" ]]; then
         pass "stage writes $rel"
     else

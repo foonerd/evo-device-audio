@@ -306,6 +306,14 @@ if [[ ! -f "${REPO_ROOT}/dist/scripts/install-updater.sh" ]]; then
 fi
 install -m 0755 "${REPO_ROOT}/dist/scripts/install-updater.sh" \
     "${STAGE_DIR}/dist/scripts/install-updater.sh"
+# evo-install.sh runs this copy against the extracted tree before it
+# wipes anything; a bundle that does not carry it is refused.
+if [[ ! -f "${REPO_ROOT}/scripts/release/check-staged-tree.sh" ]]; then
+    echo "FAIL: missing scripts/release/check-staged-tree.sh" >&2
+    exit 1
+fi
+install -m 0755 "${REPO_ROOT}/scripts/release/check-staged-tree.sh" \
+    "${STAGE_DIR}/dist/scripts/check-staged-tree.sh"
 install -d -m 0755 "${STAGE_DIR}/dist/scripts/lib"
 cp -a "${REPO_ROOT}/dist/scripts/lib/." \
     "${STAGE_DIR}/dist/scripts/lib/"

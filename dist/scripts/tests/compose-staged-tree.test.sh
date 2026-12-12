@@ -130,7 +130,9 @@ if [[ -f "$TGZ" ]]; then
         bin/evo-apply-update-worker \
         dist/systemd/evo-apply-update@.service \
         dist/etc-updater/allow.toml \
-        dist/etc-updater/updater.toml; do
+        dist/etc-updater/updater.toml \
+        dist/scripts/check-staged-tree.sh \
+        dist/scripts/lib/plugin-admission-verdict.sh; do
         if grep -qE " \./${p}\$" <<< "$listing"; then
             pass "composed tarball carries $p"
         else

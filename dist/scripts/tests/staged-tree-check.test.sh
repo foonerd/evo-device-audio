@@ -174,7 +174,7 @@ normalise() {
         -e 's#^\$\{?BIN_DIR\}?/#bin/#' \
         -e 's#^\$\{?KIOSK_LAYER_DIR\}?/#layers/evo-kiosk-eng/#' \
         -e 's#^\$\{?BOOT_LAYER_DIR\}?/#layers/evo-device-boot/#' \
-        -e 's#^\$\{?STAGE_DIR\}?/#@stage@/#'
+        -e 's#^\$\{?STAGE_DIR\}?/##'
 }
 decided() {
     local p="$1" e
@@ -191,9 +191,10 @@ undecided=0
 checked=0
 while IFS= read -r ref; do
     # Directories, globs and trees are not file paths; the explicit lists
-    # above carry the files inside them. Stage-root reads are pinned below.
+    # above carry the files inside them. The installer's own stage-root
+    # reads (evo-install.sh) are in the same pin.
     case "$ref" in
-        */|*'*'*|*binaries|dist/keys|@stage@/*) continue ;;
+        */|*/.|*'*'*|*binaries|dist/keys|ui|plugins|ui-runtime|bin|dist|layers) continue ;;
     esac
     checked=$((checked + 1))
     if ! decided "$ref"; then
@@ -231,7 +232,7 @@ done
 
 # The three packagers each carry the updater and NM paths.
 for f in scripts/release/overlay-dist-install-surface.sh scripts/release/stage-audio-dist-tree.sh dist/scripts/build-bundle.sh; do
-    for needle in install-updater.sh evo-apply-update@.service etc-updater evo-ap-vif.conf; do
+    for needle in install-updater.sh evo-apply-update@.service etc-updater evo-ap-vif.conf check-staged-tree.sh; do
         if grep -q "$needle" "$REPO_ROOT/$f"; then
             pass "$f carries $needle"
         else

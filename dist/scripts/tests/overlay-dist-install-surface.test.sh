@@ -127,7 +127,8 @@ for rel in \
     scripts/install-updater.sh \
     systemd/evo-apply-update@.service \
     etc-updater/allow.toml \
-    etc-updater/updater.toml; do
+    etc-updater/updater.toml \
+    scripts/check-staged-tree.sh; do
     if [[ -s "$DEST/$rel" ]]; then
         pass "overlay places $rel"
     else

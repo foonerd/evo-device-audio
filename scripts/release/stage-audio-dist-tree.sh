@@ -72,6 +72,14 @@ install -m 0644 "${REPO_ROOT}/dist/etc-updater/allow.toml" \
     "${OUT}/dist/etc-updater/allow.toml"
 install -m 0644 "${REPO_ROOT}/dist/etc-updater/updater.toml" \
     "${OUT}/dist/etc-updater/updater.toml"
+# evo-install.sh runs this copy against the extracted tree before it
+# wipes anything; a bundle that does not carry it is refused.
+if [[ ! -f "${REPO_ROOT}/scripts/release/check-staged-tree.sh" ]]; then
+    echo "stage-audio-dist-tree: missing scripts/release/check-staged-tree.sh" >&2
+    exit 1
+fi
+install -m 0755 "${REPO_ROOT}/scripts/release/check-staged-tree.sh" \
+    "${OUT}/dist/scripts/check-staged-tree.sh"
 cp -a "${REPO_ROOT}/dist/keys/." "${OUT}/dist/keys/"
 install -m 0644 "${REPO_ROOT}/dist/README.md" "${OUT}/dist/README.md"
 

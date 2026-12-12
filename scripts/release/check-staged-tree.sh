@@ -30,6 +30,11 @@
 # EVO_INSTALL_NETWORK_AP_VIF_CONF=0 skip a step on a box; they do not make a
 # bundle that lacks those files shippable, so this script does not read them.
 #
+# The installer runs the copy of this script that travels in the bundle
+# (dist/scripts/check-staged-tree.sh) against the extracted tree before
+# wipe_config. The bundle states its own requirements, and a bundle that
+# lacks the script is refused.
+#
 # The lists below are pinned by dist/scripts/tests/staged-tree-check.test.sh:
 # every path that bootstrap.sh, install-updater.sh and evo-install.sh read
 # from the staged tree must be in REQUIRED or SOFT, so a new reader cannot
@@ -47,6 +52,8 @@ REQUIRED=(
 
     "f|dist/scripts/bootstrap.sh|evo-install.sh invoke_bootstrap_placement"
     "f|dist/scripts/install-updater.sh|bootstrap.sh updater step, bash exits 127"
+    "f|dist/scripts/check-staged-tree.sh|evo-install.sh runs it before wipe_config; a bundle without it is refused"
+    "f|dist/scripts/lib/plugin-admission-verdict.sh|evo-install.sh post-condition admission verdict"
     "f|dist/scripts/lib/chown-tree-same-fs.sh|bootstrap.sh sources it, exit 1"
     "f|dist/scripts/lib/chown-tenant-state-trees.sh|bootstrap.sh sources it, exit 1"
     "f|dist/scripts/lib/detect-audio-card.sh|bootstrap.sh sources it, exit 1"
