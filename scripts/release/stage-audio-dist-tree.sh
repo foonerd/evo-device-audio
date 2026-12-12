@@ -40,6 +40,16 @@ cp -a "${REPO_ROOT}/dist/scripts/lib/." "${OUT}/dist/scripts/lib/"
 cp -a "${REPO_ROOT}/dist/alsa/." "${OUT}/dist/alsa/"
 cp -a "${REPO_ROOT}/dist/mpd/." "${OUT}/dist/mpd/"
 cp -a "${REPO_ROOT}/dist/plugins.d/." "${OUT}/dist/plugins.d/"
+# bootstrap.sh step 1b1 refuses the install if this drop-in is
+# absent, and it does so after wipe-config has already removed
+# /etc/evo. The staged tree must carry it.
+if [[ ! -f "${REPO_ROOT}/dist/networkmanager.conf.d/evo-ap-vif.conf" ]]; then
+    echo "stage-audio-dist-tree: missing dist/networkmanager.conf.d/evo-ap-vif.conf" >&2
+    exit 1
+fi
+mkdir -p "${OUT}/dist/networkmanager.conf.d"
+install -m 0644 "${REPO_ROOT}/dist/networkmanager.conf.d/evo-ap-vif.conf" \
+    "${OUT}/dist/networkmanager.conf.d/evo-ap-vif.conf"
 cp -a "${REPO_ROOT}/dist/keys/." "${OUT}/dist/keys/"
 install -m 0644 "${REPO_ROOT}/dist/README.md" "${OUT}/dist/README.md"
 

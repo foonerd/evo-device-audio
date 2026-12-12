@@ -315,6 +315,15 @@ cp -a "${REPO_ROOT}/dist/mpd/." "${STAGE_DIR}/dist/mpd/"
 # does not get configured at install time.
 install -d -m 0755 "${STAGE_DIR}/dist/plugins.d"
 cp -a "${REPO_ROOT}/dist/plugins.d/." "${STAGE_DIR}/dist/plugins.d/"
+# bootstrap.sh step 1b1 exits 2 when this file is missing, after
+# wipe-config has already removed /etc/evo. Fail the bundle here.
+if [[ ! -f "${REPO_ROOT}/dist/networkmanager.conf.d/evo-ap-vif.conf" ]]; then
+    echo "FAIL: missing dist/networkmanager.conf.d/evo-ap-vif.conf" >&2
+    exit 1
+fi
+install -d -m 0755 "${STAGE_DIR}/dist/networkmanager.conf.d"
+install -m 0644 "${REPO_ROOT}/dist/networkmanager.conf.d/evo-ap-vif.conf" \
+    "${STAGE_DIR}/dist/networkmanager.conf.d/evo-ap-vif.conf"
 # etc-evo seeds (client_acl.toml, etc.).
 if [[ -d "${REPO_ROOT}/dist/etc-evo" ]]; then
     install -d -m 0755 "${STAGE_DIR}/dist/etc-evo"

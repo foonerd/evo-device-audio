@@ -36,6 +36,17 @@ if [[ -f "$OUT/dist/systemd/evo.service.d/exec-start.conf" ]]; then
 else
     fail "stage dropped exec-start.conf"
 fi
+if [[ -f "$OUT/dist/networkmanager.conf.d/evo-ap-vif.conf" ]]; then
+    pass "stage writes the AP vif NetworkManager drop-in"
+else
+    fail "stage wrote no AP vif NetworkManager drop-in"
+fi
+if grep -q 'dist/networkmanager.conf.d/evo-ap-vif.conf' \
+    "$REPO_ROOT/dist/scripts/build-bundle.sh"; then
+    pass "bundle packager names the AP vif drop-in"
+else
+    fail "bundle packager does not name the AP vif drop-in"
+fi
 
 echo "summary: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
