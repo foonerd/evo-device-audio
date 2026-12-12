@@ -20,6 +20,14 @@
 #   dist/bin/evo-set-timezone
 #   dist/sudoers.d/evo-set-timezone.in
 #   dist/systemd/evo.service
+#   dist/networkmanager.conf.d/evo-ap-vif.conf   (bootstrap exits 2 without it)
+#   dist/scripts/install-updater.sh              (bootstrap runs it; 127 without it)
+#   dist/systemd/evo-apply-update@.service       (install-updater exits 2 without it)
+#   dist/etc-updater/allow.toml, updater.toml    (install-updater exits 2 without them)
+#   dist/scripts/check-staged-tree.sh            (evo-install.sh runs it before wipe_config)
+# The updater files are in the overlay set because the frozen piece
+# predates them; the two helper binaries they install come from the
+# steward slot, not from here (compose installs them into bin/).
 # Other sudoers templates stay the piece so a kiosk-privilege
 # expansion cannot ride this row.
 
@@ -51,11 +59,19 @@ need "${REPO_ROOT}/dist/sudoers.d/evo-rtc-wake.in"
 need "${REPO_ROOT}/dist/bin/evo-set-timezone"
 need "${REPO_ROOT}/dist/sudoers.d/evo-set-timezone.in"
 need "${REPO_ROOT}/dist/systemd/evo.service"
+need "${REPO_ROOT}/dist/networkmanager.conf.d/evo-ap-vif.conf"
+need "${REPO_ROOT}/dist/scripts/install-updater.sh"
+need "${REPO_ROOT}/dist/systemd/evo-apply-update@.service"
+need "${REPO_ROOT}/dist/etc-updater/allow.toml"
+need "${REPO_ROOT}/dist/etc-updater/updater.toml"
+need "${REPO_ROOT}/scripts/release/check-staged-tree.sh"
 
 mkdir -p "${DEST_DIST}/scripts/lib" \
     "${DEST_DIST}/bin" \
     "${DEST_DIST}/sudoers.d" \
-    "${DEST_DIST}/systemd"
+    "${DEST_DIST}/systemd" \
+    "${DEST_DIST}/networkmanager.conf.d" \
+    "${DEST_DIST}/etc-updater"
 
 install -m 0755 "${REPO_ROOT}/dist/scripts/bootstrap.sh" \
     "${DEST_DIST}/scripts/bootstrap.sh"
@@ -70,3 +86,15 @@ install -m 0644 "${REPO_ROOT}/dist/sudoers.d/evo-set-timezone.in" \
     "${DEST_DIST}/sudoers.d/evo-set-timezone.in"
 install -m 0644 "${REPO_ROOT}/dist/systemd/evo.service" \
     "${DEST_DIST}/systemd/evo.service"
+install -m 0644 "${REPO_ROOT}/dist/networkmanager.conf.d/evo-ap-vif.conf" \
+    "${DEST_DIST}/networkmanager.conf.d/evo-ap-vif.conf"
+install -m 0755 "${REPO_ROOT}/dist/scripts/install-updater.sh" \
+    "${DEST_DIST}/scripts/install-updater.sh"
+install -m 0644 "${REPO_ROOT}/dist/systemd/evo-apply-update@.service" \
+    "${DEST_DIST}/systemd/evo-apply-update@.service"
+install -m 0644 "${REPO_ROOT}/dist/etc-updater/allow.toml" \
+    "${DEST_DIST}/etc-updater/allow.toml"
+install -m 0644 "${REPO_ROOT}/dist/etc-updater/updater.toml" \
+    "${DEST_DIST}/etc-updater/updater.toml"
+install -m 0755 "${REPO_ROOT}/scripts/release/check-staged-tree.sh" \
+    "${DEST_DIST}/scripts/check-staged-tree.sh"

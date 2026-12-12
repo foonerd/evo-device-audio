@@ -781,6 +781,43 @@ extract_bundle() {
         echo "FAIL: bundle missing bin/evo-device-audio" >&2
         exit 4
     fi
+    verify_staged_tree_complete
+}
+
+# The bundle must hold every path the placement steps exit on, and it
+# is checked here, before any mode removes anything. wipe_config and
+# wipe_full delete /opt/evo and /etc/evo; bootstrap.sh and
+# install-updater.sh read the extracted tree only afterwards and exit
+# on a missing file, which leaves a box with no steward and no config.
+#
+# One list: the bundle carries its own check-staged-tree.sh, and this
+# runs it against the tree it came with, so the requirements are the
+# ones the bundle's own bootstrap.sh was cut against. A bundle without
+# the script is refused, not waved through. There is no switch: the
+# EVO_INSTALL_* flags skip a step on a box, they do not excuse a short
+# bundle.
+#
+# The bundle also records which operator-surface units it can place.
+# A bundle that carried the UI runtime or the kiosk installer must end
+# with evo-ui / evo-kiosk active; "absent" is a pass only for a bundle
+# that never held them. The post-condition reads these two flags.
+UI_RUNTIME_IN_BUNDLE=0
+KIOSK_INSTALLER_IN_BUNDLE=0
+verify_staged_tree_complete() {
+    local checker="${STAGE_DIR}/dist/scripts/check-staged-tree.sh"
+    if [[ ! -f "${checker}" ]]; then
+        echo "FAIL: bundle carries no dist/scripts/check-staged-tree.sh; it cannot be" >&2
+        echo "      shown complete, and nothing has been removed from this box" >&2
+        exit 4
+    fi
+    if ! bash "${checker}" --root "${STAGE_DIR}" --target "${ARCH}" >&2; then
+        echo "FAIL: the extracted bundle is missing paths the placement steps exit on;" >&2
+        echo "      nothing has been removed from this box (/etc/evo and /opt/evo are intact)" >&2
+        exit 4
+    fi
+    [[ -f "${STAGE_DIR}/ui-runtime/evo-ui-runtime" ]] && UI_RUNTIME_IN_BUNDLE=1
+    [[ -f "${STAGE_DIR}/layers/evo-kiosk-eng/scripts/install/install.sh" ]] && KIOSK_INSTALLER_IN_BUNDLE=1
+    return 0
 }
 
 # -------- Music library hash discipline --------
@@ -1381,10 +1418,13 @@ wait_for_local_shell() {
     return 1
 }
 
+STEWARD_INVOCATION_ID=""
 start_steward() {
     systemctl daemon-reload
     systemctl enable evo.service >/dev/null 2>&1 || true
     systemctl restart evo.service
+    # The admission verdict reads this invocation's journal and no other.
+    STEWARD_INVOCATION_ID="$(systemctl show evo.service -p InvocationID --value 2>/dev/null || true)"
 }
 
 # stop_prior_steward stops evo-ui and evo-kiosk so a wipe
@@ -1419,7 +1459,10 @@ ACTIVE_STATE=""
 PLUGINS_ADMITTED=0
 PLUGINS_EXPECTED=0
 ADMISSION_FAILURES=0
-NOT_DECLARED=0
+# Not measured. The framework reports an undeclared subject at a log
+# level the installer's journal read cannot see, so the old count of
+# zero was a blind zero. Reported as `unmeasured`, never as 0.
+NOT_DECLARED="unmeasured"
 CATALOGUE_SOURCE=""
 
 JOURNAL_FAIL_HITS=""
@@ -1595,6 +1638,97 @@ mpd_journal_defects() {
         || true
 }
 
+# Names of the plugins the extracted bundle ships, as
+# count_expected_plugins_from_stage counts them.
+expected_plugin_names_from_stage() {
+    local p
+    [[ -d "${STAGE_DIR}/plugins" ]] || return 0
+    for p in "${STAGE_DIR}/plugins/"*/; do
+        [[ -f "${p}manifest.toml" && -f "${p}plugin.bin" ]] || continue
+        basename "${p}"
+    done
+}
+
+# Admission, by the shipped verdict. Reads the journal of this steward
+# invocation (not a time window) and the plugin sockets, and judges
+# each plugin the bundle shipped. plugin_admission_verdict is the same
+# function deploy-distribution.sh uses, taken from the bundle.
+#
+# Sets ADMISSION_FAILURES to the number of plugins it fails, and prints
+# one line per plugin. An invocation the installer cannot identify is a
+# failure, not a zero: the journal cannot be scoped, so nothing was
+# measured.
+verify_plugin_admission() {
+    local lib="${STAGE_DIR}/dist/scripts/lib/plugin-admission-verdict.sh"
+    local -a shipped=()
+    local name journal admitted verdict
+    while IFS= read -r name; do
+        [[ -n "${name}" ]] && shipped+=("${name}")
+    done < <(expected_plugin_names_from_stage)
+    ADMISSION_FAILURES=0
+    if [[ ! -f "${lib}" ]]; then
+        echo "  [FAIL] admission verdict unavailable: bundle has no dist/scripts/lib/plugin-admission-verdict.sh" >&2
+        ADMISSION_FAILURES=$(( ${#shipped[@]} > 0 ? ${#shipped[@]} : 1 ))
+        return 0
+    fi
+    if [[ -z "${STEWARD_INVOCATION_ID}" ]]; then
+        echo "  [FAIL] admission verdict unavailable: systemd reported no InvocationID for evo.service" >&2
+        ADMISSION_FAILURES=$(( ${#shipped[@]} > 0 ? ${#shipped[@]} : 1 ))
+        return 0
+    fi
+    # shellcheck source=lib/plugin-admission-verdict.sh
+    source "${lib}"
+    journal="$(journalctl -u evo.service "_SYSTEMD_INVOCATION_ID=${STEWARD_INVOCATION_ID}" \
+        --no-pager -o cat 2>/dev/null || true)"
+    admitted="$(find "${EVO_PLUGINS_RUN_DIR:-/run/evo/plugins}" -maxdepth 1 -name '*.sock' -printf '%f\n' 2>/dev/null \
+        | sed 's/\.sock$//' || true)"
+    verdict="$(plugin_admission_verdict "${journal}" "${admitted}" "${shipped[@]}" || true)"
+    ADMISSION_FAILURES="$(grep -c '^  \[FAIL\]' <<<"${verdict}" || true)"
+    if [[ "${ADMISSION_FAILURES}" -gt 0 ]]; then
+        grep '^  \[FAIL\]' <<<"${verdict}" >&2
+    fi
+}
+
+# Catalogue source, from the steward itself: describe_capabilities on
+# its client socket, asked as the user running the installer (root).
+# The install fails unless the answer is `configured`. The steward
+# starts from a malformed catalogue on its last-known-good shadow or on
+# the built-in skeleton and says so only here and in a warn line the
+# default log level can hide, so the journal is not a witness.
+#
+# If the socket cannot be read, the install stops and prints the error.
+# There is no fallback to the journal. The socket takes a moment to
+# appear after the unit starts, so a refused connection is retried
+# until EVO_INSTALL_SOCKET_WAIT_SECS (default 30) has passed.
+read_catalogue_source() {
+    local tool="${EVO_PLUGIN_TOOL_BIN:-/opt/evo/bin/evo-plugin-tool}"
+    local sock="${EVO_STEWARD_SOCKET:-/run/evo/evo.sock}"
+    local wait_secs="${EVO_INSTALL_SOCKET_WAIT_SECS:-30}"
+    local deadline out="" rc=1
+    CATALOGUE_SOURCE=""
+    deadline=$(( $(date +%s) + wait_secs ))
+    while :; do
+        if [[ ! -x "${tool}" ]]; then
+            out="evo-plugin-tool is not installed at ${tool}"
+            rc=127
+        else
+            rc=0
+            out="$("${tool}" admin describe-capabilities --socket "${sock}" 2>&1)" || rc=$?
+        fi
+        [[ "${rc}" -eq 0 ]] && break
+        [[ "$(date +%s)" -ge "${deadline}" ]] && break
+        sleep 1
+    done
+    if [[ "${rc}" -ne 0 ]]; then
+        echo "FAIL: describe_capabilities on ${sock} as $(id -un) failed (rc=${rc}):" >&2
+        printf '%s\n' "${out}" | sed 's/^/      /' >&2
+        echo "      the catalogue source is read from the steward and nowhere else; stopping" >&2
+        exit 5
+    fi
+    CATALOGUE_SOURCE="$(awk '$1 == "catalogue_source:" { print $2; exit }' <<<"${out}")"
+    CATALOGUE_SOURCE="${CATALOGUE_SOURCE:-unknown}"
+}
+
 verify_post_condition() {
     local deadline
     deadline=$(( $(date +%s) + 60 ))
@@ -1653,9 +1787,9 @@ verify_post_condition() {
         fi
         sleep 0.5
     done
-    ADMISSION_FAILURES=$(journalctl -u evo --since "60 seconds ago" --no-pager -o cat 2>/dev/null | grep -c '^skipping plugin: admission failed$' || true)
-    NOT_DECLARED=$(journalctl -u evo --since "60 seconds ago" --no-pager 2>/dev/null | grep -c 'not declared in the catalogue' || true)
-    CATALOGUE_SOURCE=$(journalctl -u evo --since "60 seconds ago" --no-pager -o json 2>/dev/null | grep 'catalogue loaded' 2>/dev/null | grep -oE '"F_SOURCE":"[a-z]+"' 2>/dev/null | head -1 | sed 's/.*:"//; s/"$//' || true)
+    verify_plugin_admission
+    NOT_DECLARED="unmeasured"
+    read_catalogue_source
 
     # Two journals, two owners.
     #
@@ -2073,7 +2207,7 @@ service_active = ${service_active_bool}
 plugins_admitted_count = ${PLUGINS_ADMITTED}
 plugins_expected_count = ${PLUGINS_EXPECTED}
 admission_failures = ${ADMISSION_FAILURES}
-subject_not_declared = ${NOT_DECLARED}
+subject_not_declared = "${NOT_DECLARED}"
 catalogue_source = "${CATALOGUE_SOURCE:-unknown}"
 music_library_hash_pre = ${music_hash_pre_field}
 music_library_hash_post = ${music_hash_post_field}
@@ -2209,7 +2343,12 @@ if [[ "${PLUGINS_ADMITTED}" -lt 1 ]]; then POST_OK=0; fi
 if [[ "${PLUGINS_EXPECTED}" -lt 1 ]]; then POST_OK=0; fi
 if [[ "${PLUGINS_ADMITTED}" -lt "${PLUGINS_EXPECTED}" ]]; then POST_OK=0; fi
 if [[ "${ADMISSION_FAILURES}" -ne 0 ]]; then POST_OK=0; fi
-if [[ "${NOT_DECLARED}" -ne 0 ]]; then POST_OK=0; fi
+# A measured, non-zero count fails. `unmeasured` is not a count and
+# does not pass as one: it is reported as such and gates nothing.
+if [[ "${NOT_DECLARED}" =~ ^[0-9]+$ && "${NOT_DECLARED}" -ne 0 ]]; then POST_OK=0; fi
+# The catalogue the steward started from must be the configured one.
+# `lkg` and `builtin` mean it fell back; `unknown` means it was not read.
+if [[ "${CATALOGUE_SOURCE:-unknown}" != "configured" ]]; then POST_OK=0; fi
 if [[ "${JOURNAL_FAIL_COUNT}" -gt 0 ]]; then POST_OK=0; fi
 # The PCM playback-path probe is evidence, not a gate. It was
 # a gate, and it cost a working install: a box whose only
@@ -2253,10 +2392,17 @@ if [[ "${LAN_DISCOVERY_CHECK:-unknown}" == "degraded" ]]; then POST_OK=0; fi
 if [[ "${STORAGE_USB_PROVISIONING_CHECK:-unknown}" == "degraded" ]]; then POST_OK=0; fi
 # Glass and browser. A present unit that is not active, or a
 # shell that refuses, is the install handing back a box the
-# operator cannot use. Absent units are a headless compose.
+# operator cannot use. An absent unit passes only when the bundle
+# held none of the parts that place it (see below).
 if [[ "${EVO_UI_CHECK:-absent}" == "inactive" ]]; then POST_OK=0; fi
 if [[ "${SHELL_FETCH:-skipped}" == "refused" ]]; then POST_OK=0; fi
 if [[ "${EVO_KIOSK_CHECK:-absent}" == "inactive" ]]; then POST_OK=0; fi
+# "absent" is a pass only for a bundle that never held the unit's
+# parts. A bundle that carried the UI runtime must leave evo-ui active;
+# one that carried the kiosk installer must leave evo-kiosk active.
+# Otherwise a box with no browser session and no glass installs green.
+if [[ "${UI_RUNTIME_IN_BUNDLE:-0}" == "1" && "${EVO_UI_CHECK:-absent}" != "ok" ]]; then POST_OK=0; fi
+if [[ "${KIOSK_INSTALLER_IN_BUNDLE:-0}" == "1" && "${EVO_KIOSK_CHECK:-absent}" != "ok" ]]; then POST_OK=0; fi
 if [[ "${MODE}" == "wipe-config" || "${MODE}" == "wipe-user-data" ]]; then
     if [[ "${MUSIC_HASH_PRESERVED}" != "true" ]]; then POST_OK=0; fi
 fi

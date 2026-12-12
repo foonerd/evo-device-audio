@@ -24,8 +24,10 @@
 #   [post_condition]
 #   service_active = true
 #   plugins_admitted_count = <N>
-#   admission_failures = 0
-#   subject_not_declared = 0
+#   plugins_expected_count = <N>      # admitted must equal expected, expected >= 1
+#   admission_failures = <N>          # reported, not gated (see below)
+#   subject_not_declared = "unmeasured"   # reported, not gated
+#   catalogue_source = "configured"   # read from the steward's describe_capabilities
 #   music_library_hash_preserved = true | false   # p3, p4
 #   music_library_hash_changed   = true | false   # p1, p2
 #   canonical_id_regenerated     = true | false   # p2, p4
@@ -33,6 +35,16 @@
 #   [signature]
 #   key_id = "evo-acceptance-signing"
 #   ed25519_b64 = "<sig>"
+#
+# What gates and what does not. The post-condition gates on the service
+# being active, on every plugin the bundle shipped being admitted
+# (admitted equals expected), and on the steward having started from
+# the configured catalogue. It does not gate on `admission_failures`
+# or `subject_not_declared`: those two counters read the journal at a
+# level the installer cannot see, so they sit at zero whatever
+# happened. The installer measures admission from the plugin sockets
+# and the steward's own refusal lines, and reports `subject_not_declared`
+# as `unmeasured`; neither record is evidence a cut can lean on.
 #
 # Refusal modes (structured exit codes):
 #   1: usage / configuration error
@@ -152,21 +164,25 @@ extract_body() {
 # same rawin path.
 verify_signature() {
     local file="$1" pub_key="$2"
-    local body_tmp sig_bin sig_b64
+    local body_tmp sig_bin sig_b64 rc=0
     body_tmp="$(mktemp)"
     sig_bin="$(mktemp)"
-    trap 'rm -f "${body_tmp}" "${sig_bin}"' RETURN
-
+    # No RETURN trap: bash keeps a RETURN trap armed after the function
+    # returns, and it fires again on the next function's return with these
+    # locals out of scope, which under `set -u` aborted the whole preflight.
     extract_body "${file}" > "${body_tmp}"
     sig_b64="$(toml_get "${file}" "ed25519_b64" "signature")"
     if [[ -z "${sig_b64}" || "${sig_b64}" == "UNSIGNED_SIGNING_ERROR" ]]; then
+        rm -f "${body_tmp}" "${sig_bin}"
         return 1
     fi
     echo -n "${sig_b64}" | base64 -d > "${sig_bin}"
     openssl pkeyutl -verify \
         -pubin -inkey "${pub_key}" \
         -rawin -in "${body_tmp}" \
-        -sigfile "${sig_bin}" >/dev/null 2>&1
+        -sigfile "${sig_bin}" >/dev/null 2>&1 || rc=$?
+    rm -f "${body_tmp}" "${sig_bin}"
+    return "${rc}"
 }
 
 # Check one evidence file against expected shape.
@@ -224,25 +240,34 @@ check_evidence() {
         return 3
     fi
 
-    # Post-condition. Every primitive requires service_active=true +
-    # admission_failures=0 + subject_not_declared=0.
-    local service_active admission_failures subject_not_declared
+    # Post-condition. Every primitive requires service_active=true,
+    # every shipped plugin admitted (admitted == expected) and the
+    # steward started from the configured catalogue. The two counters
+    # that stay at zero (admission_failures, subject_not_declared) are
+    # not read.
+    local service_active admitted expected catalogue_source
     service_active="$(toml_get "${file}" "service_active" "post_condition")"
-    admission_failures="$(toml_get "${file}" "admission_failures" "post_condition")"
-    subject_not_declared="$(toml_get "${file}" "subject_not_declared" "post_condition")"
+    admitted="$(toml_get "${file}" "plugins_admitted_count" "post_condition")"
+    expected="$(toml_get "${file}" "plugins_expected_count" "post_condition")"
+    catalogue_source="$(toml_get "${file}" "catalogue_source" "post_condition")"
 
     if [[ "${service_active}" != "true" ]]; then
         echo "  POST-COND FAIL: ${file} — service_active = ${service_active} (want true)" >&2
         FAILURES=$((FAILURES + 1))
         return 5
     fi
-    if [[ "${admission_failures}" != "0" ]]; then
-        echo "  POST-COND FAIL: ${file} — admission_failures = ${admission_failures} (want 0)" >&2
+    if [[ ! "${admitted}" =~ ^[0-9]+$ || ! "${expected}" =~ ^[0-9]+$ || "${expected}" -lt 1 ]]; then
+        echo "  POST-COND FAIL: ${file} — plugins_admitted_count = ${admitted:-<absent>}, plugins_expected_count = ${expected:-<absent>} (want numbers, expected >= 1)" >&2
         FAILURES=$((FAILURES + 1))
         return 5
     fi
-    if [[ "${subject_not_declared}" != "0" ]]; then
-        echo "  POST-COND FAIL: ${file} — subject_not_declared = ${subject_not_declared} (want 0)" >&2
+    if [[ "${admitted}" -ne "${expected}" ]]; then
+        echo "  POST-COND FAIL: ${file} — plugins_admitted_count = ${admitted}, plugins_expected_count = ${expected} (want equal)" >&2
+        FAILURES=$((FAILURES + 1))
+        return 5
+    fi
+    if [[ "${catalogue_source}" != "configured" ]]; then
+        echo "  POST-COND FAIL: ${file} — catalogue_source = ${catalogue_source:-<absent>} (want configured)" >&2
         FAILURES=$((FAILURES + 1))
         return 5
     fi

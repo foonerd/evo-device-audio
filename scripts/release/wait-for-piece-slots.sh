@@ -75,6 +75,8 @@ required_paths() {
     local triple p_name
     for triple in "${TRIPLES[@]}"; do
         echo "binaries/evo-device-audio/${STEWARD_VER}/${triple}/evo-device-audio"
+        echo "binaries/evo-device-audio/${STEWARD_VER}/${triple}/evo-apply-update"
+        echo "binaries/evo-device-audio/${STEWARD_VER}/${triple}/evo-apply-update-worker"
         echo "binaries/evo-ui-runtime/${RUNTIME_VER}/${triple}/evo-ui-runtime"
         echo "binaries/evo-ui-runtime/${RUNTIME_VER}/${triple}/evo-ui.service.in"
         for entry in "${OOP_PLUGINS[@]}"; do

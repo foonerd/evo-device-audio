@@ -59,7 +59,11 @@ healthy_env() {
     PLUGINS_ADMITTED=27
     PLUGINS_EXPECTED=27
     ADMISSION_FAILURES=0
-    NOT_DECLARED=0
+    # Never measured: the installer reports it, it does not count it.
+    NOT_DECLARED="unmeasured"
+    CATALOGUE_SOURCE="configured"
+    UI_RUNTIME_IN_BUNDLE=1
+    KIOSK_INSTALLER_IN_BUNDLE=1
     JOURNAL_FAIL_COUNT=0
     PCM_PLAYBACK_PROBE="ok"
     SMB_NETBIOS_CHECK="ok"
@@ -111,7 +115,17 @@ assert_gate "dead steward → fails" 0 'ACTIVE_STATE="inactive"'
 assert_gate "no plugins admitted → fails" 0 'PLUGINS_ADMITTED=0'
 assert_gate "short admission → fails" 0 'PLUGINS_ADMITTED=18'
 assert_gate "admission failures → fails" 0 'ADMISSION_FAILURES=1'
-assert_gate "undeclared plugin → fails" 0 'NOT_DECLARED=1'
+# `unmeasured` is not a zero and not a count: it gates nothing. A
+# count the installer did measure, if one is ever supplied, still fails.
+assert_gate "not-declared unmeasured → does not gate" 1 'NOT_DECLARED="unmeasured"'
+assert_gate "a measured non-zero not-declared count → fails" 0 'NOT_DECLARED=1'
+assert_gate "a measured zero not-declared count → succeeds" 1 'NOT_DECLARED=0'
+
+# The catalogue the steward started from must be `configured`.
+assert_gate "catalogue fell back to lkg → fails" 0 'CATALOGUE_SOURCE="lkg"'
+assert_gate "catalogue fell back to builtin → fails" 0 'CATALOGUE_SOURCE="builtin"'
+assert_gate "catalogue source unread → fails" 0 'CATALOGUE_SOURCE=""'
+assert_gate "catalogue source unknown → fails" 0 'CATALOGUE_SOURCE="unknown"'
 assert_gate "journal failures → fails" 0 'JOURNAL_FAIL_COUNT=3'
 assert_gate "netbios mismatch → fails" 0 'SMB_NETBIOS_CHECK="mismatch"'
 assert_gate "LAN discovery degraded → fails" 0 'LAN_DISCOVERY_CHECK="degraded"'
@@ -133,8 +147,18 @@ assert_gate "p1 ignores the music-hash invariant" \
 assert_gate "dead evo-ui → fails" 0 'EVO_UI_CHECK="inactive"'
 assert_gate "shell refused → fails" 0 'SHELL_FETCH="refused"'
 assert_gate "dead evo-kiosk → fails" 0 'EVO_KIOSK_CHECK="inactive"'
-assert_gate "headless compose (no ui/kiosk units) → succeeds" \
-    1 'EVO_UI_CHECK="absent"' 'EVO_KIOSK_CHECK="absent"' 'SHELL_FETCH="skipped"'
+# `absent` is a pass only for a bundle that never held the unit's parts.
+assert_gate "bundle held neither UI runtime nor kiosk installer, units absent → succeeds" \
+    1 'UI_RUNTIME_IN_BUNDLE=0' 'KIOSK_INSTALLER_IN_BUNDLE=0' \
+    'EVO_UI_CHECK="absent"' 'EVO_KIOSK_CHECK="absent"' 'SHELL_FETCH="skipped"'
+assert_gate "bundle held the UI runtime, evo-ui absent → fails" \
+    0 'EVO_UI_CHECK="absent"' 'SHELL_FETCH="skipped"'
+assert_gate "bundle held the kiosk installer, evo-kiosk absent → fails" \
+    0 'EVO_KIOSK_CHECK="absent"'
+assert_gate "bundle held the UI runtime, evo-ui not run → fails" \
+    0 'EVO_UI_CHECK="not_run"'
+assert_gate "bundle held the kiosk installer, evo-kiosk not run → fails" \
+    0 'EVO_KIOSK_CHECK="not_run"'
 
 if grep -q 'start_operator_surface' "$INSTALLER" \
     && grep -q 'systemctl restart evo-ui.service' "$INSTALLER" \
