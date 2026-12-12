@@ -40,6 +40,46 @@ cp -a "${REPO_ROOT}/dist/scripts/lib/." "${OUT}/dist/scripts/lib/"
 cp -a "${REPO_ROOT}/dist/alsa/." "${OUT}/dist/alsa/"
 cp -a "${REPO_ROOT}/dist/mpd/." "${OUT}/dist/mpd/"
 cp -a "${REPO_ROOT}/dist/plugins.d/." "${OUT}/dist/plugins.d/"
+# bootstrap.sh step 1b1 refuses the install if this drop-in is
+# absent, and it does so after wipe-config has already removed
+# /etc/evo. The staged tree must carry it.
+if [[ ! -f "${REPO_ROOT}/dist/networkmanager.conf.d/evo-ap-vif.conf" ]]; then
+    echo "stage-audio-dist-tree: missing dist/networkmanager.conf.d/evo-ap-vif.conf" >&2
+    exit 1
+fi
+mkdir -p "${OUT}/dist/networkmanager.conf.d"
+install -m 0644 "${REPO_ROOT}/dist/networkmanager.conf.d/evo-ap-vif.conf" \
+    "${OUT}/dist/networkmanager.conf.d/evo-ap-vif.conf"
+# bootstrap.sh runs install-updater.sh, which exits 2 on a missing
+# unit or config, and bash exits 127 on a missing script. All of
+# these are read after wipe-config; the staged tree must carry them.
+for updater_path in \
+    dist/scripts/install-updater.sh \
+    dist/systemd/evo-apply-update@.service \
+    dist/etc-updater/allow.toml \
+    dist/etc-updater/updater.toml; do
+    if [[ ! -f "${REPO_ROOT}/${updater_path}" ]]; then
+        echo "stage-audio-dist-tree: missing ${updater_path}" >&2
+        exit 1
+    fi
+done
+mkdir -p "${OUT}/dist/etc-updater"
+install -m 0755 "${REPO_ROOT}/dist/scripts/install-updater.sh" \
+    "${OUT}/dist/scripts/install-updater.sh"
+install -m 0644 "${REPO_ROOT}/dist/systemd/evo-apply-update@.service" \
+    "${OUT}/dist/systemd/evo-apply-update@.service"
+install -m 0644 "${REPO_ROOT}/dist/etc-updater/allow.toml" \
+    "${OUT}/dist/etc-updater/allow.toml"
+install -m 0644 "${REPO_ROOT}/dist/etc-updater/updater.toml" \
+    "${OUT}/dist/etc-updater/updater.toml"
+# evo-install.sh runs this copy against the extracted tree before it
+# wipes anything; a bundle that does not carry it is refused.
+if [[ ! -f "${REPO_ROOT}/scripts/release/check-staged-tree.sh" ]]; then
+    echo "stage-audio-dist-tree: missing scripts/release/check-staged-tree.sh" >&2
+    exit 1
+fi
+install -m 0755 "${REPO_ROOT}/scripts/release/check-staged-tree.sh" \
+    "${OUT}/dist/scripts/check-staged-tree.sh"
 cp -a "${REPO_ROOT}/dist/keys/." "${OUT}/dist/keys/"
 install -m 0644 "${REPO_ROOT}/dist/README.md" "${OUT}/dist/README.md"
 
