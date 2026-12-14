@@ -171,8 +171,14 @@ assert_count "the 2026-09-11 VM journal in full → install is not failed" \
         "$VM_LINE")"
 
 # ---- the evo arm is a separate owner and is NOT this function ----
-if grep -qE "fail_evo=\\\$\\(journalctl -u evo .* \\| grep -iE 'fail\\(ed\\|ure\\)\\?" "$INSTALLER"; then
-    echo "PASS  evo journal arm untouched: a real evo fail line still counts"
+# The arm reads through steward_journal_defects, which is still the strict
+# fail(ed|ure)? scan (plus the artwork give-up line). Its behaviour is
+# pinned in installer-journal-scan.test.sh.
+evo_arm="$(grep -A1 'fail_evo=\$(journalctl -u evo ' "$INSTALLER" || true)"
+evo_fn="$(awk '/^steward_journal_defects\(\) \{$/ { on = 1 } on { print } on && /^\}$/ { exit }' "$INSTALLER")"
+if grep -q '| *steward_journal_defects' <<<"$evo_arm" \
+    && grep -qF -e "'fail(ed|ure)?\\b'" <<<"$evo_fn"; then
+    echo "PASS  evo journal arm is still the strict fail scan: a real evo fail line still counts"
     PASS=$((PASS + 1))
 else
     echo "FAIL  the evo journal arm changed shape"

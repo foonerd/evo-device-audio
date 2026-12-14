@@ -153,9 +153,113 @@ pub struct Resampling {
 }
 
 /// Card descriptor the renderer falls through to when
-/// `OptionsSettings.output_device` is unset. Matches the
-/// reference bootstrap default.
+/// `OptionsSettings.output_device` is unset and no baseline
+/// `asound.conf` names a card. It is the reference hardware's
+/// card (the I-Sabre DAC), so it is a last resort: on a host
+/// that has no such card the device the chain must follow is the
+/// one the bootstrap already wrote, which
+/// [`baseline_output_device`] reads.
 pub const DEFAULT_OUTPUT_DEVICE: &str = "hw:CARD=DAC,DEV=0";
+
+/// The device the baseline `asound.conf` terminates `pcm.evo` at.
+///
+/// The bootstrap renders `pcm.evo_dac` (`type hw`, `card`,
+/// `device`) with the card it found on the host. That block is
+/// what the chain follows until an operator picks another
+/// device, so an empty `output_device` means this card, not the
+/// reference hardware's.
+///
+/// Returns `hw:CARD=<name>,DEV=<n>` (`hw:<n>,<m>` when the card
+/// is an index), or `None` when the body has no `pcm.evo_dac`
+/// block, the block is not `type hw`, names no card, or still
+/// carries an unsubstituted template placeholder.
+pub fn baseline_output_device(asound_conf: &str) -> Option<String> {
+    let mut in_block = false;
+    let mut depth = 0usize;
+    let mut kind: Option<String> = None;
+    let mut card: Option<String> = None;
+    let mut device: Option<String> = None;
+    for raw in asound_conf.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let body = if in_block {
+            line
+        } else {
+            let Some(rest) = line.strip_prefix("pcm.evo_dac") else {
+                continue;
+            };
+            let Some(after) = rest.trim_start().strip_prefix('{') else {
+                continue;
+            };
+            in_block = true;
+            depth = 1;
+            after
+        };
+        if scan_block_line(body, &mut depth, &mut kind, &mut card, &mut device)
+        {
+            break;
+        }
+    }
+    if kind.as_deref() != Some("hw") {
+        return None;
+    }
+    let card = card.filter(|c| !c.is_empty() && !c.contains('@'))?;
+    let device = device.unwrap_or_else(|| "0".to_string());
+    if card.chars().all(|c| c.is_ascii_digit()) {
+        Some(format!("hw:{card},{device}"))
+    } else {
+        Some(format!("hw:CARD={card},DEV={device}"))
+    }
+}
+
+/// One line inside the `pcm.evo_dac` block: records its
+/// top-level `type`, `card` and `device`, and tracks the braces.
+/// `true` when the block's closing brace was reached.
+fn scan_block_line(
+    line: &str,
+    depth: &mut usize,
+    kind: &mut Option<String>,
+    card: &mut Option<String>,
+    device: &mut Option<String>,
+) -> bool {
+    let line = line.trim();
+    if *depth == 1 {
+        let mut words = line.split_whitespace();
+        if let (Some(key), Some(value)) = (words.next(), words.next()) {
+            let value = value.trim_matches('"').trim_matches('\'');
+            match key {
+                "type" => *kind = Some(value.to_string()),
+                "card" => *card = Some(value.to_string()),
+                "device" => *device = Some(value.to_string()),
+                _ => {}
+            }
+        }
+    }
+    *depth += line.matches('{').count();
+    *depth = depth.saturating_sub(line.matches('}').count());
+    *depth == 0
+}
+
+/// `settings` with an empty `output_device` resolved to the
+/// baseline's `device`, so every consumer of the setting (the
+/// drop-in render, the terminus the chain follows, the global
+/// mixer's card) reads the same device. An operator's choice is
+/// never replaced.
+pub fn with_baseline_device(
+    mut settings: OptionsSettings,
+    device: &str,
+) -> OptionsSettings {
+    if settings
+        .output_device
+        .as_deref()
+        .is_none_or(|d| d.is_empty())
+    {
+        settings.output_device = Some(device.to_string());
+    }
+    settings
+}
 
 /// Render target for the operator-options drop-in.
 ///
@@ -876,6 +980,113 @@ mod tests {
         };
         let out = render_drop_in(&s);
         assert!(out.contains("card \"DAC\""));
+    }
+
+    /// The reference `asound.conf` body the bootstrap renders for a
+    /// host whose card is `card`.
+    fn baseline_conf(card: &str) -> String {
+        format!(
+            "pcm.evo {{\n    type plug\n    slave.pcm \"evo_dac\"\n    hint {{\n        show on\n    }}\n}}\n\
+             pcm.evo_dac {{\n    type hw\n    card \"{card}\"\n    device 0\n}}\n\
+             ctl.evo {{\n    type hw\n    card \"{card}\"\n}}\n"
+        )
+    }
+
+    #[test]
+    fn the_baseline_device_is_the_card_the_bootstrap_wrote() {
+        assert_eq!(
+            baseline_output_device(&baseline_conf("I82801AAICH")).as_deref(),
+            Some("hw:CARD=I82801AAICH,DEV=0")
+        );
+        assert_eq!(
+            baseline_output_device(&baseline_conf("DAC")).as_deref(),
+            Some("hw:CARD=DAC,DEV=0")
+        );
+    }
+
+    #[test]
+    fn the_baseline_device_reads_the_card_and_device_of_that_block_only() {
+        // `pcm.evo_terminus_tap` names Loopback and the ctl names
+        // its own card; neither is the chain's terminus.
+        let body = "\
+pcm.evo_terminus_tap {\n    type hw\n    card \"Loopback\"\n    device 0\n    subdevice 7\n}\n\
+# pcm.evo_dac { type hw card \"Commented\" }\n\
+pcm.evo_dac {\n    type hw\n    card USB   # a bare word\n    device 2\n}\n\
+ctl.evo {\n    type hw\n    card \"Other\"\n}\n";
+        assert_eq!(
+            baseline_output_device(body).as_deref(),
+            Some("hw:CARD=USB,DEV=2")
+        );
+    }
+
+    #[test]
+    fn a_card_index_is_the_hw_n_m_form() {
+        let body =
+            "pcm.evo_dac {\n    type hw\n    card \"3\"\n    device 0\n}\n";
+        assert_eq!(baseline_output_device(body).as_deref(), Some("hw:3,0"));
+    }
+
+    #[test]
+    fn a_baseline_that_names_no_usable_card_is_none() {
+        // No block, a block that is not hardware, no card, and the
+        // template's own unsubstituted placeholder.
+        assert_eq!(baseline_output_device(""), None);
+        assert_eq!(
+            baseline_output_device("pcm.evo {\n    type plug\n}\n"),
+            None
+        );
+        assert_eq!(
+            baseline_output_device(
+                "pcm.evo_dac {\n    type null\n    card \"X\"\n}\n"
+            ),
+            None
+        );
+        assert_eq!(
+            baseline_output_device("pcm.evo_dac {\n    type hw\n}\n"),
+            None
+        );
+        assert_eq!(
+            baseline_output_device(&baseline_conf("@EVO_AUDIO_CARD@")),
+            None
+        );
+    }
+
+    #[test]
+    fn the_reference_template_names_the_card_it_is_given() {
+        let template = include_str!("../../../dist/alsa/asound.conf");
+        let rendered = template.replace("@EVO_AUDIO_CARD@", "I82801AAICH");
+        assert_eq!(
+            baseline_output_device(&rendered).as_deref(),
+            Some("hw:CARD=I82801AAICH,DEV=0")
+        );
+        // Unrendered, it names nothing a host could open.
+        assert_eq!(baseline_output_device(template), None);
+    }
+
+    #[test]
+    fn an_operators_choice_is_never_replaced_by_the_baseline() {
+        let chosen = OptionsSettings {
+            output_device: Some("hw:CARD=USBDAC,DEV=0".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            with_baseline_device(chosen, "hw:CARD=I82801AAICH,DEV=0")
+                .output_device
+                .as_deref(),
+            Some("hw:CARD=USBDAC,DEV=0")
+        );
+        for empty in [None, Some(String::new())] {
+            let unset = OptionsSettings {
+                output_device: empty,
+                ..Default::default()
+            };
+            assert_eq!(
+                with_baseline_device(unset, "hw:CARD=I82801AAICH,DEV=0")
+                    .output_device
+                    .as_deref(),
+                Some("hw:CARD=I82801AAICH,DEV=0")
+            );
+        }
     }
 
     #[test]

@@ -1098,6 +1098,32 @@ pub struct CommandOutput {
     pub stderr: Vec<u8>,
 }
 
+/// Result of [`MountExecutor::run_until_deadline`]: the captured
+/// output, and whether the deadline (rather than the child's own
+/// exit) ended the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadlineOutput {
+    /// What the child wrote before it ended. When
+    /// [`Self::deadline_hit`] is set, `exit_code` is `None` (the
+    /// child was killed) and `stdout` holds complete lines only.
+    pub output: CommandOutput,
+    /// `true` when the deadline expired before the child exited.
+    pub deadline_hit: bool,
+}
+
+/// What one `avahi-browse` sweep found, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BrowseOutcome {
+    /// `(name, ip)` of each resolved host, this device left out.
+    hosts: Vec<(String, String)>,
+    /// `true` when the browse deadline, not the browser, ended it.
+    deadline_hit: bool,
+    /// `true` when the browser printed at least one resolved
+    /// record, before this device was left out. A device that is
+    /// the only one on its LAN still counts as an answer.
+    resolved_any: bool,
+}
+
 /// Abstraction over subprocess execution so tests can inject a
 /// mock. Production impl is [`SubprocessMountExecutor`].
 #[async_trait]
@@ -1112,6 +1138,30 @@ pub trait MountExecutor: Send + Sync {
         args: &[String],
         timeout_ms: u64,
     ) -> Result<CommandOutput, MountError>;
+
+    /// Run a command whose deadline is how it normally ends, such
+    /// as a browser that keeps listening until it is cut off.
+    ///
+    /// A child that exits before `timeout_ms` returns its output
+    /// with `deadline_hit` unset, exactly as [`Self::run`] would.
+    /// At the deadline the child is killed and the output it had
+    /// written is returned with `deadline_hit` set; the deadline
+    /// is not an error. Spawn and I/O failures stay errors.
+    ///
+    /// The default runs [`Self::run`], so an executor that only
+    /// implements `run` never reports a deadline here.
+    async fn run_until_deadline(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout_ms: u64,
+    ) -> Result<DeadlineOutput, MountError> {
+        let output = self.run(program, args, timeout_ms).await?;
+        Ok(DeadlineOutput {
+            output,
+            deadline_hit: false,
+        })
+    }
 }
 
 /// Production [`MountExecutor`] that spawns real subprocesses
@@ -1160,6 +1210,101 @@ impl MountExecutor for SubprocessMountExecutor {
                     "mount subprocess exceeded {}ms deadline",
                     timeout_ms
                 )))
+            }
+        }
+    }
+
+    async fn run_until_deadline(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout_ms: u64,
+    ) -> Result<DeadlineOutput, MountError> {
+        use tokio::io::AsyncReadExt;
+        use tokio::process::Command;
+        use tokio::time::{timeout, Duration};
+
+        let io_err =
+            |e: std::io::Error| MountError::SubprocessIo(e.to_string());
+
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.stdin(std::process::Stdio::null());
+        // A cancelled call takes its child with it.
+        cmd.kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(io_err)?;
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        // The buffers fill as the child writes, so what it had
+        // written when the deadline hit is still here afterwards.
+        let finished = {
+            let read_stdout = async {
+                match stdout_pipe.as_mut() {
+                    Some(p) => p.read_to_end(&mut stdout).await.map(|_| ()),
+                    None => Ok(()),
+                }
+            };
+            let read_stderr = async {
+                match stderr_pipe.as_mut() {
+                    Some(p) => p.read_to_end(&mut stderr).await.map(|_| ()),
+                    None => Ok(()),
+                }
+            };
+            let work =
+                async { tokio::join!(read_stdout, read_stderr, child.wait()) };
+            timeout(Duration::from_millis(timeout_ms), work).await
+        };
+
+        match finished {
+            Ok((out_res, err_res, status)) => {
+                out_res.map_err(io_err)?;
+                err_res.map_err(io_err)?;
+                let status = status.map_err(io_err)?;
+                Ok(DeadlineOutput {
+                    output: CommandOutput {
+                        exit_code: status.code(),
+                        stdout,
+                        stderr,
+                    },
+                    deadline_hit: false,
+                })
+            }
+            Err(_elapsed) => {
+                // The deadline ends the run: kill the child and
+                // reap it so nothing outlives the call.
+                let _ = child.start_kill();
+                let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                // Take what the child had already written. The
+                // bound covers a grandchild that still holds the
+                // pipe open.
+                if let Some(p) = stdout_pipe.as_mut() {
+                    let _ = timeout(
+                        Duration::from_millis(200),
+                        p.read_to_end(&mut stdout),
+                    )
+                    .await;
+                }
+                // The kill can land inside a line. Keep complete
+                // lines only; a cut-off record parses as a record
+                // with a wrong field.
+                match stdout.iter().rposition(|b| *b == b'\n') {
+                    Some(end) => stdout.truncate(end + 1),
+                    None => stdout.clear(),
+                }
+                Ok(DeadlineOutput {
+                    output: CommandOutput {
+                        exit_code: None,
+                        stdout,
+                        stderr,
+                    },
+                    deadline_hit: true,
+                })
             }
         }
     }
@@ -1596,10 +1741,10 @@ pub async fn migrate_plaintext_credentials_into_vault(
 pub const DEFAULT_MOUNT_TIMEOUT_MS: u64 = 30_000;
 
 /// Default subprocess timeout for `avahi-browse` (18 s). Lifted
-/// verbatim from the volumio-evo reference —
-/// `/usr/bin/timeout(1)` kills the browser at this deadline and
-/// discovery uses whatever entries the browser had emitted to
-/// stdout up to that point.
+/// verbatim from the volumio-evo reference. The deadline ends the
+/// browse: [`MountExecutor::run_until_deadline`] kills the
+/// browser at this deadline and discovery uses whatever complete
+/// entries the browser had emitted to stdout up to that point.
 pub const DEFAULT_AVAHI_BROWSE_TIMEOUT_MS: u64 = 18_000;
 
 /// Default subprocess timeout for `smbclient -L <ip>` (15 s per
@@ -4237,7 +4382,21 @@ impl NetworkSharesHandle for NetworkSharesRuntime {
     ) -> Result<Vec<DiscoveredNas>, MountError> {
         // SMB browse failure is fatal: the prior cache stays.
         // An NFS browse failure does not wipe the SMB list.
-        let hosts = self.browse_service("_smb._tcp").await?;
+        let smb = self.browse_service("_smb._tcp").await?;
+
+        // A browser cut off at its deadline before it resolved
+        // any record has told us nothing about the LAN, so a
+        // discovered list that already exists stays as it is. A
+        // browser that finished and found nothing is an empty LAN
+        // and clears it. With no list yet there is nothing to
+        // keep and the empty result is the answer.
+        if smb.deadline_hit && !smb.resolved_any {
+            let cache = self.discovered.lock().await;
+            if !cache.is_empty() {
+                return Ok(cache.clone());
+            }
+        }
+        let hosts = smb.hosts;
 
         // Per host, enumerate shares via smbclient. A per-host
         // failure is NOT fatal — the NAS is still recorded with
@@ -4279,8 +4438,8 @@ impl NetworkSharesHandle for NetworkSharesRuntime {
             }
         }
 
-        if let Ok(nfs_hosts) = self.browse_service("_nfs._tcp").await {
-            for (name, ip) in nfs_hosts {
+        if let Ok(nfs) = self.browse_service("_nfs._tcp").await {
+            for (name, ip) in nfs.hosts {
                 if result.iter().any(|n| n.ip == ip) {
                     continue;
                 }
@@ -4324,23 +4483,37 @@ impl NetworkSharesHandle for NetworkSharesRuntime {
 }
 
 impl NetworkSharesRuntime {
-    /// One `avahi-browse -trkp <service>` sweep. Non-zero exit
+    /// One `avahi-browse -trkp <service>` sweep.
+    ///
+    /// The browse deadline ends the browse: the entries the
+    /// browser had printed by then are the result, and none at
+    /// all is an empty result, not a failure. A non-zero exit
+    /// before the deadline, or a browser that cannot be spawned,
     /// is an error; the caller decides whether that wipes the
     /// refresh.
+    ///
+    /// The outcome also says whether the deadline ended the
+    /// browse and whether the browser resolved any record, so the
+    /// caller can tell an empty LAN (the browser finished and
+    /// found nothing) from a browser that was cut off before it
+    /// had said anything.
     async fn browse_service(
         &self,
         service: &str,
-    ) -> Result<Vec<(String, String)>, MountError> {
+    ) -> Result<BrowseOutcome, MountError> {
         let args = build_avahi_browse_args_for(service);
-        let browse_out = self
+        let bounded = self
             .executor
-            .run(
+            .run_until_deadline(
                 &self.avahi_browse_program,
                 &args,
                 self.avahi_browse_timeout_ms,
             )
             .await?;
-        if browse_out.exit_code != Some(0) {
+        let browse_out = bounded.output;
+        // A browser cut off at its deadline has no exit status of
+        // its own; what it wrote is the answer.
+        if !bounded.deadline_hit && browse_out.exit_code != Some(0) {
             return Err(MountError::MountFailed {
                 id: ShareId(String::new()),
                 exit_code: browse_out.exit_code,
@@ -4349,7 +4522,12 @@ impl NetworkSharesRuntime {
             });
         }
         let stdout = String::from_utf8_lossy(&browse_out.stdout).into_owned();
-        Ok(filter_self_out(parse_avahi_browse_output(&stdout)))
+        let resolved = parse_avahi_browse_output(&stdout);
+        Ok(BrowseOutcome {
+            resolved_any: !resolved.is_empty(),
+            hosts: filter_self_out(resolved),
+            deadline_hit: bounded.deadline_hit,
+        })
     }
 
     /// CIFS mount execution: fast-path with persisted dialect
@@ -9419,6 +9597,508 @@ proc /proc proc rw,nosuid,nodev,noexec 0 0
         let list = rt.refresh_discovery().await.unwrap();
         assert!(list.is_empty());
         assert!(rt.list_discovered().await.is_empty());
+    }
+
+    // -----------------------------------------------------------
+    // Browse deadline, against a real subprocess.
+    //
+    // `avahi-browse` is cut off by its deadline on a LAN where it
+    // has not finished by then; the deadline ends the browse and
+    // discovery keeps the entries already printed. These tests
+    // run the production executor against a shell script that
+    // stands in for `avahi-browse`, so they see what the executor
+    // really returns at the deadline.
+    // -----------------------------------------------------------
+
+    /// Serialises the tests that write an executable script and
+    /// run it at once. A script exec'd while another thread still
+    /// holds a write handle on it fails with `ETXTBSY`.
+    #[cfg(unix)]
+    static BROWSE_SCRIPT_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    /// One resolved `_smb._tcp` record, as `avahi-browse -p`
+    /// prints it.
+    #[cfg(unix)]
+    const BROWSE_LINE_D: &str =
+        "=;eth0;IPv4;NAS-D;_smb._tcp;local;NAS-D.local;192.0.2.60;445;txt";
+
+    /// Write `body` as an executable `/bin/sh` script named
+    /// `avahi-browse` in `dir` and return its path. The script
+    /// ignores its arguments. Calling it again replaces the script
+    /// by rename, so a run that is starting never meets a file
+    /// that is still open for writing.
+    #[cfg(unix)]
+    fn write_browse_script(dir: &Path, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("avahi-browse");
+        let staged = dir.join("avahi-browse.new");
+        std::fs::write(&staged, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(
+            &staged,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A second resolved record, for the tests that change what
+    /// the browse prints between sweeps.
+    #[cfg(unix)]
+    const BROWSE_LINE_E: &str =
+        "=;eth0;IPv4;NAS-E;_smb._tcp;local;NAS-E.local;192.0.2.61;445;txt";
+
+    /// A script that prints `line` and keeps listening until the
+    /// deadline cuts it off.
+    #[cfg(unix)]
+    fn listening_with(line: &str) -> String {
+        format!("printf '%s\\n' '{line}'\nexec sleep 30")
+    }
+
+    /// Names in a discovered list, in order.
+    #[cfg(unix)]
+    fn nas_names(list: &[DiscoveredNas]) -> Vec<&str> {
+        list.iter().map(|n| n.name.as_str()).collect()
+    }
+
+    /// A runtime on the production executor. `smbclient` and
+    /// `showmount` fail at once, so a discovered host is listed
+    /// with no shares.
+    #[cfg(unix)]
+    fn browse_deadline_runtime(
+        dir: &Path,
+        avahi_program: String,
+        browse_timeout_ms: u64,
+    ) -> NetworkSharesRuntime {
+        NetworkSharesRuntime::builder(dir)
+            .unwrap()
+            .with_executor(Arc::new(SubprocessMountExecutor))
+            .with_avahi_browse_program(avahi_program)
+            .with_smbclient_program("/bin/false".to_string())
+            .with_showmount_program("/bin/false".to_string())
+            .with_avahi_browse_timeout_ms(browse_timeout_ms)
+            .with_smbclient_timeout_ms(2_000)
+            .with_mount_timeout_ms(2_000)
+            .with_now_fn(Arc::new(|| 1_700_000_100_000))
+            .build()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_keeps_entries_printed_before_the_browse_deadline(
+    ) {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(
+            &dir,
+            &format!("printf '%s\\n' '{BROWSE_LINE_D}'\nexec sleep 30"),
+        );
+        let rt = browse_deadline_runtime(&dir, program, 400);
+
+        let list = rt
+            .refresh_discovery()
+            .await
+            .expect("a browse deadline keeps the entries already printed");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "NAS-D");
+        assert_eq!(list[0].ip, "192.0.2.60");
+        assert_eq!(rt.list_discovered().await, list);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_empty_at_the_browse_deadline_is_an_empty_ok() {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(&dir, "exec sleep 30");
+        let rt = browse_deadline_runtime(&dir, program, 400);
+
+        let list = rt
+            .refresh_discovery()
+            .await
+            .expect("an empty browse at the deadline is not a failure");
+        assert!(list.is_empty());
+        assert!(rt.list_discovered().await.is_empty());
+    }
+
+    // -----------------------------------------------------------
+    // The discovered list across sweeps. A browser that is still
+    // listening at its deadline and has printed no resolved record
+    // says nothing about the LAN, so it leaves the list alone.
+    // -----------------------------------------------------------
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_empty_deadline_keeps_the_previous_nas_list() {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(&dir, &listening_with(BROWSE_LINE_D));
+        let rt = browse_deadline_runtime(&dir, program, 400);
+        let first = rt.refresh_discovery().await.unwrap();
+        assert_eq!(nas_names(&first), vec!["NAS-D"]);
+
+        // The next sweep: the browser is still listening at its
+        // deadline and has printed nothing.
+        write_browse_script(&dir, "exec sleep 30");
+        let second = rt
+            .refresh_discovery()
+            .await
+            .expect("an empty deadline is not a failure");
+
+        assert_eq!(nas_names(&second), vec!["NAS-D"]);
+        assert_eq!(rt.list_discovered().await, first);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_deadline_before_any_resolved_record_keeps_the_previous_nas_list(
+    ) {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(&dir, &listening_with(BROWSE_LINE_D));
+        let rt = browse_deadline_runtime(&dir, program, 400);
+        let first = rt.refresh_discovery().await.unwrap();
+
+        // Found, not yet resolved: complete lines, no `=` record.
+        write_browse_script(
+            &dir,
+            &listening_with("+;eth0;IPv4;NAS-D;_smb._tcp;local"),
+        );
+        let second = rt.refresh_discovery().await.unwrap();
+
+        assert_eq!(second, first);
+        assert_eq!(rt.list_discovered().await, first);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_deadline_with_entries_replaces_the_list() {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(&dir, &listening_with(BROWSE_LINE_D));
+        let rt = browse_deadline_runtime(&dir, program, 400);
+        rt.refresh_discovery().await.unwrap();
+
+        write_browse_script(&dir, &listening_with(BROWSE_LINE_E));
+        let second = rt.refresh_discovery().await.unwrap();
+
+        assert_eq!(nas_names(&second), vec!["NAS-E"]);
+        assert_eq!(nas_names(&rt.list_discovered().await), vec!["NAS-E"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_deadline_that_resolved_only_this_host_clears_the_list(
+    ) {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(&dir, &listening_with(BROWSE_LINE_D));
+        let rt = browse_deadline_runtime(&dir, program, 400);
+        rt.refresh_discovery().await.unwrap();
+
+        // The browser did resolve something, and it was this
+        // device: the LAN has no other NAS.
+        write_browse_script(
+            &dir,
+            &listening_with(
+                "=;lo;IPv4;self;_smb._tcp;local;self.local;127.0.0.1;445;txt",
+            ),
+        );
+        let second = rt.refresh_discovery().await.unwrap();
+
+        assert!(second.is_empty());
+        assert!(rt.list_discovered().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_clean_exit_with_no_lines_clears_the_list() {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(
+            &dir,
+            &format!("printf '%s\\n' '{BROWSE_LINE_D}'"),
+        );
+        let rt = browse_deadline_runtime(&dir, program, 5_000);
+        let first = rt.refresh_discovery().await.unwrap();
+        assert_eq!(nas_names(&first), vec!["NAS-D"]);
+
+        // An empty LAN: the browser finished, and found nothing.
+        write_browse_script(&dir, "exit 0");
+        let second = rt.refresh_discovery().await.unwrap();
+
+        assert!(second.is_empty());
+        assert!(rt.list_discovered().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_non_zero_exit_keeps_the_previous_nas_list() {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(&dir, &listening_with(BROWSE_LINE_D));
+        let rt = browse_deadline_runtime(&dir, program, 400);
+        let first = rt.refresh_discovery().await.unwrap();
+
+        write_browse_script(&dir, "echo 'avahi bus not available' >&2\nexit 3");
+        let err = rt.refresh_discovery().await.unwrap_err();
+
+        assert!(matches!(err, MountError::MountFailed { .. }), "got {err:?}");
+        assert_eq!(rt.list_discovered().await, first);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_spawn_failure_keeps_the_previous_nas_list() {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(&dir, &listening_with(BROWSE_LINE_D));
+        let rt = browse_deadline_runtime(&dir, program.clone(), 400);
+        let first = rt.refresh_discovery().await.unwrap();
+
+        std::fs::remove_file(&program).unwrap();
+        let err = rt.refresh_discovery().await.unwrap_err();
+
+        assert!(matches!(err, MountError::SubprocessIo(_)), "got {err:?}");
+        assert_eq!(rt.list_discovered().await, first);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_discovery_task_cadence_sweep_keeps_the_list_on_an_empty_deadline(
+    ) {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(&dir, &listening_with(BROWSE_LINE_D));
+        let rt = Arc::new(browse_deadline_runtime(&dir, program, 300));
+
+        let handle = spawn_discovery_task(
+            Arc::clone(&rt),
+            std::time::Duration::from_millis(100),
+        );
+        let mut filled = false;
+        for _ in 0..50 {
+            if !rt.list_discovered().await.is_empty() {
+                filled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(filled, "the first sweep filled the list");
+
+        // From here every sweep ends at its deadline with nothing
+        // printed. Let several cadence sweeps run.
+        write_browse_script(&dir, "exec sleep 30");
+        tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+        let after = rt.list_discovered().await;
+        handle.abort();
+
+        assert_eq!(nas_names(&after), vec!["NAS-D"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browse_deadline_drops_a_half_written_last_line() {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        // The second record is cut off inside its address column,
+        // with eight columns present: parsed as it stands it would
+        // list a host at `192.0.2.7`, an address nobody advertised.
+        let program = write_browse_script(
+            &dir,
+            &format!(
+                "printf '%s\\n' '{BROWSE_LINE_D}'\n\
+                 printf '%s' '=;eth0;IPv4;NAS-P;_smb._tcp;local;NAS-P.local;192.0.2.7'\n\
+                 exec sleep 30"
+            ),
+        );
+        let rt = browse_deadline_runtime(&dir, program, 400);
+
+        let list = rt.refresh_discovery().await.unwrap();
+        let names: Vec<&str> = list.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, vec!["NAS-D"], "only the complete line is kept");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browse_deadline_kills_the_browser() {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let pids = dir.join("pids");
+        let program = write_browse_script(
+            &dir,
+            &format!(
+                "echo $$ >> '{}'\nprintf '%s\\n' '{BROWSE_LINE_D}'\nexec sleep 30",
+                pids.display()
+            ),
+        );
+        let rt = browse_deadline_runtime(&dir, program, 400);
+
+        // The result is not what this test is about.
+        let _ = rt.refresh_discovery().await;
+
+        let recorded = std::fs::read_to_string(&pids).unwrap();
+        let pids: Vec<&str> = recorded.lines().collect();
+        assert!(!pids.is_empty(), "the browser ran");
+        for pid in pids {
+            assert!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "browser {pid} outlived its deadline"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_browse_that_ends_in_time_is_unchanged() {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(
+            &dir,
+            &format!("printf '%s\\n' '{BROWSE_LINE_D}'"),
+        );
+        let rt = browse_deadline_runtime(&dir, program, 5_000);
+
+        let list = rt.refresh_discovery().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "NAS-D");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_non_zero_browse_exit_is_still_an_error() {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(
+            &dir,
+            "echo 'avahi bus not available' >&2\nexit 3",
+        );
+        let rt = browse_deadline_runtime(&dir, program, 5_000);
+
+        let err = rt.refresh_discovery().await.unwrap_err();
+        match err {
+            MountError::MountFailed {
+                exit_code, stderr, ..
+            } => {
+                assert_eq!(exit_code, Some(3));
+                assert!(stderr.contains("avahi bus not available"));
+            }
+            other => panic!("expected MountFailed, got {other:?}"),
+        }
+        assert!(rt.list_discovered().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_discovery_browse_spawn_error_is_still_an_error() {
+        let dir = tempdir();
+        let rt = browse_deadline_runtime(
+            &dir,
+            "/nonexistent/evo-avahi-browse".to_string(),
+            5_000,
+        );
+        let err = rt.refresh_discovery().await.unwrap_err();
+        assert!(matches!(err, MountError::SubprocessIo(_)), "got {err:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_discovery_task_eager_sweep_keeps_entries_at_the_browse_deadline(
+    ) {
+        let _g = BROWSE_SCRIPT_LOCK.lock().await;
+        let dir = tempdir();
+        let program = write_browse_script(
+            &dir,
+            &format!("printf '%s\\n' '{BROWSE_LINE_D}'\nexec sleep 30"),
+        );
+        let rt = Arc::new(browse_deadline_runtime(&dir, program, 400));
+
+        // A long cadence: only the eager first sweep can fill the
+        // cache inside this test.
+        let handle = spawn_discovery_task(
+            Arc::clone(&rt),
+            std::time::Duration::from_secs(3_600),
+        );
+        let mut cache = Vec::new();
+        for _ in 0..50 {
+            cache = rt.list_discovered().await;
+            if !cache.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        handle.abort();
+
+        assert_eq!(cache.len(), 1, "the eager sweep kept the printed entry");
+        assert_eq!(cache[0].name, "NAS-D");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_until_deadline_returns_complete_lines_and_flags_the_deadline()
+    {
+        let out = SubprocessMountExecutor
+            .run_until_deadline(
+                "/bin/sh",
+                &[
+                    "-c".to_string(),
+                    "printf 'one\\ntwo\\nthr'; echo oops >&2; exec sleep 30"
+                        .to_string(),
+                ],
+                400,
+            )
+            .await
+            .unwrap();
+        assert!(out.deadline_hit);
+        assert_eq!(out.output.exit_code, None);
+        assert_eq!(out.output.stdout, b"one\ntwo\n");
+        assert_eq!(out.output.stderr, b"oops\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_until_deadline_a_child_that_exits_in_time_is_not_a_deadline() {
+        let out = SubprocessMountExecutor
+            .run_until_deadline(
+                "/bin/sh",
+                &["-c".to_string(), "printf 'one\\n'; exit 3".to_string()],
+                5_000,
+            )
+            .await
+            .unwrap();
+        assert!(!out.deadline_hit);
+        assert_eq!(out.output.exit_code, Some(3));
+        assert_eq!(out.output.stdout, b"one\n");
+    }
+
+    #[tokio::test]
+    async fn run_until_deadline_default_never_reports_a_deadline() {
+        let executor = ScriptedExecutor::new(vec![success_output()]);
+        let out = executor
+            .run_until_deadline("avahi-browse", &[], 1_000)
+            .await
+            .unwrap();
+        assert!(!out.deadline_hit);
+        assert_eq!(out.output, success_output());
+    }
+
+    /// Pins the mount side: `run` still reports a deadline as an
+    /// error and returns no output. Only the browse call has a
+    /// deadline that ends it normally.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subprocess_executor_run_deadline_is_still_an_error() {
+        let err = SubprocessMountExecutor
+            .run("sleep", &["2".to_string()], 200)
+            .await
+            .unwrap_err();
+        match err {
+            MountError::SubprocessIo(m) => {
+                assert!(m.contains("exceeded 200ms deadline"), "got {m}")
+            }
+            other => panic!("expected SubprocessIo, got {other:?}"),
+        }
     }
 
     #[test]

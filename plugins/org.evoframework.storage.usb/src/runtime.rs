@@ -65,8 +65,65 @@ pub const USB_MOUNT_ROOT: &str = "/var/lib/evo/music/USB";
 /// `library_source_id`. `Unreadable` is not empty: adding a
 /// row then stacks a second card the next time list answers.
 enum CatalogueSources {
+    /// The steward or the library shelf is not ready yet (boot has
+    /// not wired the dispatcher). Not an answer; ask again.
+    NotReady,
     Unreadable,
     Rows(Vec<(String, String)>),
+}
+
+/// Why `library.add_source` did not complete.
+enum AddSourceError {
+    /// The steward is not wired to its server yet, or the library
+    /// shelf is not occupied yet. Boot ends this on its own; the
+    /// next reconcile registers the source.
+    NotReady(String),
+    /// An answer. Asking again gets the same one.
+    Failed(String),
+}
+
+impl std::fmt::Display for AddSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotReady(d) | Self::Failed(d) => f.write_str(d),
+        }
+    }
+}
+
+/// Whether a dispatch error is the steward or shelf not being ready
+/// yet, as opposed to an answer. Same set `composition.alsa` retries.
+fn dispatch_error_is_not_ready(
+    e: &evo_plugin_sdk::contract::ShelfDispatchError,
+) -> bool {
+    use evo_plugin_sdk::contract::ShelfDispatchError as E;
+    matches!(
+        e,
+        E::Transient { .. }
+            | E::SubstrateFailure { .. }
+            | E::NoPluginOnShelf { .. }
+            | E::DeadlineExceeded { .. }
+    )
+}
+
+/// Waits between attempts to register a mounted drive while the
+/// steward is not answering yet, in milliseconds.
+///
+/// The plugin's first reconcile runs at load, before the steward wires
+/// its dispatcher, so a drive that is already attached is mounted
+/// before `library.add_source` can be answered. Registration is
+/// asked again at once and often (every 250 ms for the first five
+/// seconds, then every second, then every five) until the steward
+/// answers; the source then has its id within a quarter of a second of
+/// the dispatcher being wired, in the same start. The schedule is
+/// bounded (a little under a minute); a steward that never answers is
+/// reported once, at WARN, as a failed dispatch.
+fn registration_schedule() -> Vec<Duration> {
+    [
+        vec![Duration::from_millis(250); 20],
+        vec![Duration::from_millis(1_000); 10],
+        vec![Duration::from_millis(5_000); 8],
+    ]
+    .concat()
 }
 
 fn same_mount_path(a: &str, b: &str) -> bool {
@@ -173,6 +230,13 @@ pub struct StorageUsbRuntime {
     publisher: StdMutex<Option<StoragePublisher>>,
     shelf_dispatcher: StdMutex<Option<Arc<dyn ShelfRequestDispatcher>>>,
     aliases: StdMutex<Arc<AliasStore>>,
+    /// Mounted drives whose `library.add_source` was refused because
+    /// the steward is not ready; each is retried on the schedule.
+    registration_pending: StdMutex<BTreeSet<String>>,
+    /// Set once the whole schedule has run without an answer.
+    registration_exhausted: std::sync::atomic::AtomicBool,
+    /// Waits between registration attempts (tests shorten them).
+    registration_delays: Vec<Duration>,
 }
 
 struct RuntimeInner {
@@ -231,6 +295,9 @@ impl StorageUsbRuntime {
             aliases: StdMutex::new(Arc::new(AliasStore::empty(
                 std::path::Path::new("/tmp"),
             ))),
+            registration_pending: StdMutex::new(BTreeSet::new()),
+            registration_exhausted: std::sync::atomic::AtomicBool::new(false),
+            registration_delays: registration_schedule(),
         }
     }
 
@@ -457,13 +524,11 @@ impl StorageUsbRuntime {
                 )
                 .await
             {
-                Ok(id) => library_source_id = id,
-                Err(e) => tracing::warn!(
-                    plugin = "storage.usb",
-                    stable_id = %req.stable_id,
-                    error = %e,
-                    "library.add_source local_usb dispatch failed; mount kept"
-                ),
+                Ok(id) => {
+                    self.note_registered(&req.stable_id, id.as_deref());
+                    library_source_id = id;
+                }
+                Err(e) => self.note_add_source_outcome(&req.stable_id, &e),
             }
         }
 
@@ -826,13 +891,11 @@ impl StorageUsbRuntime {
                 )
                 .await
             {
-                Ok(id) => library_source_id = id,
-                Err(e) => tracing::warn!(
-                    plugin = "storage.usb",
-                    stable_id = %req.stable_id,
-                    error = %e,
-                    "library.add_source local_usb dispatch failed; mount kept"
-                ),
+                Ok(id) => {
+                    self.note_registered(&req.stable_id, id.as_deref());
+                    library_source_id = id;
+                }
+                Err(e) => self.note_add_source_outcome(&req.stable_id, &e),
             }
         }
         {
@@ -2131,6 +2194,18 @@ impl StorageUsbRuntime {
         };
         let listed = match self.list_library_sources(&dispatcher).await {
             CatalogueSources::Rows(rows) => rows,
+            CatalogueSources::NotReady => {
+                for (stable_id, _) in &need {
+                    self.note_add_source_outcome(
+                        stable_id,
+                        &AddSourceError::NotReady(
+                            "library.list_sources: the steward is not ready"
+                                .to_string(),
+                        ),
+                    );
+                }
+                return;
+            }
             CatalogueSources::Unreadable => {
                 tracing::warn!(
                     plugin = "storage.usb",
@@ -2161,7 +2236,12 @@ impl StorageUsbRuntime {
                     .await
                 {
                     Ok(id) => id,
+                    Err(e @ AddSourceError::NotReady(_)) => {
+                        self.note_add_source_outcome(&stable_id, &e);
+                        None
+                    }
                     Err(e) => {
+                        self.registration_settled(&stable_id);
                         tracing::warn!(
                             plugin = "storage.usb",
                             stable_id = %stable_id,
@@ -2174,6 +2254,7 @@ impl StorageUsbRuntime {
                 }
             };
             if let Some(source_id) = source_id {
+                self.note_registered(&stable_id, Some(&source_id));
                 let mut inner = self.inner.lock().await;
                 if let Some(rec) = inner.drives.get_mut(&stable_id) {
                     rec.library_source_id = Some(source_id);
@@ -2190,11 +2271,15 @@ impl StorageUsbRuntime {
         else {
             return CatalogueSources::Unreadable;
         };
-        let Ok(response) = dispatcher
+        let response = match dispatcher
             .dispatch("audio.library", "library.list_sources", bytes, None)
             .await
-        else {
-            return CatalogueSources::Unreadable;
+        {
+            Ok(r) => r,
+            Err(e) if dispatch_error_is_not_ready(&e) => {
+                return CatalogueSources::NotReady;
+            }
+            Err(_) => return CatalogueSources::Unreadable,
         };
         let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&response)
         else {
@@ -2223,6 +2308,121 @@ impl StorageUsbRuntime {
         Arc::clone(&slot)
     }
 
+    /// A drive's library source has its id. Logged at info so the id
+    /// is in the journal.
+    fn note_registered(&self, stable_id: &str, source_id: Option<&str>) {
+        self.registration_settled(stable_id);
+        if let Some(id) = source_id {
+            tracing::info!(
+                plugin = "storage.usb",
+                stable_id = %stable_id,
+                source_id = %id,
+                "library.add_source local_usb registered"
+            );
+        }
+    }
+
+    fn registration_settled(&self, stable_id: &str) {
+        self.registration_pending
+            .lock()
+            .expect("storage.usb: registration lock poisoned")
+            .remove(stable_id);
+    }
+
+    /// Whether any mounted drive is still waiting for the steward to
+    /// answer `library.add_source`.
+    pub fn registration_pending(&self) -> bool {
+        !self
+            .registration_pending
+            .lock()
+            .expect("storage.usb: registration lock poisoned")
+            .is_empty()
+    }
+
+    /// A drive was mounted but `library.add_source` did not complete.
+    ///
+    /// The mount stays. A steward that is not answering yet is queued
+    /// for [`Self::settle_registration`], which asks again until it
+    /// does. Nothing is logged for that: the registration is the
+    /// outcome. An answer is a failed dispatch; so is a steward that
+    /// never answers within the schedule.
+    fn note_add_source_outcome(&self, stable_id: &str, e: &AddSourceError) {
+        match e {
+            AddSourceError::NotReady(_)
+                if !self
+                    .registration_exhausted
+                    .load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                self.registration_pending
+                    .lock()
+                    .expect("storage.usb: registration lock poisoned")
+                    .insert(stable_id.to_string());
+            }
+            AddSourceError::NotReady(detail) => {
+                tracing::warn!(
+                    plugin = "storage.usb",
+                    stable_id = %stable_id,
+                    error = %detail,
+                    "library.add_source local_usb dispatch failed; the \
+                     steward is still not answering; mount kept"
+                );
+            }
+            AddSourceError::Failed(detail) => {
+                self.registration_settled(stable_id);
+                tracing::warn!(
+                    plugin = "storage.usb",
+                    stable_id = %stable_id,
+                    error = %detail,
+                    "library.add_source local_usb dispatch failed; mount kept"
+                );
+            }
+        }
+    }
+
+    /// Ask again to register the drives whose `library.add_source` met a
+    /// steward that was not answering yet, until each has its id.
+    ///
+    /// Runs from the reconcile task, not from plugin load, so load is
+    /// never held. Each attempt reads the catalogue and adds the source
+    /// when it has no row for the mount path, exactly as a reconcile
+    /// does. When the schedule is spent without an answer the failure is
+    /// reported once, and the periodic reconcile carries on.
+    pub async fn settle_registration(&self) {
+        for delay in &self.registration_delays {
+            if !self.registration_pending() {
+                return;
+            }
+            tokio::time::sleep(*delay).await;
+            self.adopt_library_ids_for_inherited_mounts().await;
+            if !self.registration_pending() {
+                self.republish_envelope().await;
+                return;
+            }
+        }
+        if self.registration_pending() {
+            self.registration_exhausted
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            let waiting: Vec<String> = self
+                .registration_pending
+                .lock()
+                .expect("storage.usb: registration lock poisoned")
+                .iter()
+                .cloned()
+                .collect();
+            self.registration_pending
+                .lock()
+                .expect("storage.usb: registration lock poisoned")
+                .clear();
+            tracing::warn!(
+                plugin = "storage.usb",
+                stable_ids = %waiting.join(","),
+                "library.add_source local_usb dispatch failed; the steward \
+                 did not answer within the retry schedule; mount kept, the \
+                 periodic reconcile keeps asking"
+            );
+        }
+    }
+
     async fn dispatch_library_add_source(
         &self,
         dispatcher: Arc<dyn ShelfRequestDispatcher>,
@@ -2230,7 +2430,7 @@ impl StorageUsbRuntime {
         device_node: &str,
         display_name: &str,
         mount_root: &str,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, AddSourceError> {
         let payload = serde_json::json!({
             "v": 1,
             "display_name": display_name,
@@ -2241,11 +2441,18 @@ impl StorageUsbRuntime {
             },
             "mount_path": mount_root,
         });
-        let bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|e| AddSourceError::Failed(e.to_string()))?;
         let response = dispatcher
             .dispatch("audio.library", "library.add_source", bytes, None)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                if dispatch_error_is_not_ready(&e) {
+                    AddSourceError::NotReady(e.to_string())
+                } else {
+                    AddSourceError::Failed(e.to_string())
+                }
+            })?;
         let parsed: serde_json::Value = serde_json::from_slice(&response)
             .unwrap_or(serde_json::Value::Null);
         Ok(parsed
@@ -2271,6 +2478,9 @@ pub fn spawn_reconcile_task(
                     error = %e,
                     "periodic reconcile failed; will retry next tick"
                 );
+            }
+            if runtime.registration_pending() {
+                runtime.settle_registration().await;
             }
         }
     })
@@ -4229,6 +4439,311 @@ mod tests {
             seen.iter().all(|(v, _)| v != "library.add_source"),
             "must not stack: {seen:?}"
         );
+    }
+
+    /// Collects every tracing event for the scope it is installed in.
+    #[derive(Clone, Default)]
+    struct LogCapture {
+        lines: Arc<StdMutex<Vec<(tracing::Level, String)>>>,
+    }
+
+    impl LogCapture {
+        fn lines(&self) -> Vec<(tracing::Level, String)> {
+            self.lines.lock().unwrap().clone()
+        }
+    }
+
+    impl tracing::Subscriber for LogCapture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(
+            &self,
+            _: &tracing::span::Attributes<'_>,
+        ) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {
+        }
+        fn record_follows_from(
+            &self,
+            _: &tracing::span::Id,
+            _: &tracing::span::Id,
+        ) {
+        }
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut m = Message(String::new());
+            event.record(&mut m);
+            self.lines
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), m.0));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A steward whose dispatcher answers `refuse` until it is wired.
+    struct BootingDispatcher {
+        inner: Arc<PayloadDispatcher>,
+        refuse: StdMutex<Option<evo_plugin_sdk::contract::ShelfDispatchError>>,
+    }
+
+    impl BootingDispatcher {
+        fn not_wired(inner: Arc<PayloadDispatcher>) -> Self {
+            Self::refusing(
+                inner,
+                evo_plugin_sdk::contract::ShelfDispatchError::SubstrateFailure {
+                    detail: "shelf request dispatcher not yet wired to \
+                             server (admission-time dispatch before boot \
+                             complete; retryable)"
+                        .into(),
+                },
+            )
+        }
+
+        fn refusing(
+            inner: Arc<PayloadDispatcher>,
+            e: evo_plugin_sdk::contract::ShelfDispatchError,
+        ) -> Self {
+            Self {
+                inner,
+                refuse: StdMutex::new(Some(e)),
+            }
+        }
+
+        fn wire(&self) {
+            *self.refuse.lock().unwrap() = None;
+        }
+    }
+
+    impl ShelfRequestDispatcher for BootingDispatcher {
+        fn dispatch<'a>(
+            &'a self,
+            shelf: &'a str,
+            request_type: &'a str,
+            payload: Vec<u8>,
+            instance_id: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Vec<u8>,
+                            evo_plugin_sdk::contract::ShelfDispatchError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            if let Some(e) = self.refuse.lock().unwrap().clone() {
+                return Box::pin(async move { Err(e) });
+            }
+            self.inner
+                .dispatch(shelf, request_type, payload, instance_id)
+        }
+    }
+
+    /// A stick already plugged in at start: unmounted, nothing
+    /// inherited, the steward's dispatcher in `d`. `delays` replaces
+    /// the registration schedule.
+    fn start_with_stick_attached(
+        delays: Option<Vec<Duration>>,
+        make: impl FnOnce(Arc<PayloadDispatcher>) -> BootingDispatcher,
+    ) -> (
+        Arc<StorageUsbRuntime>,
+        Arc<PayloadDispatcher>,
+        Arc<BootingDispatcher>,
+    ) {
+        let runner = Arc::new(FakeCommandRunner::new(vec![ok_outcome(); 4]));
+        let mut rt = StorageUsbRuntime::with_sources(
+            1000,
+            1000,
+            true,
+            Arc::new(FakeInputSource {
+                mountinfo: String::new(),
+                swaps: String::new(),
+                lsblk_json: removable_stick_lsblk().to_string(),
+            }),
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+        );
+        if let Some(d) = delays {
+            rt.registration_delays = d;
+        }
+        let rt = Arc::new(rt);
+        let payload = Arc::new(PayloadDispatcher::recording(runner));
+        let d = Arc::new(make(Arc::clone(&payload)));
+        rt.attach_shelf_dispatcher(
+            Arc::clone(&d) as Arc<dyn ShelfRequestDispatcher>
+        );
+        (rt, payload, d)
+    }
+
+    /// Class and library id of the MUSIC drive as the registry holds
+    /// them now. Reads the registry; does not reconcile.
+    async fn registry_music(
+        rt: &StorageUsbRuntime,
+    ) -> (DriveClass, Option<String>) {
+        let inner = rt.inner.lock().await;
+        let rec = inner.drives.get("MUSIC").expect("MUSIC");
+        (rec.class, rec.library_source_id.clone())
+    }
+
+    /// Poll until `cond` holds, or two seconds pass.
+    async fn until(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..400 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cond()
+    }
+
+    fn add_source_count(payload: &PayloadDispatcher) -> usize {
+        payload
+            .seen()
+            .iter()
+            .filter(|(v, _)| v == "library.add_source")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_stick_attached_at_start_gets_its_id_as_soon_as_the_steward_is_wired(
+    ) {
+        // Fresh start with the drive already in. The reconcile task's
+        // first pass is plugin load, before the steward wires the
+        // dispatcher: the mount succeeds and `library.add_source` is
+        // refused as not ready. Wiring then happens within the same
+        // start; the source must be registered, with its id, by the
+        // registration retry, not by waiting for the next periodic
+        // reconcile (cadence here is an hour).
+        let log = LogCapture::default();
+        let _scope = tracing::subscriber::set_default(log.clone());
+        let (rt, payload, d) = start_with_stick_attached(
+            Some(vec![Duration::from_millis(5); 400]),
+            BootingDispatcher::not_wired,
+        );
+        let task =
+            spawn_reconcile_task(Arc::clone(&rt), Duration::from_secs(3600));
+
+        assert!(
+            until(|| rt.registration_pending()).await,
+            "the refused add is queued for retry"
+        );
+        let (class, id) = registry_music(&rt).await;
+        assert_eq!(class, DriveClass::MountedClean, "the mount stays");
+        assert_eq!(id, None, "no id while the steward is unwired");
+        assert_eq!(
+            add_source_count(&payload),
+            0,
+            "nothing reached the library"
+        );
+
+        d.wire();
+        let mut got = None;
+        for _ in 0..400 {
+            let (_, id) = registry_music(&rt).await;
+            if id.is_some() {
+                got = id;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            got.as_deref(),
+            Some("usb-music"),
+            "the id arrives from the retry, in the same start"
+        );
+        assert!(!rt.registration_pending());
+        assert_eq!(add_source_count(&payload), 1, "registered once");
+
+        let lines = log.lines();
+        assert!(
+            lines.iter().any(|(l, m)| *l == tracing::Level::INFO
+                && m.contains("library.add_source local_usb registered")),
+            "the registration is in the journal: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(
+                |(l, m)| *l > tracing::Level::WARN && !m.contains("failed")
+            ),
+            "no WARN and no `failed` anywhere: {lines:?}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_add_source_is_a_failed_dispatch_and_is_not_retried() {
+        // A refusal asking again will not change is reported under the
+        // same words as before and does not enter the retry queue.
+        let log = LogCapture::default();
+        let _scope = tracing::subscriber::set_default(log.clone());
+        let (rt, payload, _d) = start_with_stick_attached(None, |p| {
+            BootingDispatcher::refusing(
+                p,
+                evo_plugin_sdk::contract::ShelfDispatchError::Permanent {
+                    detail: "source refused".into(),
+                },
+            )
+        });
+        rt.reconcile_once().await.unwrap();
+        let (class, id) = registry_music(&rt).await;
+        assert_eq!(class, DriveClass::MountedClean);
+        assert_eq!(id, None);
+        assert!(!rt.registration_pending(), "an answer is not retried fast");
+        assert_eq!(add_source_count(&payload), 0);
+        assert!(
+            log.lines().iter().any(|(l, m)| *l == tracing::Level::WARN
+                && m.contains("library.add_source local_usb dispatch failed")),
+            "a real refusal must be reported: {:?}",
+            log.lines()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_steward_that_never_answers_is_reported_as_a_failed_dispatch() {
+        // The schedule is bounded. Spent without an answer, the drive
+        // is reported, once, and stays mounted.
+        let log = LogCapture::default();
+        let _scope = tracing::subscriber::set_default(log.clone());
+        let (rt, _payload, _d) = start_with_stick_attached(
+            Some(vec![Duration::from_millis(1); 3]),
+            BootingDispatcher::not_wired,
+        );
+        let task =
+            spawn_reconcile_task(Arc::clone(&rt), Duration::from_secs(3600));
+        assert!(
+            until(|| log
+                .lines()
+                .iter()
+                .any(|(l, m)| *l == tracing::Level::WARN
+                    && m.contains("dispatch failed")))
+            .await,
+            "{:?}",
+            log.lines()
+        );
+        let (class, id) = registry_music(&rt).await;
+        assert_eq!(class, DriveClass::MountedClean);
+        assert_eq!(id, None);
+        let warns = log
+            .lines()
+            .iter()
+            .filter(|(l, _)| *l == tracing::Level::WARN)
+            .count();
+        assert_eq!(warns, 1, "reported once: {:?}", log.lines());
+        task.abort();
     }
 
     #[test]

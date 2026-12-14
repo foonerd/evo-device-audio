@@ -148,6 +148,58 @@ const ASOUND_CONF_PATH: &str = "/etc/asound.conf";
 /// `pcm.evo` definition here overrides the bootstrap baseline.
 const ASOUND_OPTIONS_DROP_IN_PATH: &str = "/etc/asound.d/evo-options.conf";
 
+/// The device the chain follows while the operator has chosen
+/// none: the card the baseline `asound.conf` already terminates
+/// `pcm.evo` at (the bootstrap wrote it from the card it found on
+/// the host). When that file cannot be read, or names no usable
+/// card, the reference hardware's device is the last resort, and
+/// the fallback is logged because on any host without that card
+/// it leaves `pcm.evo` unopenable.
+fn baseline_output_device_at(asound_conf_path: &std::path::Path) -> String {
+    match std::fs::read_to_string(asound_conf_path) {
+        Ok(body) => match options_render::baseline_output_device(&body) {
+            Some(device) => device,
+            None => {
+                tracing::warn!(
+                    plugin = PLUGIN_NAME,
+                    asound_conf_path = %asound_conf_path.display(),
+                    "asound.conf names no pcm.evo_dac card; the operator's empty output_device falls back to the reference card"
+                );
+                options_render::DEFAULT_OUTPUT_DEVICE.to_string()
+            }
+        },
+        Err(e) => {
+            tracing::warn!(
+                plugin = PLUGIN_NAME,
+                asound_conf_path = %asound_conf_path.display(),
+                error = %e,
+                "could not read asound.conf for the baseline card; the operator's empty output_device falls back to the reference card"
+            );
+            options_render::DEFAULT_OUTPUT_DEVICE.to_string()
+        }
+    }
+}
+
+/// The device the chain follows when no output verb has bound
+/// it: the operator's `output_device` as last observed, or the
+/// card the baseline `asound.conf` names. The one place this is
+/// decided, for the output verbs and the zone EQ claim alike.
+async fn follow_device_of(
+    last_options: &RwLock<Option<LastOptions>>,
+    asound_conf_path: &std::path::Path,
+) -> String {
+    let chosen = last_options
+        .read()
+        .await
+        .as_ref()
+        .and_then(|l| l.settings.output_device.clone())
+        .filter(|d| !d.is_empty());
+    match chosen {
+        Some(device) => device,
+        None => baseline_output_device_at(asound_conf_path),
+    }
+}
+
 /// Wire-protocol payload version every respondent payload and
 /// response carries. Independent of plugin SemVer; bumped on
 /// incompatible wire-shape changes.
@@ -462,6 +514,12 @@ impl DropInRenderer {
         let render_target = AlsaDeliveryPlugin::detect_options_render_target(
             &self.asound_conf_path,
         );
+        // An empty `output_device` is the baseline's card, not the
+        // reference hardware's.
+        let settings = options_render::with_baseline_device(
+            settings,
+            &baseline_output_device_at(&self.asound_conf_path),
+        );
         let body = options_render::render_drop_in_bound(
             &settings,
             render_target,
@@ -599,6 +657,7 @@ struct EqClaimPublisher {
     outputs: Arc<RwLock<OutputPolicy>>,
     cached_outputs: Arc<RwLock<Vec<ResolvedAlsaOutput>>>,
     last_options: Arc<RwLock<Option<LastOptions>>>,
+    asound_conf_path: PathBuf,
     logical: Arc<RwLock<LogicalOutputs>>,
     zones: Arc<RwLock<Zones>>,
     announcer: Option<Arc<dyn SubjectAnnouncer>>,
@@ -618,16 +677,8 @@ impl EqClaimPublisher {
     /// zone that holds one of them. Locks are taken one at a time
     /// and logical before zones.
     async fn current(&self) -> EqClaim {
-        let follow = self
-            .last_options
-            .read()
-            .await
-            .as_ref()
-            .and_then(|l| l.settings.output_device.clone())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| {
-                options_render::DEFAULT_OUTPUT_DEVICE.to_string()
-            });
+        let follow =
+            follow_device_of(&self.last_options, &self.asound_conf_path).await;
         let outputs = self.cached_outputs.read().await.clone();
         let terminus = self.outputs.read().await.terminus(&outputs, &follow);
         let logical = self.logical.read().await.list();
@@ -874,6 +925,7 @@ impl AlsaDeliveryPlugin {
             outputs: Arc::clone(&self.outputs),
             cached_outputs: Arc::clone(&self.cached_outputs),
             last_options: Arc::clone(&self.last_options),
+            asound_conf_path: self.asound_conf_path.clone(),
             logical: Arc::clone(&self.logical),
             zones: Arc::clone(&self.zones),
             announcer: self.subject_announcer.clone(),
@@ -2276,18 +2328,10 @@ impl AlsaDeliveryPlugin {
     }
 
     /// The operator's `output_device` as last observed, or the
-    /// bootstrap default: what the chain follows when no output
-    /// verb has bound it.
+    /// card the baseline `asound.conf` names: what the chain
+    /// follows when no output verb has bound it.
     async fn follow_device(&self) -> String {
-        self.last_options
-            .read()
-            .await
-            .as_ref()
-            .and_then(|l| l.settings.output_device.clone())
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| {
-                options_render::DEFAULT_OUTPUT_DEVICE.to_string()
-            })
+        follow_device_of(&self.last_options, &self.asound_conf_path).await
     }
 
     /// `delivery.enable_output`, `delivery.disable_output`,
@@ -2389,6 +2433,10 @@ impl AlsaDeliveryPlugin {
             .as_ref()
             .map(|l| l.settings.clone())
             .unwrap_or_default();
+        let settings = options_render::with_baseline_device(
+            settings,
+            &baseline_output_device_at(&self.asound_conf_path),
+        );
         let global = GlobalMixer::resolve(
             &settings,
             card_hint.as_deref(),
@@ -5143,6 +5191,186 @@ pcm.evo {
             .await
             .unwrap();
         assert_eq!(b["output"]["volume"], 40);
+    }
+
+    /// The reference `asound.conf` the bootstrap renders for a host
+    /// whose card is `card`, written where the rig's plugin reads it.
+    fn write_baseline(rig: &OutputRig, card: &str) {
+        let template = include_str!("../../../dist/alsa/asound.conf");
+        std::fs::write(
+            &rig.plugin.asound_conf_path,
+            template.replace("@EVO_AUDIO_CARD@", card),
+        )
+        .expect("write the baseline asound.conf");
+    }
+
+    /// A host with no `DAC` card. The bootstrap wrote the
+    /// card it found into `asound.conf`; an operator who has chosen
+    /// no output device means that card. The drop-in used to name
+    /// the reference hardware's `DAC` whatever the host had, and
+    /// `pcm.evo` then opened nothing ("Cannot get card index for
+    /// DAC") on a fresh install.
+    #[tokio::test]
+    async fn an_empty_output_device_renders_the_card_asound_conf_names() {
+        let rig = OutputRig::new().await;
+        write_baseline(&rig, "I82801AAICH");
+        let empty = [
+            // A fresh install: nothing observed yet.
+            None,
+            // Observed, and the operator set nothing.
+            Some(OptionsSettings::default()),
+            Some(OptionsSettings {
+                output_device: Some(String::new()),
+                ..Default::default()
+            }),
+            // The operator chose a software mixer and no device:
+            // the drop-in then carries a softvol node as well.
+            Some(OptionsSettings {
+                mixer_type: Some(options_render::MixerType::Software),
+                ..Default::default()
+            }),
+        ];
+        for settings in empty {
+            *rig.plugin.last_options.write().await =
+                settings.map(|settings| LastOptions {
+                    settings,
+                    subject_canonical_id: "options-1".to_string(),
+                });
+            let outcome =
+                rig.plugin.drop_in_renderer().render_and_write().await;
+            assert!(outcome.write_ok());
+            let body = rig.drop_in().await;
+            assert!(
+                body.contains(
+                    "pcm.evo_terminus {\n    type hw\n    card \"I82801AAICH\"\n    device 0"
+                ),
+                "the terminus is the host's card: {body}"
+            );
+            assert!(
+                body.contains(
+                    "ctl.evo {\n    type hw\n    card \"I82801AAICH\""
+                ),
+                "the control surface binds to the host's card: {body}"
+            );
+            if body.contains("softvol") {
+                assert!(
+                    body.contains("control.card \"I82801AAICH\""),
+                    "the software volume binds to the host's card: {body}"
+                );
+            }
+            assert!(
+                !body.contains("\"DAC\""),
+                "the reference card must not appear on a host without it: {body}"
+            );
+        }
+    }
+
+    /// The reference Pi names `DAC` in its own `asound.conf`, so the
+    /// drop-in it renders is byte-for-byte what it rendered before.
+    #[tokio::test]
+    async fn a_host_whose_baseline_is_dac_renders_what_it_always_did() {
+        let rig = OutputRig::new().await;
+        write_baseline(&rig, "DAC");
+        let outcome = rig.plugin.drop_in_renderer().render_and_write().await;
+        assert!(outcome.write_ok());
+        assert_eq!(
+            rig.drop_in().await,
+            options_render::render_drop_in(&OptionsSettings::default())
+        );
+        assert!(rig.drop_in().await.contains("card \"DAC\""));
+    }
+
+    /// The baseline fills only an empty setting: an operator who
+    /// chose a device keeps it.
+    #[tokio::test]
+    async fn an_operators_device_wins_over_the_asound_conf_card() {
+        let rig = OutputRig::new()
+            .await
+            .with_options(OptionsSettings {
+                output_device: Some("hw:CARD=USBDAC,DEV=0".to_string()),
+                ..Default::default()
+            })
+            .await;
+        write_baseline(&rig, "I82801AAICH");
+        let outcome = rig.plugin.drop_in_renderer().render_and_write().await;
+        assert!(outcome.write_ok());
+        let body = rig.drop_in().await;
+        assert!(body.contains("card \"USBDAC\""), "{body}");
+        assert!(!body.contains("I82801AAICH"), "{body}");
+    }
+
+    /// When `asound.conf` cannot say (missing, or no card in it) the
+    /// reference card is the last resort, as it always was.
+    #[tokio::test]
+    async fn an_asound_conf_that_names_no_card_leaves_the_reference_default() {
+        let rig = OutputRig::new().await;
+        // The rig's asound.conf was never written.
+        assert!(!rig.plugin.asound_conf_path.exists());
+        assert_eq!(
+            rig.plugin.follow_device().await,
+            options_render::DEFAULT_OUTPUT_DEVICE
+        );
+        let outcome = rig.plugin.drop_in_renderer().render_and_write().await;
+        assert!(outcome.write_ok());
+        assert!(rig.drop_in().await.contains("card \"DAC\""));
+        // The unrendered template names nothing either.
+        std::fs::write(
+            &rig.plugin.asound_conf_path,
+            include_str!("../../../dist/alsa/asound.conf"),
+        )
+        .unwrap();
+        assert_eq!(
+            rig.plugin.follow_device().await,
+            options_render::DEFAULT_OUTPUT_DEVICE
+        );
+    }
+
+    /// The chain follows the same card everywhere the empty setting
+    /// is read: the device the output verbs resolve, and so the zone
+    /// EQ claim (one function), and the card the chain's hardware
+    /// mixer is on. On a host whose card is not `DAC`, the follow
+    /// device used to resolve to no output at all.
+    #[tokio::test]
+    async fn the_follow_device_and_the_global_mixer_are_the_asound_conf_card() {
+        let rig = OutputRig::new().await;
+        write_baseline(&rig, "I82801AAICH");
+        *rig.plugin.cached_outputs.write().await = vec![
+            seeded_output(0, "I82801AAICH", Some("Master")),
+            seeded_output(1, "HDMI", Some("PCM")),
+        ];
+        let follow = rig.plugin.follow_device().await;
+        assert_eq!(follow, "hw:CARD=I82801AAICH,DEV=0");
+        let outputs = rig.plugin.cached_outputs.read().await.clone();
+        assert_eq!(
+            rig.plugin
+                .outputs
+                .read()
+                .await
+                .terminus(&outputs, &follow)
+                .as_deref(),
+            Some("hw:0,0"),
+            "the chain's terminus is the host's own output"
+        );
+
+        // The chain's hardware mixer is on that card, so a per-output
+        // volume on it would move the global volume: refused.
+        *rig.plugin.last_options.write().await = Some(LastOptions {
+            settings: OptionsSettings {
+                mixer_type: Some(options_render::MixerType::Hardware),
+                mixer_control: Some("Master".to_string()),
+                ..Default::default()
+            },
+            subject_canonical_id: "options-1".to_string(),
+        });
+        let err = rig
+            .call(
+                "delivery.set_output_volume",
+                json!({ "v": 1, "output_id": "hw:0,0", "volume": 50 }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("global volume"), "{err}");
+        assert!(rig.mixer.calls.lock().unwrap().is_empty());
     }
 
     /// The DAC as `.24` lists it: id `DAC`, long name `I-Sabre Q2M

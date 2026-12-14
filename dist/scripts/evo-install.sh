@@ -1638,6 +1638,51 @@ mpd_journal_defects() {
         || true
 }
 
+# The steward's journal lines that fail an install: every line with
+# the word fail, failed or failure, plus the one line that says a
+# retried job gave up without using that word.
+#
+# Two lines of the artwork hash pass (playback.mpd, artwork_hash.rs)
+# are the reason this is a function and not an inline grep:
+#
+#   WARN artwork hash pass abandoned: the local art tier did not
+#        answer; will retry attempt=0 failed=5
+#   WARN artwork hash pass gave up after its retries; rows without
+#        a hash fall back to artwork_url until the next scan
+#
+# The first is the notice of an attempt that the plugin retries on
+# its own (15 s, 60 s, 180 s). At a plugin load the art tier is
+# often not up yet, so it appears once per steward start on a
+# healthy box; its `failed=<n>` is a structured field, not a defect.
+# Counting it failed the first install of v0.1.13.6 on a box that was
+# serving. The second is the verdict: every retry was used and the
+# pass did not settle. It carries no `fail` word, so the word match
+# alone never saw it.
+#
+# So: the retry notice, matched by its whole message so that no other
+# line with `failed=` in it can hide behind it, is the one line taken
+# out; the give-up line is named and counted. Nothing else is
+# subtracted. `mpd listallinfo failed` and every other line that says
+# failed keep failing the install, as before.
+#
+# Residual, stated rather than hidden: the give-up line is written
+# about 255 s after the first attempt, and the post-condition reads a
+# 60 s window. A live install sees the give-up line only if the
+# window is wider than that; this function counts it whenever it is
+# given it.
+#
+# Extracted so the test suite evaluates THIS function rather than a
+# copy of the predicate — dist/scripts/tests/installer-journal-scan.test.sh
+# pulls it out of this shipped file.
+steward_journal_defects() {
+    grep -iE \
+        -e 'fail(ed|ure)?\b' \
+        -e 'artwork hash pass gave up after its retries' \
+        | grep -vF \
+            -e 'artwork hash pass abandoned: the local art tier did not answer; will retry' \
+        || true
+}
+
 # Names of the plugins the extracted bundle ships, as
 # count_expected_plugins_from_stage counts them.
 expected_plugin_names_from_stage() {
@@ -1791,11 +1836,33 @@ verify_post_condition() {
     NOT_DECLARED="unmeasured"
     read_catalogue_source
 
+    verify_pcm_playback
+    verify_smb_netbios_matches_hostname
+    verify_lan_discovery_daemons_up
+    verify_storage_usb_provisioning
+    verify_operator_surface
+}
+
+# The steward and mpd journals, read once, after every other check.
+#
+# This is the last check before the verdict, in every mode: it runs
+# after verify_post_condition and after the music-library comparison,
+# and before the evidence, the count on screen and the banner. The
+# steward keeps writing for some seconds after it has admitted its
+# plugins (a plugin's first discovery sweep logs when its own deadline
+# ends), and the checks above take seconds of their own. A read taken
+# straight after admission cannot see a line written in that gap, and
+# the install then printed a count the journal already contradicted.
+# Same predicates, same 60-second lookback; nothing here waits.
+verify_steward_journal() {
     # Two journals, two owners.
     #
-    # evo: any line matching fail(ed|ure)? is an install failure.
-    # The steward is ours; it does not log that word in normal
-    # operation, so the strict scan is honest there.
+    # evo: any line matching fail(ed|ure)? is an install failure,
+    # and so is the artwork pass's give-up line. The steward is
+    # ours; it does not log that word in normal operation, so the
+    # strict scan is honest there. The one exception is the artwork
+    # pass's own retry notice, which carries a `failed=<n>` field
+    # and is not a defect; steward_journal_defects says why.
     #
     # mpd: NOT the same rule. mpd is a third-party daemon whose
     # normal first boot says `fail` about things that are not
@@ -1805,11 +1872,12 @@ verify_post_condition() {
     # and where it was read from.
     #
     # Whether audio opened is NOT decided here. That fact has one
-    # owner — verify_pcm_playback, below — which records it as
+    # owner — verify_pcm_playback — which records it as
     # evidence and does not fail the install, because the
     # listening device is chosen in Settings -> System -> Audio.
     local fail_evo fail_mpd
-    fail_evo=$(journalctl -u evo --since "60 seconds ago" --no-pager 2>/dev/null | grep -iE 'fail(ed|ure)?\b' || true)
+    fail_evo=$(journalctl -u evo --since "60 seconds ago" --no-pager 2>/dev/null \
+        | steward_journal_defects)
     fail_mpd=$(journalctl -u mpd --since "60 seconds ago" --no-pager 2>/dev/null \
         | mpd_journal_defects)
     JOURNAL_FAIL_HITS="${fail_evo}"
@@ -1821,12 +1889,6 @@ verify_post_condition() {
     else
         JOURNAL_FAIL_COUNT=0
     fi
-
-    verify_pcm_playback
-    verify_smb_netbios_matches_hostname
-    verify_lan_discovery_daemons_up
-    verify_storage_usb_provisioning
-    verify_operator_surface
 }
 
 # Glass and browser session. The install is not complete if
@@ -2311,6 +2373,9 @@ case "${MODE}" in
         echo "[7/7] verify music library byte-equal ..." ; verify_music_hashes_preserved
         ;;
 esac
+
+# Last check before the verdict: see verify_steward_journal.
+verify_steward_journal
 
 echo ""
 echo "  service:               ${ACTIVE_STATE}"
