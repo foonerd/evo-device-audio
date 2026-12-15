@@ -18,7 +18,7 @@
 #
 # Evidence shape at dist/release/evidence/<version>/<arch>/<primitive>.toml:
 #   schema_version = 1
-#   primitive = "p1_full_initial_setup" | "p2_..." | "p3_..." | "p4_..."
+#   primitive = "p1_full_initial_setup" | "p2_..." | "p2k_..." | "p3_..." | "p4_..."
 #   architecture = "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu"
 #   ran_at_utc = "<ISO8601>"
 #   [post_condition]
@@ -112,6 +112,7 @@ fi
 readonly PRIMITIVES=(
     "p1_full_initial_setup"
     "p2_full_wipe_and_reinstall"
+    "p2k_full_reinstall_keeping_music"
     "p3_config_wipe_preserving_music"
     "p4_user_data_full_vacuum"
 )
@@ -296,6 +297,31 @@ check_evidence() {
             # directive (preserve music library across full wipe).
             if [[ "${mh_preserved}" != "true" ]]; then
                 echo "  POST-COND FAIL: ${file} — music_library_hash_preserved = ${mh_preserved} on p2 (want true)" >&2
+                FAILURES=$((FAILURES + 1))
+                return 5
+            fi
+            ;;
+        p2k_full_reinstall_keeping_music)
+            # Reinstall that keeps the library: the library was hashed
+            # before the move aside and again after the move back, the
+            # two hashes are present and equal, and the record says the
+            # run was a keep run. A missing hash is a refusal.
+            local mh_pre mh_post keep_music
+            mh_pre="$(toml_get "${file}" "music_library_hash_pre" "post_condition")"
+            mh_post="$(toml_get "${file}" "music_library_hash_post" "post_condition")"
+            keep_music="$(toml_get "${file}" "keep_music")"
+            if [[ "${keep_music}" != "true" ]]; then
+                echo "  POST-COND FAIL: ${file} — keep_music = ${keep_music:-<absent>} on p2k (want true)" >&2
+                FAILURES=$((FAILURES + 1))
+                return 5
+            fi
+            if [[ "${mh_preserved}" != "true" || "${mh_changed}" != "false" ]]; then
+                echo "  POST-COND FAIL: ${file} — music_library_hash_preserved = ${mh_preserved:-<absent>}, music_library_hash_changed = ${mh_changed:-<absent>} on p2k (want true, false)" >&2
+                FAILURES=$((FAILURES + 1))
+                return 5
+            fi
+            if [[ -z "${mh_pre}" || "${mh_pre}" == "no_music_library" || "${mh_pre}" != "${mh_post}" ]]; then
+                echo "  POST-COND FAIL: ${file} — music_library_hash_pre = ${mh_pre:-<absent>}, music_library_hash_post = ${mh_post:-<absent>} on p2k (want present and equal)" >&2
                 FAILURES=$((FAILURES + 1))
                 return 5
             fi

@@ -71,7 +71,7 @@ From your ordinary user account, run:
 curl -fsSL https://raw.githubusercontent.com/foonerd/evo-device-audio/main/dist/scripts/evo-install.sh | sudo bash
 ```
 
-The installer downloads the signed bundle from the artefacts repo's **GitHub Release** (not from a git path). Default is `https://github.com/foonerd/evo-device-audio-artefacts/releases/latest/download`. The tarball is larger than GitHub's 100 MB git limit, so it is not stored as a blob on `main`. Pin a cut with `EVO_BUNDLE_URL_BASE=https://github.com/foonerd/evo-device-audio-artefacts/releases/download/<tag>` and `EVO_BUNDLE_VERSION=0.1.13`.
+The installer downloads the signed bundle from the artefacts repo's **GitHub Release** (not from a git path). Default is `https://github.com/foonerd/evo-device-audio-artefacts/releases/download/v0.1.13.8`, the release of the cut this installer belongs to; the Latest pointer is not used. The tarball is larger than GitHub's 100 MB git limit, so it is not stored as a blob on `main`. Pin a cut with `EVO_BUNDLE_URL_BASE=https://github.com/foonerd/evo-device-audio-artefacts/releases/download/<tag>` and `EVO_BUNDLE_VERSION=0.1.13`.
 
 The installer:
 
@@ -115,9 +115,20 @@ If a device is already installed and you want to start over:
 | Mode | Command | What it does |
 |---|---|---|
 | `install` (default) | `curl -fsSL <URL> \| sudo bash` | First-time install. Refuses if already installed. |
-| `reinstall` | `curl -fsSL <URL> \| sudo bash -s -- --mode=reinstall` | Full wipe and re-install. **Deletes everything, including the music library at `/var/lib/evo/music`.** The host returns to its pre-evo state. To start over and keep your music, use `wipe-config`. |
+| `reinstall` | `curl -fsSL <URL> \| sudo bash -s -- --mode=reinstall` | Full wipe and re-install. **Deletes everything, including the music library at `/var/lib/evo/music`.** The host returns to its pre-evo state. To start over and keep your music, use `reinstall --keep-music` or `wipe-config`. |
+| `reinstall --keep-music` | `curl -fsSL <URL> \| sudo bash -s -- --mode=reinstall --keep-music` | Returns the host to vanilla Debian, upgrades it, installs, and puts the music library at `/var/lib/evo/music` back byte-for-byte. Settings, credentials, pairing, household, queue and play history are not kept. |
 | `wipe-config` | `curl -fsSL <URL> \| sudo bash -s -- --mode=wipe-config` | Wipes binaries and config only. Keeps the music library untouched. |
 | `wipe-user-data` | `curl -fsSL <URL> \| sudo bash -s -- --mode=wipe-user-data` | Vacuums operator-generated state (queues, saved playlists, favourites). |
+
+`reinstall --keep-music` runs these steps, in this order:
+
+1. Fetches and verifies the bundle, runs `apt-get update` and `apt-get upgrade`, and fetches the packaged copy of every modified configuration file of every installed package. The configuration of `sudo`, `openssh-server`, `ifupdown` and `dhcpcd-base`, the boot loader files, `/boot` and the hostname are not reset. Nothing is removed until all of this has succeeded.
+2. Stops the service, unmounts everything under `/var/lib/evo`, hashes `/var/lib/evo/music` (the local filesystem; USB and network mounts are not part of it) and moves that directory to `/var/lib/evo-music-aside` by rename. Nothing is copied.
+3. Removes `/opt/evo`, `/etc/evo`, `/var/lib/evo`, the Evo service units, sudoers entries and audio configuration, and puts the packaged configuration files back.
+4. Installs, as `install` does.
+5. Moves the library back and hashes it again. The run fails (exit 5) unless the two hashes are identical.
+
+A bundle that cannot be fetched, verified or shown complete is refused before anything on the host is changed. The command refuses to start when `/var/lib/evo/music` is missing, is a symlink, is a mountpoint, or is on a different filesystem from `/var/lib`. If a run stops while the library is set aside, the library stays at `/var/lib/evo-music-aside/tree` and the message says so; run the same command again to put it back. `--keep-music` is accepted only with `--mode=reinstall`.
 
 Replace `<URL>` with:
 

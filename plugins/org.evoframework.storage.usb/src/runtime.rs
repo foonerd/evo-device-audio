@@ -4623,7 +4623,7 @@ mod tests {
     async fn a_stick_attached_at_start_gets_its_id_as_soon_as_the_steward_is_wired(
     ) {
         // Fresh start with the drive already in. The reconcile task's
-        // first pass is plugin load, before the steward wires the
+        // initial run happens at plugin load, before the steward wires the
         // dispatcher: the mount succeeds and `library.add_source` is
         // refused as not ready. Wiring then happens within the same
         // start; the source must be registered, with its id, by the

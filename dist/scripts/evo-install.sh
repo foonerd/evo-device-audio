@@ -30,6 +30,31 @@
 #       --mode=install. Use when the operator wants a
 #       guaranteed clean reset.
 #
+#   --mode=reinstall --keep-music
+#       Vanilla Debian, upgrade, install, and the music library
+#       put back, in the one command. Steps, in order:
+#         1. fetch and verify the bundle; apt-get update and
+#            upgrade; fetch the packaged copy of every modified
+#            configuration file of every installed package except
+#            sudo, openssh-server, ifupdown and dhcpcd-base, and
+#            except the boot loader files, /boot and the hostname.
+#            Nothing is removed or moved yet, so an unreachable
+#            network leaves the host as it was.
+#         2. stop the steward, unmount everything under
+#            /var/lib/evo, hash /var/lib/evo/music (the local
+#            filesystem), and move that tree aside by rename.
+#         3. remove /opt/evo, /etc/evo, the evo sudoers, units
+#            and drop-ins, the evo ALSA and MPD additions and
+#            /var/lib/evo; put the packaged configuration back.
+#         4. run the install flow of --mode=install, including
+#            the boot piece.
+#         5. put the music library back and fail the run (exit
+#            5) unless its hash is byte-equal to step 2's.
+#       Settings, credentials, pairing, household, queue and
+#       play history are not put back. A run that stops after
+#       step 2 leaves the library under /var/lib/evo-music-aside;
+#       the same command, run again, puts it back first.
+#
 #   --mode=wipe-config
 #       Wipe binaries + config + runtime state. PRESERVE the
 #       music library. Re-fetches the bundle and re-applies
@@ -63,9 +88,14 @@
 #   curl -fsSL <URL>/install -o evo-install.sh
 #   sudo bash evo-install.sh --mode=install
 #   sudo bash evo-install.sh --mode=reinstall
+#   sudo bash evo-install.sh --mode=reinstall --keep-music
 #   sudo bash evo-install.sh --mode=wipe-config
 #   sudo bash evo-install.sh --mode=wipe-user-data
 #   sudo bash evo-install.sh --piece evo-ui-shell --version 0.1.13
+#
+# Flags:
+#   --keep-music   With --mode=reinstall only: keep the music
+#                  library (see above). Refused with any other mode.
 #
 # Env tunables (apply across modes):
 #   EVO_BUNDLE_URL_BASE         Channel-base URL.
@@ -113,13 +143,13 @@ MCowBQYDK2VwAyEAvJqIhluihUhLY435rJZnIjskDS9affTKSDUIYVIjVE0=
 EVO_BUNDLE_TRUST_ROOT_PEM="${EVO_BUNDLE_TRUST_ROOT_PEM:-${EVO_BUNDLE_TRUST_ROOT_PEM_DEFAULT}}"
 
 # -------- Defaults --------
-# Default URL is the artefacts GitHub Release Latest asset.
-# The first-boot tarball is ~110 MB; it is not a git blob
-# (GitHub rejects files over 100 MB). Pin a cut with
-# EVO_BUNDLE_URL_BASE=.../releases/download/<tag>.
+# Default URL is the artefacts GitHub Release of the cut this script
+# belongs to, not the Latest pointer. The first-boot tarball is
+# ~110 MB; it is not a git blob (GitHub rejects files over 100 MB).
+# Pin another cut with EVO_BUNDLE_URL_BASE=.../releases/download/<tag>.
 # Override to point at a developer-side HTTP server during
 # release-cut preparation.
-EVO_BUNDLE_URL_BASE="${EVO_BUNDLE_URL_BASE:-https://github.com/foonerd/evo-device-audio-artefacts/releases/latest/download}"
+EVO_BUNDLE_URL_BASE="${EVO_BUNDLE_URL_BASE:-https://github.com/foonerd/evo-device-audio-artefacts/releases/download/v0.1.13.8}"
 EVO_BUNDLE_VERSION="${EVO_BUNDLE_VERSION:-0.1.13}"
 EVO_INSTALL_MUSIC_LIBRARY="${EVO_INSTALL_MUSIC_LIBRARY:-1}"
 EVO_INSTALL_EVIDENCE_OUT="${EVO_INSTALL_EVIDENCE_OUT:-}"
@@ -127,6 +157,14 @@ EVO_ACCEPTANCE_SIGNING_KEY="${EVO_ACCEPTANCE_SIGNING_KEY:-}"
 
 # -------- Argument parsing --------
 MODE="install"
+KEEP_MUSIC=0
+# Where --keep-music sets the library aside: a fixed path outside
+# /var/lib/evo (which the wipe removes), never taken from the
+# environment.
+KEEP_MUSIC_DIR="/var/lib/evo/music"
+KEEP_MUSIC_ASIDE="/var/lib/evo-music-aside"
+KEEP_MUSIC_IS_ASIDE=0
+KEEP_MUSIC_RECORD_LEFT=0
 PIECE=""
 PIECE_VERSION=""
 # Flags relayed to bootstrap.sh's placement primitive. evo-
@@ -143,7 +181,8 @@ MULTIROOM_ALSA_PCM=""
 MULTIROOM_GROUP_MEMBERS=""
 MULTIROOM_GROUP_MEMBER_ADDRESSES=""
 print_usage() {
-    sed -n '2,90p' "$0" >&2
+    # The whole header comment: from line 2 to the line before `set -e`.
+    sed -n '2,/^set -euo pipefail/{/^set -euo pipefail/!p}' "$0" >&2
 }
 
 while [[ $# -gt 0 ]]; do
@@ -159,6 +198,10 @@ while [[ $# -gt 0 ]]; do
             fi
             MODE="$2"
             shift 2
+            ;;
+        --keep-music)
+            KEEP_MUSIC=1
+            shift
             ;;
         --piece)
             PIECE="$2"; shift 2 ;;
@@ -225,10 +268,18 @@ case "${MODE}" in
         ;;
 esac
 
+# --keep-music belongs to the reinstall alone. Every other mode is
+# refused here, before any check of the host.
+if [[ "${KEEP_MUSIC}" == "1" && "${MODE}" != "reinstall" ]]; then
+    echo "FAIL: --keep-music is valid only with --mode=reinstall (got --mode=${MODE})" >&2
+    exit 1
+fi
+
 PRIMITIVE_ID=""
 case "${MODE}" in
     install)         PRIMITIVE_ID="p1_full_initial_setup" ;;
-    reinstall)       PRIMITIVE_ID="p2_full_wipe_and_reinstall" ;;
+    reinstall)       PRIMITIVE_ID="p2_full_wipe_and_reinstall"
+                     if [[ "${KEEP_MUSIC}" == "1" ]]; then PRIMITIVE_ID="p2k_full_reinstall_keeping_music"; fi ;;
     wipe-config)     PRIMITIVE_ID="p3_config_wipe_preserving_music" ;;
     wipe-user-data)  PRIMITIVE_ID="p4_user_data_full_vacuum" ;;
 esac
@@ -355,13 +406,16 @@ START_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 echo "=== evo-install.sh ==="
 echo "Mode:          ${MODE} (${PRIMITIVE_ID})"
+if [[ "${KEEP_MUSIC}" == "1" ]]; then
+    echo "Keep music:    yes (${KEEP_MUSIC_DIR} is set aside and put back)"
+fi
 echo "Architecture:  ${ARCH}"
 echo "Bundle URL:    ${BUNDLE_URL}"
 echo "Service user:  ${SERVICE_USER}"
 echo "Music library: $([[ ${EVO_INSTALL_MUSIC_LIBRARY} != 0 ]] && echo create-or-preserve || echo skip)"
 echo ""
 
-# -------- Pre-flight: defensive housekeeping --------
+# -------- Defensive housekeeping (after the bundle is verified) --------
 #
 # Any daemon whose config gets rewritten by bootstrap.sh must be
 # stopped BEFORE we touch its config, and any prior evo-include
@@ -379,54 +433,62 @@ echo ""
 # up before bootstrap.sh recreates /etc/evo/mpd.conf and dies on
 # the missing include target. Stop + strip up front so the flow
 # is idempotent against any prior-evo residue.
-echo "[pre-flight] housekeeping (stop mpd + strip prior evo residue) ..."
-# Only mpd is stopped here. mpd is the sole daemon whose config
-# bootstrap.sh mutates in a way that requires a running instance
-# to be reloaded (the include line for /etc/evo/mpd.conf is
-# consulted on every mpd start; a live instance holding a stale
-# view of an already-rewritten /etc/mpd.conf plus a not-yet-written
-# /etc/evo/mpd.conf is the concrete race we saw in the field).
-# smbd / nmbd / avahi-daemon do NOT need stopping here: the parity
-# gate in Step 3 enables+starts them if plugin declarations require
-# them, and stopping them defensively would leave them inactive
-# when parity doesn't fire (e.g. if the plugin declaration path is
-# a no-op on this run).
-if command -v systemctl >/dev/null 2>&1; then
-    if systemctl is-active --quiet mpd.service 2>/dev/null; then
-        systemctl stop mpd.service >/dev/null 2>&1 || true
-        echo "  stopped mpd.service"
+#
+# This runs only after the bundle has been fetched, extracted and
+# shown complete (extract_bundle). It changes the host: it stops mpd
+# and removes the evo config it finds. A refusal before that point
+# (an unreachable bundle, a bad signature, an incomplete bundle) must
+# leave the host as it was, so nothing here may run earlier.
+preflight_housekeeping() {
+    echo "[pre-flight] housekeeping (stop mpd + strip prior evo residue) ..."
+    # Only mpd is stopped here. mpd is the sole daemon whose config
+    # bootstrap.sh mutates in a way that requires a running instance
+    # to be reloaded (the include line for /etc/evo/mpd.conf is
+    # consulted on every mpd start; a live instance holding a stale
+    # view of an already-rewritten /etc/mpd.conf plus a not-yet-written
+    # /etc/evo/mpd.conf is the concrete race we saw in the field).
+    # smbd / nmbd / avahi-daemon do NOT need stopping here: the parity
+    # gate in Step 3 enables+starts them if plugin declarations require
+    # them, and stopping them defensively would leave them inactive
+    # when parity doesn't fire (e.g. if the plugin declaration path is
+    # a no-op on this run).
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-active --quiet mpd.service 2>/dev/null; then
+            systemctl stop mpd.service >/dev/null 2>&1 || true
+            echo "  stopped mpd.service"
+        fi
     fi
-fi
-if [[ -f /etc/mpd.conf ]] \
-    && grep -q '^# >>> evo-device-audio (bootstrap.sh) — DO NOT EDIT >>>$' /etc/mpd.conf 2>/dev/null; then
-    sed -i '/^# >>> evo-device-audio (bootstrap.sh) — DO NOT EDIT >>>$/,/^# <<< evo-device-audio (bootstrap.sh) — DO NOT EDIT <<<$/d' /etc/mpd.conf
-    echo "  stripped prior evo-include block from /etc/mpd.conf"
-fi
-# /etc/asound.conf: if the shipped file is the evo one (identified by
-# the first-line header bootstrap.sh writes), remove it plus the
-# whole /etc/asound.d/ tree. bootstrap.sh Step 6 restores both
-# cleanly. A partial /etc/asound.d/ (e.g. evo-options.conf wiped by
-# external cleanup but zz-evo-*.conf still present) makes
-# /etc/asound.conf's include lines refer to missing files, which
-# breaks `aplay -l` and blocks the DAC-detection step.
-if [[ -f /etc/asound.conf ]] \
-    && head -1 /etc/asound.conf 2>/dev/null | grep -q 'Modular ALSA pipeline definition for evo-device-audio'; then
-    rm -f /etc/asound.conf
-    echo "  removed prior evo /etc/asound.conf (bootstrap will restore)"
-fi
-if [[ -d /etc/asound.d ]]; then
-    _removed_asound_d=0
-    for _f in /etc/asound.d/*evo*.conf; do
-        [[ -e "$_f" ]] || continue
-        rm -f "$_f"
-        _removed_asound_d=$((_removed_asound_d + 1))
-    done
-    if (( _removed_asound_d > 0 )); then
-        echo "  removed ${_removed_asound_d} prior evo /etc/asound.d/ drop-in(s)"
+    if [[ -f /etc/mpd.conf ]] \
+        && grep -q '^# >>> evo-device-audio (bootstrap.sh) — DO NOT EDIT >>>$' /etc/mpd.conf 2>/dev/null; then
+        sed -i '/^# >>> evo-device-audio (bootstrap.sh) — DO NOT EDIT >>>$/,/^# <<< evo-device-audio (bootstrap.sh) — DO NOT EDIT <<<$/d' /etc/mpd.conf
+        echo "  stripped prior evo-include block from /etc/mpd.conf"
     fi
-    unset _f _removed_asound_d
-fi
-echo ""
+    # /etc/asound.conf: if the shipped file is the evo one (identified by
+    # the first-line header bootstrap.sh writes), remove it plus the
+    # whole /etc/asound.d/ tree. bootstrap.sh Step 6 restores both
+    # cleanly. A partial /etc/asound.d/ (e.g. evo-options.conf wiped by
+    # external cleanup but zz-evo-*.conf still present) makes
+    # /etc/asound.conf's include lines refer to missing files, which
+    # breaks `aplay -l` and blocks the DAC-detection step.
+    if [[ -f /etc/asound.conf ]] \
+        && head -1 /etc/asound.conf 2>/dev/null | grep -q 'Modular ALSA pipeline definition for evo-device-audio'; then
+        rm -f /etc/asound.conf
+        echo "  removed prior evo /etc/asound.conf (bootstrap will restore)"
+    fi
+    if [[ -d /etc/asound.d ]]; then
+        local _f _removed_asound_d=0
+        for _f in /etc/asound.d/*evo*.conf; do
+            [[ -e "$_f" ]] || continue
+            rm -f "$_f"
+            _removed_asound_d=$((_removed_asound_d + 1))
+        done
+        if (( _removed_asound_d > 0 )); then
+            echo "  removed ${_removed_asound_d} prior evo /etc/asound.d/ drop-in(s)"
+        fi
+        unset _f _removed_asound_d
+    fi
+    echo ""
+}
 
 # -------- Pre-flight: install system packages --------
 #
@@ -738,7 +800,7 @@ init_work_dir() {
     WORK_DIR="$(mktemp -d -t evo-install.XXXXXX)"
     STAGE_DIR="${WORK_DIR}/stage"
     mkdir -p "${STAGE_DIR}"
-    trap 'rm -rf "${WORK_DIR}"' EXIT
+    trap installer_exit EXIT
 }
 
 # -------- Fetch + verify the bundle --------
@@ -843,6 +905,447 @@ snapshot_music_hashes() {
     else
         echo "no_music_library"
     fi
+}
+
+# -------- Reinstall that keeps the music (--keep-music) --------
+# The library is moved aside by rename on its own filesystem (nothing
+# is copied), the machine is returned to vanilla and reinstalled, and
+# the library is moved back. The hash taken before the move must equal
+# the hash taken after the move back, or the run fails. The constants
+# are declared with the arguments above.
+
+# A recorded hash is usable when it names a hashed library. An empty
+# value and the no-library marker are not a hash.
+keep_music_hash_usable() {
+    local hash="${1:-}"
+    [[ -n "${hash}" && "${hash}" != "no_music_library" ]]
+}
+
+# 0 only when the hash before the move is usable and the hash after the
+# move back is identical to it. A missing hash on either side fails.
+keep_music_hash_ok() {
+    local pre="${1:-}" post="${2:-}"
+    keep_music_hash_usable "${pre}" || return 1
+    keep_music_hash_usable "${post}" || return 1
+    [[ "${pre}" == "${post}" ]]
+}
+
+# Prints fresh | resume | conflict.
+#   resume   a library is already set aside (an earlier run stopped
+#            before putting it back) and the live music dir holds no
+#            files: this run puts the saved library back.
+#   conflict the saved library and the live music dir both hold files,
+#            or the saved library has no hash record: refuse.
+#   fresh    nothing is set aside. A hash record left without a saved
+#            library (a run that stopped before the move, or after the
+#            move back) is fresh only while the live library still
+#            matches that record; otherwise it is a conflict.
+keep_music_aside_state() {
+    local music="$1" aside="$2" live
+    if [[ -e "${aside}/tree" ]]; then
+        if [[ ! -s "${aside}/pre-hash" ]]; then
+            echo conflict
+            return 0
+        fi
+        live="$(find "${music}" -xdev -type f -print -quit 2>/dev/null || true)"
+        if [[ -z "${live}" ]]; then
+            echo resume
+        else
+            echo conflict
+        fi
+        return 0
+    fi
+    if [[ -s "${aside}/pre-hash" ]]; then
+        if [[ "$(snapshot_music_hashes "${music}" 2>/dev/null)" == "$(<"${aside}/pre-hash")" ]]; then
+            echo fresh
+        else
+            echo conflict
+        fi
+        return 0
+    fi
+    echo fresh
+}
+
+# The library must be renameable onto the aside parent's filesystem and
+# must not be, or sit under, a mount of its own.
+keep_music_preflight_fresh() {
+    local music="$1" aside="$2" state parent
+    state="$(dirname "${music}")"
+    parent="$(dirname "${aside}")"
+    if [[ -L "${music}" ]]; then
+        echo "FAIL: ${music} is a symlink; --keep-music keeps a library that lives there, not one it points to" >&2
+        return 1
+    fi
+    if [[ ! -d "${music}" ]]; then
+        echo "FAIL: no music library at ${music}; there is nothing to keep (use --mode=reinstall)" >&2
+        return 1
+    fi
+    if mountpoint -q -- "${state}" || mountpoint -q -- "${music}"; then
+        echo "FAIL: ${state} or ${music} is a mountpoint; a mount cannot be renamed aside" >&2
+        return 1
+    fi
+    if [[ ! -d "${parent}" ]]; then
+        echo "FAIL: ${parent} does not exist; the library cannot be set aside" >&2
+        return 1
+    fi
+    if [[ "$(stat -c %d -- "${music}")" != "$(stat -c %d -- "${parent}")" ]]; then
+        echo "FAIL: ${music} and ${parent} are on different filesystems; the library would be copied, not renamed" >&2
+        return 1
+    fi
+    return 0
+}
+
+# 0 when nothing at or under the path is mounted.
+keep_music_no_mounts_under() {
+    local path="$1" left
+    left="$(findmnt -rno TARGET | awk -v p="${path}" '$0 == p || index($0, p "/") == 1' || true)"
+    if [[ -n "${left}" ]]; then
+        printf '%s\n' "${left}" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Record the hash, then rename the tree aside. The record is written
+# first and renamed into place, so a tree never sits aside without one.
+keep_music_set_aside() {
+    local music="$1" aside="$2" pre="$3"
+    keep_music_hash_usable "${pre}" || return 1
+    [[ ! -e "${aside}/tree" ]] || return 1
+    install -d -m 0700 "${aside}"
+    printf '%s\n' "${pre}" > "${aside}/pre-hash.tmp"
+    mv -f -- "${aside}/pre-hash.tmp" "${aside}/pre-hash"
+    mv -T -- "${music}" "${aside}/tree"
+    [[ ! -e "${music}" && -d "${aside}/tree" ]]
+}
+
+# Move what is under SRC into DST without overwriting anything. A file
+# that exists on both sides, or a mount where a saved directory was
+# that would have to receive files, is a failure. Never writes into a
+# mount. Removes SRC directories it empties, and a saved directory that
+# holds only empty directories where a mount now is (the old mountpoint).
+keep_music_merge() {
+    local src="$1" dst="$2" entry name rc=0
+    while IFS= read -r -d '' entry; do
+        name="${entry##*/}"
+        if [[ ! -e "${dst}/${name}" && ! -L "${dst}/${name}" ]]; then
+            mv -T -- "${entry}" "${dst}/${name}" || rc=1
+        elif [[ -d "${entry}" && ! -L "${entry}" && -d "${dst}/${name}" && ! -L "${dst}/${name}" ]]; then
+            if mountpoint -q -- "${dst}/${name}"; then
+                if [[ -n "$(find "${entry}" -mindepth 1 ! -type d -print -quit 2>/dev/null)" ]]; then
+                    echo "FAIL: ${dst}/${name} is a mount; the saved ${name}/ holds files and is left in place" >&2
+                    rc=1
+                else
+                    # Only empty directories were saved here: the old
+                    # mountpoint. Remove them; never a file.
+                    find "${entry}" -depth -type d -empty -delete 2>/dev/null || rc=1
+                fi
+            else
+                keep_music_merge "${entry}" "${dst}/${name}" || rc=1
+            fi
+        else
+            echo "FAIL: ${dst}/${name} already exists; the saved copy is left in place" >&2
+            rc=1
+        fi
+    done < <(find "${src}" -mindepth 1 -maxdepth 1 -print0)
+    rmdir -- "${src}" 2>/dev/null || true
+    return "${rc}"
+}
+
+keep_music_restore() {
+    local music="$1" aside="$2"
+    if [[ ! -d "${aside}/tree" ]]; then
+        echo "FAIL: no set-aside library at ${aside}/tree" >&2
+        return 1
+    fi
+    if [[ ! -e "${music}" && ! -L "${music}" ]]; then
+        install -d -m 0755 "$(dirname "${music}")"
+        mv -T -- "${aside}/tree" "${music}"
+        return
+    fi
+    keep_music_merge "${aside}/tree" "${music}"
+}
+
+# Removes the aside record. Refuses while any saved file remains (rmdir
+# on a non-empty tree fails); there is no recursive delete here.
+keep_music_clear_aside() {
+    local aside="$1"
+    if [[ -e "${aside}/tree" ]]; then
+        rmdir -- "${aside}/tree" || return 1
+    fi
+    rm -f -- "${aside}/pre-hash" "${aside}/pre-hash.tmp"
+    rmdir -- "${aside}" 2>/dev/null || true
+}
+
+# Hash the library, then set it aside. Returns 1, with nothing moved,
+# when no usable hash could be taken; 2 when the move failed.
+keep_music_take_aside() {
+    local music="$1" aside="$2"
+    MUSIC_HASH_PRE="$(snapshot_music_hashes "${music}")"
+    if ! keep_music_hash_usable "${MUSIC_HASH_PRE}"; then
+        echo "FAIL: no hash of the music library was taken; nothing has been moved or removed" >&2
+        return 1
+    fi
+    if ! keep_music_set_aside "${music}" "${aside}" "${MUSIC_HASH_PRE}"; then
+        echo "FAIL: the library could not be set aside" >&2
+        return 2
+    fi
+    KEEP_MUSIC_IS_ASIDE=1
+    return 0
+}
+
+# Put the library back, hash it, and compare with MUSIC_HASH_PRE. Sets
+# MUSIC_HASH_POST and MUSIC_HASH_PRESERVED. The aside record is removed
+# only when the hashes are equal; otherwise the saved files stay.
+keep_music_finish() {
+    local music="$1" aside="$2"
+    if keep_music_restore "${music}" "${aside}"; then
+        echo "  library moved back"
+    else
+        echo "  FAILED to move the whole library back; what remains is at ${aside}/tree" >&2
+    fi
+    MUSIC_HASH_POST="$(snapshot_music_hashes "${music}")"
+    if keep_music_hash_ok "${MUSIC_HASH_PRE:-}" "${MUSIC_HASH_POST}"; then
+        MUSIC_HASH_PRESERVED="true"
+        KEEP_MUSIC_IS_ASIDE=0
+        if ! keep_music_clear_aside "${aside}"; then
+            KEEP_MUSIC_RECORD_LEFT=1
+            echo "  the library is back and its hash matches; the aside record at ${aside} could not be removed" >&2
+        fi
+        return 0
+    fi
+    MUSIC_HASH_PRESERVED="false"
+    echo "FAIL: music library hash is missing or diverged" >&2
+    echo "      pre  = ${MUSIC_HASH_PRE:-<none>}" >&2
+    echo "      post = ${MUSIC_HASH_POST:-<none>}" >&2
+    return 1
+}
+
+# The three dispatch hooks of the keep run. Each does nothing unless
+# --keep-music was given, so the reinstall has one install path.
+#
+# Before anything else: is the library fit to be set aside, and is a
+# library from an earlier run already aside.
+keep_music_begin() {
+    [[ "${KEEP_MUSIC}" == "1" ]] || return 0
+    echo "  music library: can it be set aside, and is anything already aside ..."
+    KEEP_MUSIC_STATE="$(keep_music_aside_state "${KEEP_MUSIC_DIR}" "${KEEP_MUSIC_ASIDE}")"
+    case "${KEEP_MUSIC_STATE}" in
+        conflict)
+            echo "FAIL: ${KEEP_MUSIC_ASIDE} holds a library and ${KEEP_MUSIC_DIR} holds files, or the record is unreadable." >&2
+            echo "      Nothing has been changed. Look at both, keep the one you want, remove the other, run again." >&2
+            exit 1
+            ;;
+        resume)
+            MUSIC_HASH_PRE="$(<"${KEEP_MUSIC_ASIDE}/pre-hash")"
+            KEEP_MUSIC_IS_ASIDE=1
+            echo "  resume: the library from an earlier run is set aside (sha256: ${MUSIC_HASH_PRE})"
+            ;;
+        *)
+            keep_music_clear_aside "${KEEP_MUSIC_ASIDE}" || true
+            keep_music_preflight_fresh "${KEEP_MUSIC_DIR}" "${KEEP_MUSIC_ASIDE}" || exit 1
+            echo "  ok"
+            ;;
+    esac
+}
+
+# After the network work and before the wipe: stop what holds the
+# library, unmount under /var/lib/evo, refuse if a mount remains, hash
+# the library and move it aside.
+keep_music_set_aside_step() {
+    [[ "${KEEP_MUSIC}" == "1" ]] || return 0
+    local take_rc=0
+    stop_prior_steward
+    systemctl stop mpd 2>/dev/null || true
+    unmount_under_evo_state
+    if ! keep_music_no_mounts_under /var/lib/evo; then
+        echo "FAIL: the mounts above are still under /var/lib/evo; nothing has been moved or removed" >&2
+        exit 4
+    fi
+    if [[ "${KEEP_MUSIC_STATE}" != "resume" ]]; then
+        keep_music_take_aside "${KEEP_MUSIC_DIR}" "${KEEP_MUSIC_ASIDE}" || take_rc=$?
+        # 1: no usable hash, nothing moved. 2: the move failed.
+        if [[ "${take_rc}" -eq 1 ]]; then exit 1; elif [[ "${take_rc}" -ne 0 ]]; then exit 4; fi
+    fi
+    echo "  library hashed (sha256: ${MUSIC_HASH_PRE}) and set aside at ${KEEP_MUSIC_ASIDE}/tree"
+}
+
+# After the install: put the library back and require the hash to match.
+# Without --keep-music the library went with the wipe, which the
+# evidence record states.
+keep_music_end_step() {
+    if [[ "${KEEP_MUSIC}" != "1" ]]; then
+        MUSIC_HASH_CHANGED="true"
+        return 0
+    fi
+    echo "  putting the music library back, byte-equal to the hash taken before the move ..."
+    if keep_music_finish "${KEEP_MUSIC_DIR}" "${KEEP_MUSIC_ASIDE}"; then
+        echo "  ok (sha256: ${MUSIC_HASH_POST})"
+        timeout 10 mpc update >/dev/null 2>&1 || true
+    fi
+}
+
+# -------- Vanilla: configuration files of the installed packages --------
+# `apt-get upgrade` with --force-confold, and a package reinstall with
+# --force-confnew, both leave a modified configuration file of an
+# unchanged package where it is. The packaged copy is taken from the
+# package archive instead, before anything is removed, and put back
+# after the wipe.
+#
+# The scope is every installed package, minus the skip lists below.
+# Each skipped name or path is one whose packaged file would cut the
+# operator off from the box or drop its address:
+#   sudo          /etc/sudoers would be replaced under the operator.
+#   openssh-server  the session running this command would be cut.
+#   ifupdown      the host's network configuration stays as it is.
+#   dhcpcd-base   /etc/dhcpcd.conf holds a static address.
+# Paths: the boot loader and boot files (/boot, grub) are written by
+# the boot piece of the same install on every run, and the hostname is
+# not reset. network-manager is in scope: its connection profiles are
+# not configuration files of the package and are not touched.
+KEEP_CONF_SKIP_PACKAGES="sudo openssh-server ifupdown dhcpcd-base"
+KEEP_CONF_SKIP_PATHS="/boot/* /etc/default/grub /etc/default/grub.d/* /etc/grub.d/* /etc/hostname /etc/hosts"
+
+# 0 when the configuration file's path is on the skip list.
+keep_conf_path_skipped() {
+    local path="$1" pattern patterns
+    # read -a splits without globbing: an unquoted expansion would
+    # replace /boot/* with whatever is in /boot at the time.
+    read -r -a patterns <<< "${KEEP_CONF_SKIP_PATHS}"
+    for pattern in "${patterns[@]}"; do
+        # shellcheck disable=SC2254
+        case "${path}" in
+            ${pattern}) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Every installed package, one per line (name:arch for a foreign arch).
+installer_managed_packages() {
+    dpkg-query -W -f='${db:Status-Status} ${binary:Package}\n' 2>/dev/null \
+        | awk '$1 == "installed" { print $2 }' | sort -u
+    return 0
+}
+
+# Paths of a package's configuration files that differ from the
+# packaged copy, or are gone. dpkg records the packaged md5 of each.
+modified_conffiles() {
+    local pkg="$1" path md5 flag cur
+    dpkg-query -W -f='${Conffiles}\n' "${pkg}" 2>/dev/null | while read -r path md5 flag; do
+        [[ -n "${path}" && -n "${md5}" ]] || continue
+        [[ "${flag:-}" != "obsolete" && "${md5}" != "newconffile" ]] || continue
+        [[ ! -L "${path}" ]] || continue
+        if [[ ! -e "${path}" ]]; then
+            printf '%s\n' "${path}"
+            continue
+        fi
+        cur="$(md5sum < "${path}" | awk '{print $1}')"
+        if [[ "${cur}" != "${md5}" ]]; then
+            printf '%s\n' "${path}"
+        fi
+    done
+    return 0
+}
+
+# Extract the packaged copy of every modified configuration file of the
+# installed packages into DEST (a tree rooted like /). Network and disk
+# only; nothing on the host changes. A copy that cannot be had stops
+# the run here, with the host untouched.
+stage_packaged_conffiles() {
+    local dest="$1" pkg version files path deb dl
+    mkdir -p "${dest}"
+    dl="${WORK_DIR}/conffile-debs"
+    while IFS= read -r pkg; do
+        [[ -n "${pkg}" ]] || continue
+        case " ${KEEP_CONF_SKIP_PACKAGES} " in
+            *" ${pkg%%:*} "*) continue ;;
+        esac
+        files=""
+        while IFS= read -r path; do
+            [[ -n "${path}" ]] || continue
+            if keep_conf_path_skipped "${path}"; then continue; fi
+            files+="${path}"$'\n'
+        done < <(modified_conffiles "${pkg}")
+        [[ -n "${files}" ]] || continue
+        version="$(dpkg-query -W -f='${Version}' "${pkg}")"
+        rm -rf "${dl}" ; mkdir -p "${dl}"
+        if ! ( cd "${dl}" && apt-get -qq -o APT::Sandbox::User=root download "${pkg}=${version}" >/dev/null 2>&1 ) \
+           && ! ( cd "${dl}" && apt-get -qq -o APT::Sandbox::User=root download "${pkg}" >/dev/null 2>&1 ); then
+            echo "FAIL: could not download the packaged copy of ${pkg}; nothing has been removed" >&2
+            return 1
+        fi
+        deb="$(find "${dl}" -maxdepth 1 -name '*.deb' -print -quit)"
+        while IFS= read -r path; do
+            [[ -n "${path}" ]] || continue
+            if ! dpkg-deb --fsys-tarfile "${deb}" | tar -x -C "${dest}" -p --no-same-owner ".${path}" 2>/dev/null; then
+                echo "FAIL: ${pkg} does not carry ${path}; nothing has been removed" >&2
+                return 1
+            fi
+            echo "  packaged copy staged: ${path} (${pkg})"
+        done <<< "${files}"
+    done < <(installer_managed_packages)
+    rm -rf "${dl}"
+    return 0
+}
+
+# Put the staged packaged copies in place. DEST_PREFIX is empty on a
+# host (the tree is rooted at /).
+apply_packaged_conffiles() {
+    local root="$1" prefix="${2:-}" f rel mode
+    [[ -d "${root}" ]] || return 0
+    while IFS= read -r -d '' f; do
+        rel="${f#"${root}"}"
+        mode="$(stat -c %a -- "${f}")"
+        install -D -m "${mode}" -- "${f}" "${prefix}${rel}"
+        echo "  packaged default restored: ${rel}"
+    done < <(find "${root}" -type f -print0)
+    return 0
+}
+
+# The network half of "return to vanilla". Upgrades the operating
+# system, makes sure the installer's packages are present, and stages
+# the packaged configuration. Nothing is removed. Runs before any
+# removal so that a host that cannot reach its mirror is left as it was.
+vanilla_prepare() {
+    echo "  apt-get update ..."
+    if ! DEBIAN_FRONTEND=noninteractive apt-get update -qq; then
+        echo "FAIL: apt-get update did not succeed; nothing has been removed" >&2
+        exit 2
+    fi
+    echo "  apt-get upgrade ..."
+    if ! DEBIAN_FRONTEND=noninteractive apt-get -y -qq \
+            -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade; then
+        echo "FAIL: apt-get upgrade did not succeed; nothing has been removed" >&2
+        exit 4
+    fi
+    echo "  staging packaged configuration files ..."
+    if ! stage_packaged_conffiles "${WORK_DIR}/packaged-conffiles"; then
+        exit 4
+    fi
+    # Everything that can refuse for want of a network, a mirror or a
+    # package archive has run. From here the host changes.
+    preflight_housekeeping
+    ensure_system_packages
+}
+
+# Runs on every exit: names the aside library if the run ended while it
+# was set aside, and removes the work dir.
+installer_exit() {
+    local rc=$?
+    if [[ "${KEEP_MUSIC_IS_ASIDE}" == "1" ]]; then
+        echo "" >&2
+        echo "NOTE: the music library is set aside at ${KEEP_MUSIC_ASIDE}/tree." >&2
+        echo "      It has not been deleted. Run the same command again to put it back." >&2
+    elif [[ "${KEEP_MUSIC_RECORD_LEFT}" == "1" ]]; then
+        echo "" >&2
+        echo "NOTE: the music library is back and its hash matches." >&2
+        echo "      The aside record at ${KEEP_MUSIC_ASIDE} could not be removed; look at it, then remove it." >&2
+    fi
+    if [[ -n "${WORK_DIR}" ]]; then
+        rm -rf "${WORK_DIR}"
+    fi
+    return "${rc}"
 }
 
 # -------- Wipe primitives --------
@@ -2260,6 +2763,7 @@ ran_at_utc = "${end_utc}"
 started_at_utc = "${START_UTC}"
 elapsed_ms = ${elapsed_ms}
 mode = "${MODE}"
+keep_music = $([[ "${KEEP_MUSIC}" == "1" ]] && echo true || echo false)
 bundle_url = "${BUNDLE_URL}"
 bundle_sha256 = "${BUNDLE_SHA256:-}"
 bundle_size_bytes = ${BUNDLE_SIZE}
@@ -2334,6 +2838,7 @@ case "${MODE}" in
     install)
         echo "[1/7] fetch bundle ..."     ; fetch_and_verify_bundle ; echo "  ok (sha256: ${BUNDLE_SHA256})"
         echo "[2/7] extract bundle ..."   ; extract_bundle          ; echo "  ok"
+        preflight_housekeeping
         echo "[3/7] system packages (baseline + per-plugin prerequisites, parity-verified) ..." ; ensure_system_packages ; echo "  ok"
         echo "[4/7] stop prior steward ..." ; stop_prior_steward    ; echo "  ok"
         echo "[5/7] /opt/evo (binaries + plugins + catalogue) ..." ; place_opt_evo  ; echo "  ok"
@@ -2341,20 +2846,22 @@ case "${MODE}" in
         echo "[7/7] start + verify ..."   ; start_operator_surface ; verify_post_condition
         ;;
     reinstall)
-        echo "[1/7] fetch bundle ..."    ; fetch_and_verify_bundle ; echo "  ok (sha256: ${BUNDLE_SHA256})"
-        echo "[2/7] extract bundle ..."  ; extract_bundle          ; echo "  ok"
-        echo "[3/7] system packages (baseline + per-plugin prerequisites, parity-verified) ..." ; ensure_system_packages ; echo "  ok"
-        echo "[4/7] FULL WIPE (binaries + config + state + music) ..."
-        wipe_full ; echo "  ok"
-        echo "[5/7] /opt/evo ..."        ; place_opt_evo           ; echo "  ok"
-        echo "[6/7] /etc/evo + sudoers + drop-ins + trust roots + music-library boilerplate + evo-plugin-tool ..." ; install_main_systemd_unit ; invoke_bootstrap_placement ; write_installed_record ; TMPDIR="${WORK_DIR}" place_plugin_tool ; echo "  ok"
-        echo "[7/7] start + verify ..."  ; start_operator_surface ; verify_post_condition
-        MUSIC_HASH_CHANGED="true"
+        echo "[1/8] fetch bundle ..."    ; fetch_and_verify_bundle ; echo "  ok (sha256: ${BUNDLE_SHA256})"
+        echo "[2/8] extract bundle ..."  ; extract_bundle          ; echo "  ok"
+        echo "[3/8] vanilla Debian: upgrade, installer packages, packaged configuration (nothing removed yet) ..."
+        keep_music_begin ; vanilla_prepare ; echo "  ok"
+        echo "[4/8] FULL WIPE (binaries + config + state$([[ "${KEEP_MUSIC}" == "1" ]] && echo "; the music library is set aside" || echo " + music")) ..."
+        keep_music_set_aside_step ; wipe_full ; apply_packaged_conffiles "${WORK_DIR}/packaged-conffiles" ; echo "  ok"
+        echo "[5/8] /opt/evo ..."        ; place_opt_evo           ; echo "  ok"
+        echo "[6/8] /etc/evo + sudoers + drop-ins + trust roots + music-library boilerplate + evo-plugin-tool ..." ; install_main_systemd_unit ; invoke_bootstrap_placement ; write_installed_record ; TMPDIR="${WORK_DIR}" place_plugin_tool ; echo "  ok"
+        echo "[7/8] start + verify ..."  ; start_operator_surface ; verify_post_condition
+        echo "[8/8] music library ..."   ; keep_music_end_step
         ;;
     wipe-config)
         echo "[1/8] snapshot music library hashes (local filesystem; USB/NAS mounts excluded) ..." ; MUSIC_HASH_PRE="$(snapshot_music_hashes /var/lib/evo/music)" ; echo "  ok (sha256: ${MUSIC_HASH_PRE})"
         echo "[2/8] fetch bundle ..."    ; fetch_and_verify_bundle ; echo "  ok (sha256: ${BUNDLE_SHA256})"
         echo "[3/8] extract bundle ..."  ; extract_bundle          ; echo "  ok"
+        preflight_housekeeping
         echo "[4/8] system packages (baseline + per-plugin prerequisites, parity-verified) ..." ; ensure_system_packages ; echo "  ok"
         echo "[5/8] CONFIG WIPE (binaries + config + state, music preserved) ..."
         wipe_config ; echo "  ok"
@@ -2366,6 +2873,7 @@ case "${MODE}" in
         echo "[1/7] snapshot music library hashes (local filesystem; USB/NAS mounts excluded) ..." ; MUSIC_HASH_PRE="$(snapshot_music_hashes /var/lib/evo/music)" ; echo "  ok (sha256: ${MUSIC_HASH_PRE})"
         echo "[2/7] fetch bundle (for /etc/evo baseline) ..." ; fetch_and_verify_bundle ; echo "  ok (sha256: ${BUNDLE_SHA256})"
         echo "[3/7] extract bundle ..."   ; extract_bundle          ; echo "  ok"
+        preflight_housekeeping
         echo "[4/7] USER-DATA VACUUM (operator-generated state, /etc/evo overrides reset; binaries + music preserved) ..."
         wipe_user_data ; echo "  ok"
         echo "[5/7] /etc/evo baseline (re-apply) + drop-ins + sudoers + music-library boilerplate ..." ; install_main_systemd_unit ; invoke_bootstrap_placement ; echo "  ok"
@@ -2388,7 +2896,7 @@ echo "  pcm.evo playback:      ${PCM_PLAYBACK_PROBE}"
 echo "  evo-ui:                ${EVO_UI_CHECK}"
 echo "  evo-kiosk:             ${EVO_KIOSK_CHECK}"
 echo "  shell fetch:           ${SHELL_FETCH}"
-if [[ "${MODE}" == "wipe-config" || "${MODE}" == "wipe-user-data" ]]; then
+if [[ "${MODE}" == "wipe-config" || "${MODE}" == "wipe-user-data" || "${KEEP_MUSIC}" == "1" ]]; then
     echo "  music library hash:    ${MUSIC_HASH_PRESERVED} (pre=${MUSIC_HASH_PRE} post=${MUSIC_HASH_POST})"
 fi
 if [[ "${JOURNAL_FAIL_COUNT}" -gt 0 ]]; then
@@ -2468,7 +2976,7 @@ if [[ "${EVO_KIOSK_CHECK:-absent}" == "inactive" ]]; then POST_OK=0; fi
 # Otherwise a box with no browser session and no glass installs green.
 if [[ "${UI_RUNTIME_IN_BUNDLE:-0}" == "1" && "${EVO_UI_CHECK:-absent}" != "ok" ]]; then POST_OK=0; fi
 if [[ "${KIOSK_INSTALLER_IN_BUNDLE:-0}" == "1" && "${EVO_KIOSK_CHECK:-absent}" != "ok" ]]; then POST_OK=0; fi
-if [[ "${MODE}" == "wipe-config" || "${MODE}" == "wipe-user-data" ]]; then
+if [[ "${MODE}" == "wipe-config" || "${MODE}" == "wipe-user-data" || "${KEEP_MUSIC}" == "1" ]]; then
     if [[ "${MUSIC_HASH_PRESERVED}" != "true" ]]; then POST_OK=0; fi
 fi
 

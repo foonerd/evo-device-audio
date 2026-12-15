@@ -68,6 +68,7 @@ done
 readonly PRIMITIVES=(
     "p1_full_initial_setup"
     "p2_full_wipe_and_reinstall"
+    "p2k_full_reinstall_keeping_music"
     "p3_config_wipe_preserving_music"
     "p4_user_data_full_vacuum"
 )

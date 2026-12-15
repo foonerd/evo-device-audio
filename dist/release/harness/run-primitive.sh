@@ -40,7 +40,7 @@ EVIDENCE_OUT=""
 usage() {
     cat <<EOF >&2
 Usage: $(basename "$0") \\
-    --primitive <p1_full_initial_setup|p2_full_wipe_and_reinstall|p3_config_wipe_preserving_music|p4_user_data_full_vacuum> \\
+    --primitive <p1_full_initial_setup|p2_full_wipe_and_reinstall|p2k_full_reinstall_keeping_music|p3_config_wipe_preserving_music|p4_user_data_full_vacuum> \\
     --arch <triple> \\
     --rig-host <host> \\
     --rig-user <user> \\
@@ -81,9 +81,11 @@ done
 
 # Map primitive id → installer mode.
 MODE=""
+MODE_ARGS=""
 case "${PRIMITIVE}" in
     p1_full_initial_setup)            MODE="install" ;;
     p2_full_wipe_and_reinstall)       MODE="reinstall" ;;
+    p2k_full_reinstall_keeping_music) MODE="reinstall" ; MODE_ARGS="--keep-music" ;;
     p3_config_wipe_preserving_music)  MODE="wipe-config" ;;
     p4_user_data_full_vacuum)         MODE="wipe-user-data" ;;
     *) echo "unknown primitive: ${PRIMITIVE}" >&2; exit 1 ;;
@@ -118,7 +120,7 @@ ssh -o BatchMode=yes "${RIG_USER}@${RIG_HOST}" "curl -fsSL --retry 3 --retry-del
 # Run the primitive with the signing key + explicit evidence output
 # path. sudo needed for install actions.
 echo "run-primitive: executing primitive on rig"
-ssh -o BatchMode=yes "${RIG_USER}@${RIG_HOST}" "sudo EVO_ACCEPTANCE_SIGNING_KEY=${REMOTE_KEY} EVO_INSTALL_EVIDENCE_OUT=${REMOTE_EVIDENCE} ${REMOTE_INSTALLER} --mode=${MODE} --bundle-url=${BUNDLE_URL} 2>&1" | sed 's/^/  [rig] /'
+ssh -o BatchMode=yes "${RIG_USER}@${RIG_HOST}" "sudo EVO_ACCEPTANCE_SIGNING_KEY=${REMOTE_KEY} EVO_INSTALL_EVIDENCE_OUT=${REMOTE_EVIDENCE} ${REMOTE_INSTALLER} --mode=${MODE} ${MODE_ARGS} --bundle-url=${BUNDLE_URL} 2>&1" | sed 's/^/  [rig] /'
 
 # Retrieve the signed evidence file.
 install -d "$(dirname "${EVIDENCE_OUT}")"
