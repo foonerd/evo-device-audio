@@ -133,10 +133,15 @@ fi
 
 # ----- where the install writes it -----
 
-if [[ "$(grep -c 'invoke_bootstrap_placement ; write_installed_record ;' "$INSTALLER")" -eq 3 ]]; then
-    ok "install, reinstall and wipe-config write the record after bootstrap"
+if [[ "$(grep -c 'invoke_bootstrap_placement ; write_installed_record ;' "$INSTALLER")" -eq 4 ]]; then
+    ok "install, reinstall, upgrade and wipe-config write the record after bootstrap"
 else
-    bad "the record is not written after bootstrap in exactly three modes"
+    bad "the record is not written after bootstrap in exactly four modes"
+fi
+if awk '/^    upgrade\)/,/;;/' "$INSTALLER" | grep -q 'invoke_bootstrap_placement ; write_installed_record ;'; then
+    ok "upgrade writes the record after bootstrap"
+else
+    bad "upgrade does not write the installed record"
 fi
 if awk '/^    wipe-user-data\)/,/;;/' "$INSTALLER" | grep -q write_installed_record; then
     bad "wipe-user-data writes a record for binaries it does not install"

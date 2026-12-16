@@ -75,14 +75,14 @@ fi
 # ----- where it runs -----
 
 placed_after_bootstrap="invoke_bootstrap_placement ; write_installed_record ; TMPDIR=\"\${WORK_DIR}\" place_plugin_tool ;"
-# The definition and the three calls; nothing else runs it.
-if [[ "$(grep -cF "$placed_after_bootstrap" "$INSTALLER")" -eq 3 ]] \
-    && [[ "$(grep -v '^[[:space:]]*#' "$INSTALLER" | grep -c 'place_plugin_tool')" -eq 4 ]]; then
-    ok "the installer calls it three times, each after bootstrap placement"
+# The definition and the four calls; nothing else runs it.
+if [[ "$(grep -cF "$placed_after_bootstrap" "$INSTALLER")" -eq 4 ]] \
+    && [[ "$(grep -v '^[[:space:]]*#' "$INSTALLER" | grep -c 'place_plugin_tool')" -eq 5 ]]; then
+    ok "the installer calls it four times, each after bootstrap placement"
 else
-    bad "the installer does not call it exactly three times after bootstrap placement"
+    bad "the installer does not call it exactly four times after bootstrap placement"
 fi
-for mode in install reinstall wipe-config; do
+for mode in install reinstall upgrade wipe-config; do
     if awk "/^    ${mode}\\)/,/;;/" "$INSTALLER" | grep -qF "$placed_after_bootstrap"; then
         ok "$mode places evo-plugin-tool after bootstrap"
     else

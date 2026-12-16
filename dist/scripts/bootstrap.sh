@@ -1114,6 +1114,13 @@ fi
 # plugin's distribution-tier default; the steward reads these at
 # admission time and merges them with operator overrides.
 #
+# Each default file below (network, artwork.online, multiroom) is
+# written only when it is absent. A file that is already there is the
+# operator's: a multi-room role, a re-enabled provider, a comment. It
+# is kept on every run, an upgrade included. The one exception is the
+# explicit --multiroom-role path (2.6c), which writes the file from its
+# flags. A reinstall removes /etc/evo first, so it seeds all three.
+#
 # Per the connectivity-check redesign declares that the network plugin's distribution-tier default
 # declares `probe_kind = "off"` — no third-party connectivity
 # probing without explicit operator opt-in.
@@ -1131,7 +1138,9 @@ chown "$SERVICE_USER:$SERVICE_USER" "$PLUGINS_D_DIR"
 if [[ "${EVO_INSTALL_NETWORK_PLUGIN_CONFIG:-1}" != "0" ]]; then
     NETWORK_PLUGIN_TEMPLATE="$DIST_DIR/plugins.d/org.evoframework.network.toml"
     NETWORK_PLUGIN_PATH="$PLUGINS_D_DIR/org.evoframework.network.toml"
-    if [[ -f "$NETWORK_PLUGIN_TEMPLATE" ]]; then
+    if [[ -e "$NETWORK_PLUGIN_PATH" ]]; then
+        echo "[bootstrap] kept existing $NETWORK_PLUGIN_PATH (a present file is not overwritten)"
+    elif [[ -f "$NETWORK_PLUGIN_TEMPLATE" ]]; then
         install -m 0644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
             "$NETWORK_PLUGIN_TEMPLATE" "$NETWORK_PLUGIN_PATH"
         echo "[bootstrap] installed $NETWORK_PLUGIN_PATH (probe_kind=off per the connectivity-check redesign)"
@@ -1153,7 +1162,9 @@ fi
 if [[ "${EVO_INSTALL_ARTWORK_ONLINE_PLUGIN_CONFIG:-1}" != "0" ]]; then
     ARTWORK_ONLINE_TEMPLATE="$DIST_DIR/plugins.d/org.evoframework.artwork.online.toml"
     ARTWORK_ONLINE_PATH="$PLUGINS_D_DIR/org.evoframework.artwork.online.toml"
-    if [[ -f "$ARTWORK_ONLINE_TEMPLATE" ]]; then
+    if [[ -e "$ARTWORK_ONLINE_PATH" ]]; then
+        echo "[bootstrap] kept existing $ARTWORK_ONLINE_PATH (a present file is not overwritten)"
+    elif [[ -f "$ARTWORK_ONLINE_TEMPLATE" ]]; then
         install -m 0644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
             "$ARTWORK_ONLINE_TEMPLATE" "$ARTWORK_ONLINE_PATH"
         echo "[bootstrap] installed $ARTWORK_ONLINE_PATH (Tier 1: CAA + iTunes + Deezer race; volumio_meta opt-in)"
@@ -1180,7 +1191,9 @@ fi
 if [[ "${EVO_INSTALL_MULTIROOM_PLUGIN_CONFIG:-1}" != "0" ]]; then
     MULTIROOM_DEFAULT_TEMPLATE="$DIST_DIR/plugins.d/org.evoframework.multiroom.evo-native.toml"
     MULTIROOM_DEFAULT_PATH="$PLUGINS_D_DIR/org.evoframework.multiroom.evo-native.toml"
-    if [[ -f "$MULTIROOM_DEFAULT_TEMPLATE" ]]; then
+    if [[ -e "$MULTIROOM_DEFAULT_PATH" ]]; then
+        echo "[bootstrap] kept existing $MULTIROOM_DEFAULT_PATH (a present file is not overwritten)"
+    elif [[ -f "$MULTIROOM_DEFAULT_TEMPLATE" ]]; then
         install -m 0644 -o "$SERVICE_USER" -g "$SERVICE_USER" \
             "$MULTIROOM_DEFAULT_TEMPLATE" "$MULTIROOM_DEFAULT_PATH"
         echo "[bootstrap] installed $MULTIROOM_DEFAULT_PATH (role=auto by default)"

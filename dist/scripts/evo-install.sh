@@ -11,7 +11,7 @@
 # bootstrap + deploy + reset walkers in `dist/scripts/`
 # collapse into this surface for operator-facing flows.
 #
-# Four primitives, one per --mode value:
+# Five primitives, one per --mode value:
 #
 #   --mode=install
 #       (default) Fresh device first install. Stages the
@@ -73,6 +73,31 @@
 #       operator wants the device to behave as if first-
 #       booting without re-installing.
 #
+#   --mode=upgrade
+#       In-place upgrade of an installed player. Refuses when Evo
+#       is not installed. Steps, in order:
+#         1. hash /var/lib/evo/music (the local filesystem).
+#         2. fetch and verify the bundle and show it complete. A
+#            bundle that fails any of this changes nothing.
+#         3. apt-get update and apt-get upgrade, keeping the
+#            operator's configuration files; add the packages the
+#            bundle's plugins need.
+#         4. stop the steward, replace /opt/evo (steward, plugins,
+#            catalogue, UI) and the evo units, and run the
+#            placement of the install flow, boot and kiosk
+#            included.
+#         5. start, verify, and fail the run (exit 5) unless the
+#            music hash is byte-equal to step 1's.
+#       Settings, credentials, pairing, household, queue and play
+#       history stay: /var/lib/evo and /etc/evo are not removed,
+#       and the music library is not moved. This mode never runs
+#       the full wipe, never puts packaged configuration files
+#       back, and never sets the library aside. --keep-music is
+#       refused. The placement writes the distribution's default
+#       plugin configuration files under /etc/evo/plugins.d (the
+#       network, artwork.online and multi-room files) only when they
+#       are absent; a file that is there is kept.
+#
 # Channel selection:
 #
 #   EVO_BUNDLE_URL_BASE selects the artefact source. The
@@ -89,6 +114,7 @@
 #   sudo bash evo-install.sh --mode=install
 #   sudo bash evo-install.sh --mode=reinstall
 #   sudo bash evo-install.sh --mode=reinstall --keep-music
+#   sudo bash evo-install.sh --mode=upgrade
 #   sudo bash evo-install.sh --mode=wipe-config
 #   sudo bash evo-install.sh --mode=wipe-user-data
 #   sudo bash evo-install.sh --piece evo-ui-shell --version 0.1.13
@@ -149,7 +175,7 @@ EVO_BUNDLE_TRUST_ROOT_PEM="${EVO_BUNDLE_TRUST_ROOT_PEM:-${EVO_BUNDLE_TRUST_ROOT_
 # Pin another cut with EVO_BUNDLE_URL_BASE=.../releases/download/<tag>.
 # Override to point at a developer-side HTTP server during
 # release-cut preparation.
-EVO_BUNDLE_URL_BASE="${EVO_BUNDLE_URL_BASE:-https://github.com/foonerd/evo-device-audio-artefacts/releases/download/v0.1.13.8}"
+EVO_BUNDLE_URL_BASE="${EVO_BUNDLE_URL_BASE:-https://github.com/foonerd/evo-device-audio-artefacts/releases/download/v0.1.13.9}"
 EVO_BUNDLE_VERSION="${EVO_BUNDLE_VERSION:-0.1.13}"
 EVO_INSTALL_MUSIC_LIBRARY="${EVO_INSTALL_MUSIC_LIBRARY:-1}"
 EVO_INSTALL_EVIDENCE_OUT="${EVO_INSTALL_EVIDENCE_OUT:-}"
@@ -261,9 +287,9 @@ if [[ -n "${PIECE}" ]]; then
 fi
 
 case "${MODE}" in
-    install|reinstall|wipe-config|wipe-user-data) ;;
+    install|reinstall|upgrade|wipe-config|wipe-user-data) ;;
     *)
-        echo "FAIL: invalid --mode='${MODE}' (expected install|reinstall|wipe-config|wipe-user-data)" >&2
+        echo "FAIL: invalid --mode='${MODE}' (expected install|reinstall|upgrade|wipe-config|wipe-user-data)" >&2
         exit 1
         ;;
 esac
@@ -280,9 +306,33 @@ case "${MODE}" in
     install)         PRIMITIVE_ID="p1_full_initial_setup" ;;
     reinstall)       PRIMITIVE_ID="p2_full_wipe_and_reinstall"
                      if [[ "${KEEP_MUSIC}" == "1" ]]; then PRIMITIVE_ID="p2k_full_reinstall_keeping_music"; fi ;;
+    upgrade)         PRIMITIVE_ID="p5_in_place_upgrade" ;;
     wipe-config)     PRIMITIVE_ID="p3_config_wipe_preserving_music" ;;
     wipe-user-data)  PRIMITIVE_ID="p4_user_data_full_vacuum" ;;
 esac
+
+# --mode=upgrade replaces an installed player in place. A host that has
+# no Evo has nothing to upgrade, and the first install belongs to
+# --mode=install. The check reads four paths; ROOT is empty on a host
+# and a fixture directory in the regression test. It returns non-zero
+# and prints what is missing; the caller exits.
+upgrade_installed_check() {
+    local root="${1:-}" missing="" p
+    for p in /opt/evo/bin/evo-device-audio /etc/systemd/system/evo.service /etc/evo /var/lib/evo; do
+        case "${p}" in
+            /opt/evo/bin/evo-device-audio) [[ -x "${root}${p}" ]] || missing+=" ${p}" ;;
+            /etc/systemd/system/evo.service) [[ -f "${root}${p}" ]] || missing+=" ${p}" ;;
+            *) [[ -d "${root}${p}" ]] || missing+=" ${p}" ;;
+        esac
+    done
+    if [[ -n "${missing}" ]]; then
+        echo "FAIL: Evo is not installed on this host (missing:${missing})" >&2
+        echo "      --mode=upgrade replaces an installed player in place; nothing has been changed." >&2
+        echo "      A host with no Evo takes --mode=install." >&2
+        return 1
+    fi
+    return 0
+}
 
 # -------- Pre-flight: hostname sanity --------
 # Every device-identity surface on the LAN — the SMB `netbios
@@ -326,6 +376,13 @@ esac
 if [[ "$(id -u)" -ne 0 ]]; then
     echo "FAIL: evo-install.sh must run as root (sudo bash $0)" >&2
     exit 1
+fi
+
+# -------- Pre-flight: installed (upgrade only) --------
+# Before the tool step, which may install packages: a refused upgrade
+# changes nothing on the host.
+if [[ "${MODE}" == "upgrade" ]]; then
+    upgrade_installed_check "" || exit 1
 fi
 
 # -------- Pre-flight: required tools --------
@@ -408,6 +465,9 @@ echo "=== evo-install.sh ==="
 echo "Mode:          ${MODE} (${PRIMITIVE_ID})"
 if [[ "${KEEP_MUSIC}" == "1" ]]; then
     echo "Keep music:    yes (${KEEP_MUSIC_DIR} is set aside and put back)"
+fi
+if [[ "${MODE}" == "upgrade" ]]; then
+    echo "Upgrade:       in place (settings, credentials, pairing, household, queue and the music library stay)"
 fi
 echo "Architecture:  ${ARCH}"
 echo "Bundle URL:    ${BUNDLE_URL}"
@@ -1327,6 +1387,64 @@ vanilla_prepare() {
     # package archive has run. From here the host changes.
     preflight_housekeeping
     ensure_system_packages
+}
+
+# -------- In-place upgrade (--mode=upgrade) --------
+# The operating system and the player move forward; the state stays.
+# Nothing here calls wipe_full, puts a packaged configuration file
+# back, or touches the music library: the mode removes no directory
+# under /var/lib/evo or /etc/evo, and /opt/evo is replaced by
+# place_opt_evo, which is the same walk the other modes use.
+
+# apt-get update and upgrade. The operator's modified configuration
+# files stay: --force-confold keeps the installed copy when the package
+# ships a new one. A refusal is before the host has changed anything the
+# player owns, so the steward is still running when it exits.
+upgrade_os_packages() {
+    echo "  apt-get update ..."
+    if ! DEBIAN_FRONTEND=noninteractive apt-get update -qq; then
+        echo "FAIL: apt-get update did not succeed; the player has not been touched" >&2
+        exit 2
+    fi
+    echo "  apt-get upgrade (the operator's configuration files are kept) ..."
+    if ! DEBIAN_FRONTEND=noninteractive apt-get -y -qq \
+            -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade; then
+        echo "FAIL: apt-get upgrade did not succeed; the player has not been touched" >&2
+        exit 4
+    fi
+}
+
+# The UI. place_opt_evo copies the bundle's UI into a new release
+# directory and over the top level of /opt/evo/ui, so a build that
+# renamed or dropped a file would leave the old file beside the new
+# ones. Before the copy, every entry of the top level goes except the
+# four the runtime owns: data (its state), logs, releases and current.
+# After it, releases older than the newest UPGRADE_UI_KEEP_RELEASES go;
+# the one `current` points at is never removed. ROOT is empty on a host.
+UPGRADE_UI_KEEP_RELEASES=2
+upgrade_ui_clear_stale() {
+    local ui="${1:-}/opt/evo/ui" entry
+    [[ -d "${ui}" ]] || return 0
+    for entry in "${ui}"/* "${ui}"/.[!.]*; do
+        [[ -e "${entry}" || -L "${entry}" ]] || continue
+        case "$(basename "${entry}")" in
+            data|logs|releases|current) continue ;;
+        esac
+        rm -rf -- "${entry}"
+    done
+    return 0
+}
+upgrade_ui_prune_releases() {
+    local ui="${1:-}/opt/evo/ui" cur rel n=0
+    [[ -d "${ui}/releases" ]] || return 0
+    cur="$(readlink -f "${ui}/current" 2>/dev/null || true)"
+    while IFS= read -r rel; do
+        n=$((n + 1))
+        if (( n <= UPGRADE_UI_KEEP_RELEASES )); then continue; fi
+        [[ "$(readlink -f "${rel}")" == "${cur}" ]] && continue
+        rm -rf -- "${rel}"
+    done < <(find "${ui}/releases" -mindepth 1 -maxdepth 1 -type d | sort -r)
+    return 0
 }
 
 # Runs on every exit: names the aside library if the run ended while it
@@ -2857,6 +2975,17 @@ case "${MODE}" in
         echo "[7/8] start + verify ..."  ; start_operator_surface ; verify_post_condition
         echo "[8/8] music library ..."   ; keep_music_end_step
         ;;
+    upgrade)
+        echo "[1/9] snapshot music library hashes (local filesystem; USB/NAS mounts excluded) ..." ; MUSIC_HASH_PRE="$(snapshot_music_hashes /var/lib/evo/music)" ; echo "  ok (sha256: ${MUSIC_HASH_PRE})"
+        echo "[2/9] fetch bundle ..."    ; fetch_and_verify_bundle ; echo "  ok (sha256: ${BUNDLE_SHA256})"
+        echo "[3/9] extract bundle ..."  ; extract_bundle          ; echo "  ok"
+        echo "[4/9] operating system (update, upgrade; configuration files kept) and the bundle's packages ..." ; upgrade_os_packages ; ensure_system_packages ; echo "  ok"
+        echo "[5/9] stop prior steward (state stays) ..." ; stop_prior_steward ; echo "  ok"
+        echo "[6/9] /opt/evo (steward, plugins, catalogue, UI replaced) ..." ; upgrade_ui_clear_stale ; place_opt_evo ; upgrade_ui_prune_releases ; echo "  ok"
+        echo "[7/9] /etc/evo placement + sudoers + drop-ins + boot + kiosk + evo-plugin-tool ..." ; install_main_systemd_unit ; invoke_bootstrap_placement ; write_installed_record ; TMPDIR="${WORK_DIR}" place_plugin_tool ; echo "  ok"
+        echo "[8/9] start + verify ..."  ; start_operator_surface ; verify_post_condition
+        echo "[9/9] verify music library byte-equal ..." ; verify_music_hashes_preserved
+        ;;
     wipe-config)
         echo "[1/8] snapshot music library hashes (local filesystem; USB/NAS mounts excluded) ..." ; MUSIC_HASH_PRE="$(snapshot_music_hashes /var/lib/evo/music)" ; echo "  ok (sha256: ${MUSIC_HASH_PRE})"
         echo "[2/8] fetch bundle ..."    ; fetch_and_verify_bundle ; echo "  ok (sha256: ${BUNDLE_SHA256})"
@@ -2896,7 +3025,7 @@ echo "  pcm.evo playback:      ${PCM_PLAYBACK_PROBE}"
 echo "  evo-ui:                ${EVO_UI_CHECK}"
 echo "  evo-kiosk:             ${EVO_KIOSK_CHECK}"
 echo "  shell fetch:           ${SHELL_FETCH}"
-if [[ "${MODE}" == "wipe-config" || "${MODE}" == "wipe-user-data" || "${KEEP_MUSIC}" == "1" ]]; then
+if [[ "${MODE}" == "wipe-config" || "${MODE}" == "wipe-user-data" || "${MODE}" == "upgrade" || "${KEEP_MUSIC}" == "1" ]]; then
     echo "  music library hash:    ${MUSIC_HASH_PRESERVED} (pre=${MUSIC_HASH_PRE} post=${MUSIC_HASH_POST})"
 fi
 if [[ "${JOURNAL_FAIL_COUNT}" -gt 0 ]]; then
@@ -2976,7 +3105,7 @@ if [[ "${EVO_KIOSK_CHECK:-absent}" == "inactive" ]]; then POST_OK=0; fi
 # Otherwise a box with no browser session and no glass installs green.
 if [[ "${UI_RUNTIME_IN_BUNDLE:-0}" == "1" && "${EVO_UI_CHECK:-absent}" != "ok" ]]; then POST_OK=0; fi
 if [[ "${KIOSK_INSTALLER_IN_BUNDLE:-0}" == "1" && "${EVO_KIOSK_CHECK:-absent}" != "ok" ]]; then POST_OK=0; fi
-if [[ "${MODE}" == "wipe-config" || "${MODE}" == "wipe-user-data" || "${KEEP_MUSIC}" == "1" ]]; then
+if [[ "${MODE}" == "wipe-config" || "${MODE}" == "wipe-user-data" || "${MODE}" == "upgrade" || "${KEEP_MUSIC}" == "1" ]]; then
     if [[ "${MUSIC_HASH_PRESERVED}" != "true" ]]; then POST_OK=0; fi
 fi
 

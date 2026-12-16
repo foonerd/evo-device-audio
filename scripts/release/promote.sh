@@ -89,6 +89,13 @@
 #   - prev-tag exists in public repo (if explicit) OR public repo
 #     has at least one tag matching the version pattern.
 #
+# An existing public tag is classified by promote-tag-guard.sh. When
+# the public checkout is a linked worktree of the eng repository, the
+# tag the eng side minted at HEAD is the same ref; promote moves it
+# onto the squash commit. A tag on any other commit, or in a
+# separate public repository, is a published tag and is refused
+# without --allow-retag.
+#
 # Refuses to proceed if any precondition fails. Refuses to
 # proceed if any preflight gate (leak grep, fmt --check, clippy,
 # test) fails on the staging tree.
@@ -107,6 +114,7 @@ NO_PUSH=0
 ALLOW_RETAG=0
 ALLOW_STALE_ENG_TAG=0
 PUBLIC_TAG_EXISTS=0
+MOVE_ENG_TAG=0
 
 # Staging cargo gates use the public CI MSRV, not the host default.
 TOOLCHAIN="${CARGO_TOOLCHAIN:-1.85}"
@@ -209,6 +217,9 @@ PUBLIC_REPO="$(cd "${PUBLIC_REPO}" && pwd)"
 
 ENG_REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
+# shellcheck source=scripts/release/promote-tag-guard.sh
+source "$(dirname "${BASH_SOURCE[0]}")/promote-tag-guard.sh"
+
 # -------------------------------------------------------------
 # Logging helpers
 # -------------------------------------------------------------
@@ -250,6 +261,7 @@ write_promote_report() {
         echo "allow_retag=${ALLOW_RETAG}"
         echo "allow_stale_eng_tag=${ALLOW_STALE_ENG_TAG}"
         echo "public_tag_exists=${PUBLIC_TAG_EXISTS}"
+        echo "move_eng_tag=${MOVE_ENG_TAG}"
         echo "public_head=$(git -C "${PUBLIC_REPO}" rev-parse HEAD 2>/dev/null || true)"
     } >"${report}"
     log_step "Promote report: ${report}"
@@ -382,18 +394,30 @@ if [[ "${ENG_HEAD}" != "${ENG_TAG_COMMIT}" ]]; then
 fi
 
 cd "${PUBLIC_REPO}"
-if git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
-    if [[ ${ALLOW_RETAG} -eq 0 ]]; then
-        log_error "public tag ${TAG} already exists at $(git rev-parse --short "refs/tags/${TAG}^{}")"
-        log_error "Reminting requires --allow-retag (moves the tag with git tag -f)."
-        log_error "Without it, git tag dies AFTER the staging workout — the past retry loop."
-        exit 3
-    fi
-    log_warn "public tag ${TAG} exists; --allow-retag set; will git tag -f"
-    PUBLIC_TAG_EXISTS=1
-else
-    PUBLIC_TAG_EXISTS=0
-fi
+case "$(promote_public_tag_state "${ENG_REPO_ROOT}" "${PUBLIC_REPO}" "${TAG}")" in
+    absent)
+        PUBLIC_TAG_EXISTS=0
+        ;;
+    eng-tag)
+        # The public checkout shares the eng repository's refs, so
+        # the tag the eng side minted at HEAD is the only ref there
+        # is. It has not been published; promote moves it onto the
+        # squash commit.
+        log_step "tag ${TAG} is the eng tag at HEAD in a shared repository; it moves onto the squash commit"
+        PUBLIC_TAG_EXISTS=1
+        MOVE_ENG_TAG=1
+        ;;
+    *)
+        if [[ ${ALLOW_RETAG} -eq 0 ]]; then
+            log_error "public tag ${TAG} already exists at $(git rev-parse --short "refs/tags/${TAG}^{}")"
+            log_error "Reminting requires --allow-retag (moves the tag with git tag -f)."
+            log_error "Without it, git tag dies AFTER the staging workout — the past retry loop."
+            exit 3
+        fi
+        log_warn "public tag ${TAG} exists; --allow-retag set; will git tag -f"
+        PUBLIC_TAG_EXISTS=1
+        ;;
+esac
 
 # Auto-derived prev-tag that sorts AFTER the target tag is the
 # premature-shell trap: auto prev-tag newer than the target.
@@ -640,6 +664,8 @@ if [[ ${DRY_RUN} -eq 1 ]]; then
     log_dry "would: git add -A && git commit -m 'release ${TAG}'"
     if [[ ${ALLOW_RETAG} -eq 1 ]]; then
         log_dry "would: git tag -f ${TAG}  (--allow-retag)"
+    elif [[ ${MOVE_ENG_TAG} -eq 1 ]]; then
+        log_dry "would: git tag -f ${TAG}  (eng tag at HEAD in a shared repository)"
     else
         log_dry "would: git tag ${TAG}"
     fi
@@ -704,11 +730,7 @@ log_step "Step 8/8: Applying staging to public main"
 
     git add -A
     git commit -m "release ${TAG}"
-    if [[ ${ALLOW_RETAG} -eq 1 ]]; then
-        git tag -f "${TAG}"
-    else
-        git tag "${TAG}"
-    fi
+    promote_apply_tag "${TAG}" "${ALLOW_RETAG}" "${MOVE_ENG_TAG}"
 )
 
 log_step "Public main updated; tag ${TAG} created locally"
