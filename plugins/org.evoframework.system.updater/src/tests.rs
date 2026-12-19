@@ -342,6 +342,41 @@ async fn channel_set_passes_only_a_known_channel() {
     assert_eq!(r.calls(), vec![vec!["channel".to_string(), "test".into()]]);
 }
 
+#[test]
+fn the_request_is_started_with_a_small_fixed_environment_and_never_an_empty_one(
+) {
+    let cmd = request_command(&["check".to_string()]);
+    assert_eq!(cmd.get_program(), "/usr/bin/sudo");
+    let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+    assert_eq!(args, ["-n", "--", WRAPPER, "check"]);
+    let envs: Vec<(String, String)> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_str().unwrap().to_string(),
+                v.expect("no variable is only removed")
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        !envs.is_empty(),
+        "sudo is never started with no environment"
+    );
+    assert_eq!(
+        envs,
+        [
+            ("LANG".to_string(), "C".to_string()),
+            (
+                "PATH".to_string(),
+                "/usr/sbin:/usr/bin:/sbin:/bin".to_string()
+            ),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_helper_that_cannot_be_run_or_is_not_understood_is_a_structured_refusal(
 ) {

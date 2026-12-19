@@ -68,6 +68,10 @@ log_fail() { printf '[publish-bundle] FAIL: %s\n' "$*" >&2; }
 log_dry()  { printf '[publish-bundle][dry-run] %s\n' "$*" >&2; }
 die()      { log_fail "$*"; exit 3; }
 
+# The identity of the pointer commit when the caller states none.
+RELEASE_COMMIT_NAME="Just a nerd"
+RELEASE_COMMIT_EMAIL="157698061+foonerd@users.noreply.github.com"
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --artefacts-repo) ARTEFACTS_REPO="$2"; shift 2 ;;
@@ -283,8 +287,20 @@ log_step "Artefacts commit (pointer only)"
 # The pointer write above dirties this clone. Rebase-before-add
 # exits 128 (unstaged changes). Stage and commit first; rebase
 # only a clean HEAD onto origin; then push.
+#
+# The commit carries a stated identity, never whatever the checkout
+# or the machine is set to: the one a build job names in COMMIT_USER
+# and COMMIT_EMAIL when it names both, the release identity otherwise.
+# The rebase below writes the commit again and reads the same
+# identity.
 (
     cd "${ARTEFACTS_REPO}"
+    if [[ -n "${COMMIT_USER:-}" && -n "${COMMIT_EMAIL:-}" ]]; then
+        export GIT_AUTHOR_NAME="${COMMIT_USER}" GIT_AUTHOR_EMAIL="${COMMIT_EMAIL}"
+    else
+        export GIT_AUTHOR_NAME="${RELEASE_COMMIT_NAME}" GIT_AUTHOR_EMAIL="${RELEASE_COMMIT_EMAIL}"
+    fi
+    export GIT_COMMITTER_NAME="${GIT_AUTHOR_NAME}" GIT_COMMITTER_EMAIL="${GIT_AUTHOR_EMAIL}"
     branch="$(git rev-parse --abbrev-ref HEAD)"
     git add "${POINTER_REL}"
     if [[ -f "${POINTER_PATH%.toml}.sig" ]]; then

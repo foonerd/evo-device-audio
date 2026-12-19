@@ -276,8 +276,8 @@ impl AliasStore {
     /// `<state_dir>/state/aliases.toml`. Uses tmp+rename so a
     /// mid-write crash never leaves a truncated file that would
     /// fail to parse at next boot. Sets mode 0600 owned by the
-    /// current process user (steward at runtime, the developer in
-    /// unit tests).
+    /// current process user (steward at runtime, the developer
+    /// in unit tests).
     ///
     /// Errors surface as [`AliasStoreError::Io`] with the
     /// path + underlying io error so the runtime can log and

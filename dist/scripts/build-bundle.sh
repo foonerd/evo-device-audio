@@ -567,7 +567,9 @@ echo "[4/5] compose bundle-manifest.toml ..."
     echo "[plugins]"
     for entry in "${OOP_PLUGINS[@]}"; do
         IFS=':' read -r p_name _ _ _ <<< "${entry}"
-        echo "${p_name} = true"
+        # Quoted: as bare keys, one dotted plugin name that begins
+        # another would make the document invalid TOML.
+        echo "\"${p_name}\" = true"
     done
 } > "${STAGE_DIR}/bundle-manifest.toml"
 echo "  ok"

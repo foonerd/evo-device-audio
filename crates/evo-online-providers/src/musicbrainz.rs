@@ -42,6 +42,7 @@
 //! query).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,63 @@ use crate::rate_limit::RateLimiter;
 /// MusicBrainz API base. Version 2 of the schema — has been
 /// stable since 2011 and is what every current MB client uses.
 const MB_API_BASE: &str = "https://musicbrainz.org/ws/2";
+
+/// How many times a request MusicBrainz could not serve is sent
+/// again before the error is returned to the caller.
+const RETRIES: u32 = 2;
+
+/// Wait before a request is sent again when the answer names no
+/// wait of its own.
+const RETRY_WAIT: Duration = Duration::from_secs(1);
+
+/// Longest wait accepted from a `Retry-After` header.
+const RETRY_WAIT_MAX: Duration = Duration::from_secs(5);
+
+/// Decide whether a MusicBrainz answer is waited out and the
+/// request sent again, and for how long to wait.
+///
+/// MusicBrainz sheds load by answering HTTP 503 with a
+/// `Retry-After` header that names the seconds to wait, and
+/// answers other 5xx statuses while it is unhealthy. Such an
+/// answer is waited out and the request repeated, at most
+/// twice per call; `sent_again` is how many times this call has
+/// been repeated so far. The wait is the whole seconds
+/// `retry_after` names, capped at five seconds, or one second
+/// when the header is absent or is not a number of seconds.
+///
+/// Returns `None` when the answer is final: a success, a status
+/// outside 500 / 502 / 503 / 504, or a call that has used its
+/// repeats.
+pub fn musicbrainz_retry_wait(
+    sent_again: u32,
+    status: reqwest::StatusCode,
+    retry_after: Option<&str>,
+) -> Option<Duration> {
+    use reqwest::StatusCode as S;
+    let server_side = matches!(
+        status,
+        S::INTERNAL_SERVER_ERROR
+            | S::BAD_GATEWAY
+            | S::SERVICE_UNAVAILABLE
+            | S::GATEWAY_TIMEOUT
+    );
+    if !server_side || sent_again >= RETRIES {
+        return None;
+    }
+    Some(
+        retry_after
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|secs| Duration::from_secs(secs).min(RETRY_WAIT_MAX))
+            .unwrap_or(RETRY_WAIT),
+    )
+}
+
+/// The `Retry-After` header of an answer, when it is text.
+pub fn retry_after_of(resp: &reqwest::Response) -> Option<&str> {
+    resp.headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+}
 
 /// Structured errors from the MB client.
 #[derive(Debug, thiserror::Error)]
@@ -304,6 +362,7 @@ pub struct MusicBrainzClient {
     http: Client,
     rate: Arc<RateLimiter>,
     user_agent: String,
+    base: String,
 }
 
 impl MusicBrainzClient {
@@ -320,6 +379,52 @@ impl MusicBrainzClient {
             http,
             rate,
             user_agent: user_agent.into(),
+            base: MB_API_BASE.to_string(),
+        }
+    }
+
+    /// Send one GET to MusicBrainz and return the successful
+    /// answer.
+    ///
+    /// Every attempt waits its turn at the rate limiter. An
+    /// answer [`musicbrainz_retry_wait`] names a wait for is
+    /// waited out and the request sent again; the last answer,
+    /// when it is not a success, is returned as
+    /// [`MusicBrainzError::Status`].
+    async fn get(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+    ) -> Result<reqwest::Response, MusicBrainzError> {
+        let mut sent_again = 0;
+        loop {
+            self.rate.acquire().await;
+            let resp = self
+                .http
+                .get(url)
+                .header(reqwest::header::USER_AGENT, &self.user_agent)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .query(query)
+                .send()
+                .await?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(resp);
+            }
+            if let Some(wait) = musicbrainz_retry_wait(
+                sent_again,
+                status,
+                retry_after_of(&resp),
+            ) {
+                sent_again += 1;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            let body = resp.text().await.unwrap_or_default();
+            return Err(MusicBrainzError::Status {
+                status: status.as_u16(),
+                body,
+            });
         }
     }
 
@@ -337,30 +442,18 @@ impl MusicBrainzClient {
         artist: &str,
         album: &str,
     ) -> Result<Option<SearchHit>, MusicBrainzError> {
-        self.rate.acquire().await;
         let query = format!(
             "artist:\"{}\" AND release:\"{}\"",
             escape_lucene(artist),
             escape_lucene(album),
         );
-        let url = format!("{MB_API_BASE}/release");
+        let url = format!("{}/release", self.base);
         let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .query(&[
-                ("query", query.as_str()),
-                ("fmt", "json"),
-                ("limit", "3"),
-            ])
-            .send()
+            .get(
+                &url,
+                &[("query", query.as_str()), ("fmt", "json"), ("limit", "3")],
+            )
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(MusicBrainzError::Status { status, body });
-        }
         let body: SearchResponse = resp
             .json()
             .await
@@ -384,21 +477,13 @@ impl MusicBrainzClient {
         &self,
         release_mbid: &str,
     ) -> Result<ReleaseLookup, MusicBrainzError> {
-        self.rate.acquire().await;
-        let url = format!("{MB_API_BASE}/release/{release_mbid}");
+        let url = format!("{}/release/{release_mbid}", self.base);
         let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .query(&[("inc", "release-groups media url-rels"), ("fmt", "json")])
-            .send()
+            .get(
+                &url,
+                &[("inc", "release-groups media url-rels"), ("fmt", "json")],
+            )
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(MusicBrainzError::Status { status, body });
-        }
         let body: LookupResponse = resp
             .json()
             .await
@@ -414,26 +499,14 @@ impl MusicBrainzClient {
         &self,
         name: &str,
     ) -> Result<Option<ArtistSearchHit>, MusicBrainzError> {
-        self.rate.acquire().await;
         let query = format!("artist:\"{}\"", escape_lucene(name));
-        let url = format!("{MB_API_BASE}/artist");
+        let url = format!("{}/artist", self.base);
         let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .query(&[
-                ("query", query.as_str()),
-                ("fmt", "json"),
-                ("limit", "3"),
-            ])
-            .send()
+            .get(
+                &url,
+                &[("query", query.as_str()), ("fmt", "json"), ("limit", "3")],
+            )
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(MusicBrainzError::Status { status, body });
-        }
         let body: ArtistSearchResponse = resp
             .json()
             .await
@@ -454,21 +527,10 @@ impl MusicBrainzClient {
         &self,
         artist_mbid: &str,
     ) -> Result<ArtistLookup, MusicBrainzError> {
-        self.rate.acquire().await;
-        let url = format!("{MB_API_BASE}/artist/{artist_mbid}");
+        let url = format!("{}/artist/{artist_mbid}", self.base);
         let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .query(&[("inc", "url-rels"), ("fmt", "json")])
-            .send()
+            .get(&url, &[("inc", "url-rels"), ("fmt", "json")])
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(MusicBrainzError::Status { status, body });
-        }
         let body: ArtistLookupResponse = resp
             .json()
             .await
@@ -484,7 +546,6 @@ impl MusicBrainzClient {
         title: &str,
         composer: Option<&str>,
     ) -> Result<Option<WorkSearchHit>, MusicBrainzError> {
-        self.rate.acquire().await;
         let query = match composer {
             Some(c) => format!(
                 "work:\"{}\" AND artist:\"{}\"",
@@ -493,24 +554,13 @@ impl MusicBrainzClient {
             ),
             None => format!("work:\"{}\"", escape_lucene(title)),
         };
-        let url = format!("{MB_API_BASE}/work");
+        let url = format!("{}/work", self.base);
         let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .query(&[
-                ("query", query.as_str()),
-                ("fmt", "json"),
-                ("limit", "3"),
-            ])
-            .send()
+            .get(
+                &url,
+                &[("query", query.as_str()), ("fmt", "json"), ("limit", "3")],
+            )
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(MusicBrainzError::Status { status, body });
-        }
         let body: WorkSearchResponse = resp
             .json()
             .await
@@ -530,21 +580,10 @@ impl MusicBrainzClient {
         &self,
         work_mbid: &str,
     ) -> Result<WorkLookup, MusicBrainzError> {
-        self.rate.acquire().await;
-        let url = format!("{MB_API_BASE}/work/{work_mbid}");
+        let url = format!("{}/work/{work_mbid}", self.base);
         let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .query(&[("inc", "url-rels"), ("fmt", "json")])
-            .send()
+            .get(&url, &[("inc", "url-rels"), ("fmt", "json")])
             .await?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(MusicBrainzError::Status { status, body });
-        }
         let body: WorkLookupResponse = resp
             .json()
             .await
@@ -562,27 +601,14 @@ impl MusicBrainzClient {
         &self,
         release_mbid: &str,
     ) -> Result<ReleaseCreditsLookup, MusicBrainzError> {
-        self.rate.acquire().await;
-        let url = format!("{MB_API_BASE}/release/{release_mbid}");
-        let resp = self
-            .http
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, &self.user_agent)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .query(&[
+        let url = format!("{}/release/{release_mbid}", self.base);
+        let resp = self.get(&url, &[
                 (
                     "inc",
                     "artist-credits+labels+recordings+work-rels+recording-level-rels+artist-rels",
                 ),
                 ("fmt", "json"),
-            ])
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(MusicBrainzError::Status { status, body });
-        }
+            ]).await?;
         let body: ReleaseCreditsResponse = resp
             .json()
             .await
@@ -1179,6 +1205,157 @@ fn first_work_mbid(relations: &[RecordingRelation]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Serve `answers` in order, one per connection, from a
+    /// listener on the loopback address; every later request
+    /// gets the last answer again. Returns the base URL and a
+    /// counter of the requests received.
+    async fn serve(
+        answers: Vec<(u16, Option<&'static str>, &'static str)>,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                let (status, retry_after, body) =
+                    answers[n.min(answers.len() - 1)];
+                let mut buf = [0u8; 4096];
+                let mut got = Vec::new();
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => got.extend_from_slice(&buf[..k]),
+                    }
+                }
+                let extra = retry_after
+                    .map(|v| format!("Retry-After: {v}\r\n"))
+                    .unwrap_or_default();
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n{extra}\r\n{body}",
+                    body.len(),
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (base, seen)
+    }
+
+    fn client_for(base: String) -> MusicBrainzClient {
+        MusicBrainzClient {
+            http: Client::new(),
+            rate: Arc::new(RateLimiter::new(Duration::from_millis(1))),
+            user_agent: "evo-device-audio/test".to_string(),
+            base,
+        }
+    }
+
+    const ARTIST: &str =
+        r#"{"artists":[{"id":"mbid-1","name":"Abba","score":100}]}"#;
+
+    #[tokio::test]
+    async fn a_busy_answer_is_waited_out_and_the_request_sent_again() {
+        let (base, seen) = serve(vec![
+            (503, Some("0"), "{}"),
+            (500, Some("0"), ""),
+            (200, None, ARTIST),
+        ])
+        .await;
+        let hit = client_for(base)
+            .search_artist("Abba")
+            .await
+            .expect("the third answer is the result")
+            .expect("one artist");
+        assert_eq!(hit.artist_mbid, "mbid-1");
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_every_time_is_returned_as_the_status() {
+        let (base, seen) = serve(vec![(503, Some("0"), "busy")]).await;
+        let err = client_for(base).search_artist("Abba").await.unwrap_err();
+        match err {
+            MusicBrainzError::Status { status, body } => {
+                assert_eq!(status, 503);
+                assert_eq!(body, "busy");
+            }
+            other => panic!("expected a status error, got {other:?}"),
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 1 + RETRIES as usize);
+    }
+
+    #[tokio::test]
+    async fn a_client_side_error_status_is_not_sent_again() {
+        let (base, seen) = serve(vec![(404, None, "none")]).await;
+        let err = client_for(base).lookup_artist("mbid-1").await.unwrap_err();
+        assert!(matches!(err, MusicBrainzError::Status { status: 404, .. }));
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_wait_is_the_named_seconds_capped_or_one_second() {
+        use reqwest::StatusCode as S;
+        let busy = S::SERVICE_UNAVAILABLE;
+        assert_eq!(
+            musicbrainz_retry_wait(0, busy, None),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            musicbrainz_retry_wait(0, busy, Some("1")),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(
+            musicbrainz_retry_wait(1, busy, Some(" 3 ")),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            musicbrainz_retry_wait(0, busy, Some("3600")),
+            Some(RETRY_WAIT_MAX)
+        );
+        assert_eq!(
+            musicbrainz_retry_wait(
+                0,
+                busy,
+                Some("Wed, 21 Oct 2026 07:28:00 GMT")
+            ),
+            Some(RETRY_WAIT)
+        );
+    }
+
+    #[test]
+    fn only_server_side_statuses_are_sent_again_and_only_so_often() {
+        use reqwest::StatusCode as S;
+        for status in [
+            S::INTERNAL_SERVER_ERROR,
+            S::BAD_GATEWAY,
+            S::SERVICE_UNAVAILABLE,
+            S::GATEWAY_TIMEOUT,
+        ] {
+            assert!(musicbrainz_retry_wait(0, status, None).is_some());
+            assert!(musicbrainz_retry_wait(RETRIES - 1, status, None).is_some());
+            assert!(musicbrainz_retry_wait(RETRIES, status, None).is_none());
+        }
+        for status in [
+            S::OK,
+            S::BAD_REQUEST,
+            S::NOT_FOUND,
+            S::TOO_MANY_REQUESTS,
+            S::NOT_IMPLEMENTED,
+        ] {
+            assert!(musicbrainz_retry_wait(0, status, None).is_none());
+        }
+    }
 
     #[test]
     fn classify_recording_type_prefers_live_over_compilation() {

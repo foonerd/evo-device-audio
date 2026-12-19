@@ -395,6 +395,7 @@ impl ShelfBundle {
             crate::dlna_index::INDEX_TICK,
             crate::dlna_index::INDEX_BROWSE_GAP,
             crate::dlna_index::INDEX_MAX_BROWSES,
+            crate::dlna_index::INDEX_SETTLE,
         ));
 
         let scan_settle = Some(crate::scan_door::spawn_settle(

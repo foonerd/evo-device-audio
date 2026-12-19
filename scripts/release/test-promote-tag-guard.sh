@@ -31,6 +31,12 @@ pass() { printf 'test-promote-tag-guard OK: %s\n' "$*" >&2; }
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
+# promote.sh refuses at its preconditions without a private identifier
+# list. A stand-in is enough here: no run below reaches the leak step.
+printf '%s\t%s\t%s\n' "Stand-in class" 'zz-standin-[0-9]+' "zz-standin-$((3 + 4))" \
+    > "${WORK}/standin-list.tsv"
+export EVO_PRIVATE_IDENTIFIER_LIST="${WORK}/standin-list.tsv"
+
 export GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
 export GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null

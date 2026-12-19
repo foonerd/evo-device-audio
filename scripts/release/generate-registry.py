@@ -7,6 +7,7 @@ Usage:
     generate-registry.py --artefacts PATH --channel dev|test|prod
                          --triple TRIPLE --base-url URL --out FILE
                          [--valid-days N] [--now RFC3339]
+                         [--root DIR] [--fingerprint sha256:HEX]
 
 Reads the channel pointer file `channels/<channel>.toml` on an
 artefacts checkout and writes the steward's plugin-registry manifest
@@ -20,7 +21,10 @@ channel and triple.
 - Only `org.evoframework.*` plugins on the out-of-process ship list
   (`dist/scripts/lib/oop-plugins.sh`) are listed. Other pieces the
   pointer file names, such as `evo-device-audio`, are not plugins and
-  are left out.
+  are left out. `--root` names the source tree whose ship list is read;
+  it defaults to the tree this script is in.
+- The manifest pins the key that will sign it: `--fingerprint`, which
+  defaults to the commons key.
 - A plugin pointer with no cut, a named bundle that is not on the
   plane, a bundle whose own name differs, or a version that is not
   semver refuses the whole manifest. Nothing is written in part.
@@ -63,11 +67,14 @@ def fail(message: str) -> None:
     sys.exit(1)
 
 
-def ship_list() -> set[str]:
-    """The plugin names in the out-of-process ship list."""
-    names = set(re.findall(r'"(org\.evoframework\.[^:"]+):', SHIP_LIST.read_text()))
+def ship_list(root: Path) -> set[str]:
+    """The plugin names in the out-of-process ship list of the tree at `root`."""
+    path = root / SHIP_LIST.relative_to(REPO_ROOT)
+    if not path.is_file():
+        fail(f"no ship list at {path}")
+    names = set(re.findall(r'"(org\.evoframework\.[^:"]+):', path.read_text()))
     if not names:
-        fail(f"no plugin names found in {SHIP_LIST}")
+        fail(f"no plugin names found in {path}")
     return names
 
 
@@ -113,7 +120,11 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--valid-days", type=int, default=90)
     parser.add_argument("--now", default=None)
+    parser.add_argument("--root", type=Path, default=REPO_ROOT)
+    parser.add_argument("--fingerprint", default=FINGERPRINT)
     args = parser.parse_args()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.fingerprint):
+        fail("fingerprint is not sha256:<64 hex>")
 
     base = args.base_url.rstrip("/")
     if not base.startswith("https://"):
@@ -132,7 +143,7 @@ def main() -> None:
     )
     if pointers.get("channel") != args.channel:
         fail(f"channels/{args.channel}.toml names channel {pointers.get('channel')!r}")
-    shipped = ship_list()
+    shipped = ship_list(args.root)
 
     slug = f"evo-audio-{args.channel}"
     rel = f"registries/{slug}/{args.triple}"
@@ -140,7 +151,7 @@ def main() -> None:
         "[registry]",
         f"name = {toml_string(slug)}",
         f"maintainer = {toml_string('org.evoframework')}",
-        f"public_key_fingerprint = {toml_string(FINGERPRINT)}",
+        f"public_key_fingerprint = {toml_string(args.fingerprint)}",
         f"schema_version = {SCHEMA_VERSION}",
         f"generated_at = {toml_string(now.strftime('%Y-%m-%dT%H:%M:%SZ'))}",
         f"expires_at = {toml_string(expires.strftime('%Y-%m-%dT%H:%M:%SZ'))}",

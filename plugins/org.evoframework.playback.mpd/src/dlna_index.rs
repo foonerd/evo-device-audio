@@ -56,6 +56,12 @@ pub(crate) const INDEX_RETRY: Duration = Duration::from_secs(300);
 /// How often the worker looks for a source that is due.
 pub(crate) const INDEX_TICK: Duration = Duration::from_secs(20);
 
+/// How long after the worker starts a source that will not browse is
+/// taken as the player still starting. The steward answers no request
+/// from a plugin until it has admitted every plugin, and the worker's
+/// first look falls inside that time.
+pub(crate) const INDEX_SETTLE: Duration = Duration::from_secs(120);
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -88,6 +94,9 @@ struct Inner {
     walking: HashSet<String>,
     /// When a walk of the source last started, for the retry pause.
     last_attempt_ms: HashMap<String, u64>,
+    /// Until when a source that will not browse is taken as the
+    /// player still starting. Not set until the worker runs.
+    settle_until: Option<tokio::time::Instant>,
     path: Option<PathBuf>,
 }
 
@@ -192,6 +201,28 @@ impl DlnaIndex {
                     >= INDEX_REFRESH.as_millis() as u64
             }
         }
+    }
+
+    /// Open the window in which a source that will not browse is
+    /// taken as the player still starting.
+    pub(crate) async fn begin_settling(&self, window: Duration) {
+        self.inner.lock().await.settle_until =
+            Some(tokio::time::Instant::now() + window);
+    }
+
+    /// Whether that window is open.
+    async fn settling(&self) -> bool {
+        self.inner
+            .lock()
+            .await
+            .settle_until
+            .is_some_and(|until| tokio::time::Instant::now() < until)
+    }
+
+    /// Take back the note that a walk of the source started, so the
+    /// source is due again at the worker's next look.
+    async fn forget_attempt(&self, source_id: &str) {
+        self.inner.lock().await.last_attempt_ms.remove(source_id);
     }
 
     async fn begin(&self, source_id: &str, now_ms: u64) -> bool {
@@ -417,6 +448,11 @@ pub(crate) async fn walk_source(
 
 /// Walk one source and keep the result. A source already being
 /// walked is left alone; a walk that fails keeps the old index.
+///
+/// A source that will not browse is reported and tried again after
+/// [`INDEX_RETRY`]. While the player is still starting (see
+/// [`INDEX_SETTLE`]) it is not reported and stays due, so the worker
+/// asks again at its next look.
 pub(crate) async fn refresh_source(
     ctx: &LibraryContext,
     record: &SourceRecord,
@@ -449,13 +485,25 @@ pub(crate) async fn refresh_source(
                 Some(i)
             }
             Err(e) => {
-                tracing::warn!(
-                    plugin = PLUGIN_NAME,
-                    source_id = %record.id,
-                    error = %e,
-                    "dlna search index: the source would not browse; \
-                     asking again later"
-                );
+                if ctx.dlna_index.settling().await {
+                    tracing::debug!(
+                        plugin = PLUGIN_NAME,
+                        source_id = %record.id,
+                        error = %e,
+                        "dlna search index: the source would not browse \
+                         while the player was starting; asking again at \
+                         the next look"
+                    );
+                    ctx.dlna_index.forget_attempt(&record.id).await;
+                } else {
+                    tracing::warn!(
+                        plugin = PLUGIN_NAME,
+                        source_id = %record.id,
+                        error = %e,
+                        "dlna search index: the source would not browse; \
+                         asking again later"
+                    );
+                }
                 None
             }
         };
@@ -496,17 +544,20 @@ impl DlnaIndexHandle {
 }
 
 /// Spawn the worker that keeps the indexes. It looks every `tick`,
-/// and at once when a search asks.
+/// and at once when a search asks. For `settle` after it starts, a
+/// source that will not browse is taken as the player still starting.
 pub(crate) fn spawn_index_worker(
     ctx: LibraryContext,
     tick: Duration,
     gap: Duration,
     max_browses: usize,
+    settle: Duration,
 ) -> DlnaIndexHandle {
     let shutdown = Arc::new(Notify::new());
     let task_shutdown = Arc::clone(&shutdown);
     let wake = Arc::clone(&ctx.dlna_index.wake);
     let task = tokio::spawn(async move {
+        ctx.dlna_index.begin_settling(settle).await;
         let mut ticker = tokio::time::interval(tick);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

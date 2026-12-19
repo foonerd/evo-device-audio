@@ -22,6 +22,8 @@
 //!   is per-second; burst capacity is 1 (strict rate limiting,
 //!   no bursty compensation). Multiple in-flight callers await
 //!   sequentially.
+//! - [`SingleFlight`] — one computation per key at a time; callers
+//!   that ask for the same key while it runs receive its outcome.
 //! - [`musicbrainz`] — MusicBrainz JSON API client (search
 //!   releases, look up release+release-group). Governs the API's
 //!   1 req/sec cap via a shared `RateLimiter`, threads the
@@ -43,6 +45,7 @@ pub mod lastfm;
 pub mod lrclib;
 pub mod musicbrainz;
 pub mod rate_limit;
+pub mod single_flight;
 pub mod theaudiodb;
 pub mod wikidata;
 pub mod wikipedia;
@@ -68,15 +71,16 @@ pub use lastfm::{
 };
 pub use lrclib::{LrclibClient, LrclibError, LyricsHit};
 pub use musicbrainz::{
-    parse_deezer_artist_id, ArtistLookup, ArtistSearchHit, MusicBrainzClient,
-    MusicBrainzError, ReleaseCreditsLookup, TrackCredits, WorkLookup,
-    WorkSearchHit,
+    musicbrainz_retry_wait, parse_deezer_artist_id, retry_after_of,
+    ArtistLookup, ArtistSearchHit, MusicBrainzClient, MusicBrainzError,
+    ReleaseCreditsLookup, TrackCredits, WorkLookup, WorkSearchHit,
 };
 pub use rate_limit::RateLimiter;
 /// Re-export of the concrete HTTPS client type
 /// [`build_http_client`] returns, so callers can name the type in
 /// helper signatures without taking a direct `reqwest` dep.
 pub use reqwest::Client as HttpClient;
+pub use single_flight::SingleFlight;
 pub use theaudiodb::{
     AlbumNotesHit as TheAudioDbAlbumNotesHit,
     ArtistBioHit as TheAudioDbArtistBioHit, TheAudioDbClient, TheAudioDbError,

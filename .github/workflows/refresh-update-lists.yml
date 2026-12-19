@@ -1,0 +1,97 @@
+# Refresh: keep the lists a device's update check reads from
+# expiring.
+#
+# A channel's plugin registry and host-files document carry an
+# expiry, and a device refuses an expired document. They are
+# written when the channel pointer moves (promote.yml). This
+# workflow writes them again for every channel whose lists are
+# missing or have no more than MARGIN_DAYS left, so a channel that
+# has not moved for a while keeps valid lists. A run that finds
+# every list inside its validity writes and pushes nothing.
+#
+# A push that is rejected because the plane moved meanwhile starts
+# again from the plane as it then is; a promote that landed in
+# between has already written that channel's lists.
+name: refresh-update-lists
+
+"on":
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch: {}
+
+concurrency:
+  group: refresh-update-lists
+  cancel-in-progress: false
+
+env:
+  ARTEFACTS_REPO: foonerd/evo-device-audio-artefacts
+  COMMIT_USER: evo-device-audio CI
+  COMMIT_EMAIL: ci@evoframework.org
+  MARGIN_DAYS: "60"
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Write the lists that are missing or near expiry
+        env:
+          PLUGIN_SIGNING_KEY_PEM: ${{ secrets.PLUGIN_SIGNING_KEY_PEM }}
+          GH_TOKEN: ${{ secrets.ARTEFACTS_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PLUGIN_SIGNING_KEY_PEM" ]; then
+            echo "::error::PLUGIN_SIGNING_KEY_PEM is empty or unset"
+            exit 1
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::ARTEFACTS_PUSH_TOKEN is empty or unset"
+            exit 1
+          fi
+          LISTS="$GITHUB_WORKSPACE/scripts/release/write-update-lists.sh"
+          if [ ! -f "$LISTS" ]; then
+            echo "::error::scripts/release/write-update-lists.sh is not in this checkout; the update lists cannot be written"
+            exit 1
+          fi
+          umask 077
+          printenv PLUGIN_SIGNING_KEY_PEM > /tmp/key.pem
+          trap 'shred -u /tmp/key.pem 2>/dev/null || true' EXIT
+
+          git config --global user.name "${COMMIT_USER}"
+          git config --global user.email "${COMMIT_EMAIL}"
+
+          for attempt in 1 2 3; do
+            ART="/tmp/artefacts-${attempt}"
+            git clone "https://x-access-token:${GH_TOKEN}@github.com/${ARTEFACTS_REPO}.git" "$ART"
+            for CHANNEL in dev test prod; do
+              if [ -f "$ART/channels/${CHANNEL}.toml" ]; then
+                bash "$LISTS" --artefacts "$ART" --channel "$CHANNEL" \
+                    --key /tmp/key.pem --source-repo "$GITHUB_WORKSPACE" \
+                    --only-if-expiring-within "$MARGIN_DAYS"
+              else
+                echo "no pointer file for ${CHANNEL}; nothing to refresh"
+              fi
+            done
+            cd "$ART"
+            if [ -d registries ]; then
+              git add registries/
+            fi
+            if [ -d host-files ]; then
+              git add host-files/
+            fi
+            if git diff --cached --quiet; then
+              echo "Every list is valid for more than ${MARGIN_DAYS} more days; nothing to push."
+              exit 0
+            fi
+            git commit -m "registries: refresh the update lists"
+            if git push origin main; then
+              git show --stat --format= HEAD
+              exit 0
+            fi
+            echo "push rejected (attempt ${attempt}); starting again from the plane as it is now"
+            cd /
+          done
+          echo "::error::failed to push the refreshed lists after retries"
+          exit 1

@@ -51,6 +51,31 @@ check "a rerun restores the allow list from the installer" cmp -s "$DIST_DIR/etc
 check "a rerun keeps the operator's updater.toml" grep -q 'lab.example' "$R/etc/evo-updater/updater.toml"
 check "a rerun keeps a lab key in trust.d" test -f "$R/etc/evo-updater/trust.d/lab.pem"
 
+# The worker is handed the bundle manifest once the helper is placed, only
+# when the manifest names plugin bundles, and its failure is not the
+# install's.
+CALLS="$WORK/worker-calls"
+printf '#!/bin/sh\necho "$@" >> "%s"\n' "$CALLS" > "$BIN/evo-apply-update-worker"
+MAN="$WORK/bundle-manifest.toml"
+printf 'release = "0.1.13.10"\n\n[plugins]\n"org.evoframework.x" = true\n' > "$MAN"
+: > "$CALLS"; EVO_BUNDLE_MANIFEST="$MAN" run evotest >/dev/null
+check "a manifest that names no plugin bundle is not handed to the worker" test ! -s "$CALLS"
+: > "$CALLS"; EVO_BUNDLE_MANIFEST="$WORK/absent.toml" run evotest >/dev/null
+check "no manifest, nothing is handed to the worker" test ! -s "$CALLS"
+printf '\n[plugin_bundles."org.evoframework.x"]\nversion = "0.1.0"\n' >> "$MAN"
+: > "$CALLS"; out="$(EVO_BUNDLE_MANIFEST="$MAN" run evotest 2>&1)"
+check "a manifest with plugin bundles is handed to the placed worker" \
+    test "$(cat "$CALLS")" = "--record-installed $MAN"
+check "the install says the plugins were recorded" grep -q 'recorded the installed plugins' <<< "$out"
+printf '#!/bin/sh\nexit 1\n' > "$BIN/evo-apply-update-worker"
+if out="$(EVO_BUNDLE_MANIFEST="$MAN" run evotest 2>&1)"; then
+    ok "a worker that cannot record does not fail the install"
+else
+    fail "a worker that cannot record does not fail the install"
+fi
+check "and the install says the first check will offer them once" grep -q 'will offer them once' <<< "$out"
+printf '#!/bin/sh\n' > "$BIN/evo-apply-update-worker"
+
 # Refusals.
 if run 'bad user' >/dev/null 2>&1; then fail "a service user with a space is refused"; else ok "a service user with a space is refused"; fi
 if run 'Root;id' >/dev/null 2>&1; then fail "a service user with shell characters is refused"; else ok "a service user with shell characters is refused"; fi

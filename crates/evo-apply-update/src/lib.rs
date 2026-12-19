@@ -12,7 +12,9 @@
 //!   the `evo-apply-update@.service` unit. It does no other work.
 //! - `evo-apply-update-worker` is that unit's process. It runs outside the
 //!   steward's sandbox, takes its trust only from a root-owned chain, and
-//!   installs only what a signed document and a hash chain verified.
+//!   installs only what a signed document and a hash chain verified. An
+//!   installer, as root, also runs it once with `--record-installed
+//!   <bundle manifest>` to record the plugins it has just placed.
 //!
 //! The caller supplies a component name, a version and a channel value.
 //! Every URL, path, key and destination is the worker's own.
@@ -28,6 +30,7 @@ pub mod fetch;
 pub mod grammar;
 pub mod host;
 pub mod packages;
+pub mod record;
 pub mod request;
 pub mod roots;
 pub mod state;

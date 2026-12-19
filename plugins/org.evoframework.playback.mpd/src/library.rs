@@ -7681,10 +7681,20 @@ mod search_tests {
     /// container holds one matching and one non-matching item.
     /// Service `svc-fail` refuses every browse. Service
     /// `svc-deep` answers every container with another container
-    /// and a matching item, for ever.
+    /// and a matching item, for ever. `refuse_next` makes the next
+    /// browses fail whatever the service, the way the steward
+    /// refuses a plugin's requests while it is starting.
     #[derive(Default)]
     struct TreeDispatcher {
         browses: std::sync::Mutex<Vec<String>>,
+        refusals: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TreeDispatcher {
+        fn refuse_next(&self, browses: usize) {
+            self.refusals
+                .store(browses, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     impl ShelfRequestDispatcher for TreeDispatcher {
@@ -7710,7 +7720,20 @@ mod search_tests {
                 .lock()
                 .unwrap()
                 .push(format!("{request_type} {service} {object}"));
+            let refused = self
+                .refusals
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok();
             Box::pin(async move {
+                if refused {
+                    return Err(ShelfDispatchError::SubstrateFailure {
+                        detail: "not taking requests yet".to_string(),
+                    });
+                }
                 if service == "svc-fail" {
                     return Err(ShelfDispatchError::NoPluginOnShelf {
                         shelf: "audio.dlna".to_string(),
@@ -8364,6 +8387,7 @@ mod search_tests {
             Duration::from_secs(3600),
             Duration::ZERO,
             1_000,
+            Duration::ZERO,
         );
         // The first tick of the interval fires at once and finds the
         // source due; wait for the index to appear.
@@ -8378,6 +8402,96 @@ mod search_tests {
         }
         worker.stop().await;
         assert!(warm, "the worker must have indexed the source");
+    }
+
+    fn wall_clock_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    /// While the player is starting, the steward refuses a plugin's
+    /// requests. A source refused in that time does not wait out the
+    /// retry pause: the worker indexes it at a later look.
+    #[tokio::test]
+    async fn the_worker_indexes_a_source_refused_while_the_player_started() {
+        let h = harness(vec![dlna("dlna-plex", "svc-plex")]).await;
+        h.dispatcher.refuse_next(2);
+        let worker = crate::dlna_index::spawn_index_worker(
+            h.ctx.clone(),
+            Duration::from_millis(20),
+            Duration::ZERO,
+            1_000,
+            Duration::from_secs(60),
+        );
+        let mut indexed = false;
+        for _ in 0..150 {
+            if h.ctx
+                .dlna_index
+                .search("dlna-plex", |_| true)
+                .await
+                .is_some()
+            {
+                indexed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        worker.stop().await;
+        assert!(indexed, "the source must be indexed once it browses");
+        let roots = h
+            .dispatcher
+            .browses
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|b| b.as_str() == "source.dlna.browse svc-plex 0")
+            .count();
+        assert_eq!(roots, 3, "two refused looks, then the walk");
+    }
+
+    /// With no worker running there is no start to wait for: a source
+    /// that will not browse waits out the retry pause.
+    #[tokio::test]
+    async fn a_source_refused_outside_the_start_waits_out_the_retry_pause() {
+        let h = harness(vec![dlna("dlna-plex", "svc-plex")]).await;
+        h.dispatcher.refuse_next(1);
+        index_all(&h).await;
+        assert!(
+            !h.ctx.dlna_index.due("dlna-plex", wall_clock_ms()).await,
+            "not due again inside the retry pause"
+        );
+        assert!(h
+            .ctx
+            .dlna_index
+            .search("dlna-plex", |_| true)
+            .await
+            .is_none());
+    }
+
+    /// The start is a window, and it closes: inside it a refused
+    /// source stays due, after it the retry pause applies.
+    #[tokio::test]
+    async fn a_refused_source_stays_due_only_while_the_player_starts() {
+        let h = harness(vec![dlna("dlna-plex", "svc-plex")]).await;
+        h.ctx
+            .dlna_index
+            .begin_settling(Duration::from_millis(200))
+            .await;
+        h.dispatcher.refuse_next(1);
+        index_all(&h).await;
+        assert!(
+            h.ctx.dlna_index.due("dlna-plex", wall_clock_ms()).await,
+            "due at the next look while the player starts"
+        );
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        h.dispatcher.refuse_next(1);
+        index_all(&h).await;
+        assert!(
+            !h.ctx.dlna_index.due("dlna-plex", wall_clock_ms()).await,
+            "the retry pause applies once the start is over"
+        );
     }
 
     /// An online DLNA source is searched through its browse: the

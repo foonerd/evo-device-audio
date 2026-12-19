@@ -15,6 +15,11 @@
 # Manifest-only stubs under pieces/ do not count. Rollback is
 # the same pointer move, back to a version that is still on disk.
 #
+# The lists a device's update check reads follow the pointer: the
+# plugin registry and the host-files document for the channel are
+# written and signed by scripts/release/write-update-lists.sh and
+# pushed in the same commit as the pointer.
+#
 # Concurrency is per channel so two promotes cannot reject each
 # other on artefacts main (2026-11-22 FAIL).
 name: promote
@@ -76,6 +81,7 @@ jobs:
           fi
           umask 077
           printenv PLUGIN_SIGNING_KEY_PEM > /tmp/key.pem
+          trap 'shred -u /tmp/key.pem 2>/dev/null || true' EXIT
 
           git config --global user.name "${COMMIT_USER}"
           git config --global user.email "${COMMIT_EMAIL}"
@@ -134,9 +140,22 @@ jobs:
               -in "$CFILE" \
               -out "${CFILE%.toml}.sig"
 
+          # The update lists for this channel, from the pointer file
+          # just written and the source tree at the cut's tag.
+          LISTS="$GITHUB_WORKSPACE/scripts/release/write-update-lists.sh"
+          if [ ! -f "$LISTS" ]; then
+            echo "::error::scripts/release/write-update-lists.sh is not in this checkout; the update lists cannot be written"
+            exit 1
+          fi
+          bash "$LISTS" --artefacts "$ART" --channel "$CHANNEL" \
+              --key /tmp/key.pem --source-repo "$GITHUB_WORKSPACE"
+
           shred -u /tmp/key.pem
 
-          git add channels/
+          git add channels/ registries/
+          if [ -d host-files ]; then
+            git add host-files/
+          fi
           if [ "$PIECE" = "__cut__" ]; then
             MSG="promote: cut ${VERSION} -> ${CHANNEL} (steward + OOP plugins)"
           else

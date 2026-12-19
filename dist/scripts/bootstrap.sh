@@ -1125,12 +1125,10 @@ fi
 # declares `probe_kind = "off"` — no third-party connectivity
 # probing without explicit operator opt-in.
 #
-# The multi-room plugin's distribution-tier default is rendered from
-# `--multiroom-role` / `--multiroom-group-id` /
-# `--multiroom-source-pcm` / `--multiroom-alsa-pcm` flags. When
-# `--multiroom-role` is unset, no multi-room config is written
-# (the operator configures it later via the UI's first-boot
-# wizard or by re-running the bootstrap with the flags).
+# The multi-room plugin's distribution-tier default (2.6b) is the
+# shipped template, role=auto; it does not read the role flags. The
+# `--multiroom-*` flags (role, group id, source pcm, alsa pcm) are read
+# only by 2.6c.
 install -d -m 0755 -o root -g root "$PLUGINS_D_DIR"
 chown "$SERVICE_USER:$SERVICE_USER" "$PLUGINS_D_DIR"
 
@@ -1177,13 +1175,14 @@ fi
 
 # 2.6b — multiroom plugin distribution-tier default
 #
-# Install the unconditional default (role=auto, no group, no
-# PCM beyond the distribution-standard `alsa_pcm = "evo"`)
-# so every freshly-installed device admits the multiroom
-# plugin against an explicit on-disk config file rather than
-# against the plugin's internal Default impl. The
-# operator-gestured `--multiroom-role=...` path below
-# overwrites this default when an explicit role is provided.
+# Install the default (role=auto, no group, no PCM beyond the
+# distribution-standard `alsa_pcm = "evo"`) only when the file
+# is absent, so every freshly-installed device admits the
+# multiroom plugin against an explicit on-disk config file
+# rather than against the plugin's internal Default impl. A
+# file that is already there is kept. The operator-gestured
+# `--multiroom-role=...` path below (2.6c) still writes the
+# file when an explicit role is provided.
 # Operator-visible state must live in files the operator can
 # read and edit; relying on an implicit code-side Default is
 # a configuration smell that leaves the operator guessing
@@ -2022,9 +2021,11 @@ else
 fi
 
 # Multiroom plugin config: presence + role honesty. The
-# distribution-tier default ships unconditionally (role=auto)
-# so the missing-file case below should only fire when the
-# operator explicitly set EVO_INSTALL_MULTIROOM_PLUGIN_CONFIG=0.
+# distribution-tier default (role=auto) is written only when
+# the file is absent, and an explicit --multiroom-role still
+# writes the file (2.6c), so the missing-file case below
+# should only fire when the operator explicitly set
+# EVO_INSTALL_MULTIROOM_PLUGIN_CONFIG=0.
 if [[ -f /etc/evo/plugins.d/org.evoframework.multiroom.evo-native.toml ]]; then
     MR_ROLE="$(grep -E '^role' \
         /etc/evo/plugins.d/org.evoframework.multiroom.evo-native.toml \

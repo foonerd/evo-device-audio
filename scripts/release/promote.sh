@@ -119,6 +119,15 @@ MOVE_ENG_TAG=0
 # Staging cargo gates use the public CI MSRV, not the host default.
 TOOLCHAIN="${CARGO_TOOLCHAIN:-1.85}"
 
+# Every commit and tag this script makes carries the release
+# identity, whatever the checkout or the machine is set to.
+RELEASE_COMMIT_NAME="Just a nerd"
+RELEASE_COMMIT_EMAIL="157698061+foonerd@users.noreply.github.com"
+export GIT_AUTHOR_NAME="${RELEASE_COMMIT_NAME}"
+export GIT_AUTHOR_EMAIL="${RELEASE_COMMIT_EMAIL}"
+export GIT_COMMITTER_NAME="${RELEASE_COMMIT_NAME}"
+export GIT_COMMITTER_EMAIL="${RELEASE_COMMIT_EMAIL}"
+
 print_usage() {
     sed -n '2,/^# Refuses/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
@@ -364,6 +373,13 @@ if ! git rev-parse --verify --quiet "refs/tags/${PREV_TAG}" >/dev/null; then
 fi
 
 cd "${ENG_REPO_ROOT}"
+
+# The leak step reads the private identifier list. Refuse now, not
+# after the staging build, when it cannot be read.
+if [[ -z "${EVO_PRIVATE_IDENTIFIER_LIST:-}" || ! -r "${EVO_PRIVATE_IDENTIFIER_LIST}" ]]; then
+    log_error "EVO_PRIVATE_IDENTIFIER_LIST must name the private identifier list; the leak step cannot run without it"
+    exit 3
+fi
 
 log_step "Preconditions OK"
 log_step "  eng tag:        ${TAG}"
@@ -612,21 +628,24 @@ PY
 
 log_step "Step 4/8: Running leak-grep on staging tree"
 
-(
-    cd "${STAGE_DIR}"
-    if [[ -x "scripts/preflight/check-public-leaks.sh" ]]; then
-        bash scripts/preflight/check-public-leaks.sh
-    else
-        log_error "staging tree missing leak-grep script"
-        exit 4
-    fi
-    if [[ -x "scripts/preflight/check-public-leaks-positive.sh" ]]; then
-        log_step "Step 4b/8: Running leak positive-control on staging tree"
-        bash scripts/preflight/check-public-leaks-positive.sh
-    else
-        log_warn "staging tree has no check-public-leaks-positive.sh; skipping positive control"
-    fi
-)
+# The staging tree is extracted with git archive and is not a git
+# checkout, so the gate reads it from the file system (--tree). The
+# gate and its positive control are the eng checkout's own: the
+# staging tree is the subject of the scan, not the source of the
+# scanner. The control runs first; a gate that has not just been
+# shown to fire, in the mode used here, proves nothing by passing.
+# Both read the private identifier list and fail without it; neither
+# is given --public-classes-only here.
+LEAK_GATE="${ENG_REPO_ROOT}/scripts/preflight/check-public-leaks.sh"
+LEAK_CONTROL="${ENG_REPO_ROOT}/scripts/preflight/check-public-leaks-positive.sh"
+if [[ ! -x "${LEAK_GATE}" || ! -x "${LEAK_CONTROL}" ]]; then
+    log_error "leak gate or its positive control missing under ${ENG_REPO_ROOT}/scripts/preflight"
+    exit 4
+fi
+log_step "Step 4a/8: Leak positive-control (checkout and plain tree)"
+bash "${LEAK_CONTROL}"
+log_step "Step 4b/8: Leak gate over every file of the staging tree"
+bash "${LEAK_GATE}" --tree "${STAGE_DIR}"
 
 # -------------------------------------------------------------
 # 5. fmt + clippy + test on staging tree
@@ -732,6 +751,20 @@ log_step "Step 8/8: Applying staging to public main"
     git commit -m "release ${TAG}"
     promote_apply_tag "${TAG}" "${ALLOW_RETAG}" "${MOVE_ENG_TAG}"
 )
+
+# What is about to be published besides the tree: the commits this
+# run adds to the public branch, and the tag. Read before the
+# no-push exit too, because a reviewed checkout is pushed by hand.
+OUTGOING_BASE="refs/tags/${PREV_TAG}"
+if git -C "${PUBLIC_REPO}" rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+    OUTGOING_BASE="refs/remotes/origin/main"
+fi
+if ! bash "${ENG_REPO_ROOT}/scripts/release/check-release-commits.sh" \
+    --repo "${PUBLIC_REPO}" --range "${OUTGOING_BASE}..HEAD" --tag "${TAG}" \
+    --name "${RELEASE_COMMIT_NAME}" --email "${RELEASE_COMMIT_EMAIL}"; then
+    log_error "the commit or the tag about to be published did not pass; nothing was pushed"
+    exit 4
+fi
 
 log_step "Public main updated; tag ${TAG} created locally"
 

@@ -33,7 +33,7 @@
 //! - **volumio_meta (artistArt mode)** — anonymous, hosted meta
 //!   proxy at `meta.volumio.org`. Provides a single artist image
 //!   URL. Cache-safe.
-//! - **theaudiodb** — anonymous keyless test key. Provides an
+//! - **theaudiodb** — anonymous keyless free key. Provides an
 //!   artist thumbnail URL alongside its bio content (the bio
 //!   verb consumes the bio; this cascade consumes the thumb).
 //!   Cache-safe.

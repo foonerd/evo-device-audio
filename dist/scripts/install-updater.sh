@@ -15,6 +15,13 @@
 #   /var/lib/evo-updater/
 #   /etc/sudoers.d/evo-apply-update
 #
+# When the bundle it is run from carries a bundle manifest (the file next
+# to dist/), the worker is then run once with --record-installed on it: the
+# plugins the installer has just placed are recorded as applied, so the
+# first check does not offer the box its own install. A manifest that names
+# no plugin bundle, or none at all (a source tree), records nothing. A
+# failure there is reported and does not fail the install.
+#
 # With --fix-opt-ownership it also makes /opt/evo, /opt/evo/bin and
 # /opt/evo/plugins root-owned. A fresh install already does; a box that
 # drifted (service-user-owned) is refused by the worker until this runs.
@@ -25,6 +32,8 @@
 #
 # EVO_INSTALL_ROOT=<dir> prefixes every path (tests); then neither root nor
 # systemd is required and ownership is left to the caller.
+# EVO_BUNDLE_MANIFEST=<file> names the bundle manifest (default: the
+# bundle-manifest.toml next to the dist directory).
 
 set -euo pipefail
 
@@ -103,5 +112,18 @@ if [[ "$FIX_OPT" -eq 1 && -z "$ROOT" ]]; then
 fi
 if [[ -z "$ROOT" ]] && command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
     systemctl daemon-reload
+fi
+
+# Record the plugins this install placed. The worker checks each against
+# the box before it records it; this script only hands it the manifest.
+BUNDLE_MANIFEST="${EVO_BUNDLE_MANIFEST:-$DIST_DIR/../bundle-manifest.toml}"
+if [[ -f "$BUNDLE_MANIFEST" ]] && grep -q '^\[plugin_bundles\.' "$BUNDLE_MANIFEST"; then
+    if "$ROOT/usr/libexec/evo-apply-update/evo-apply-update-worker" \
+            --record-installed "$BUNDLE_MANIFEST"; then
+        echo "[install-updater] recorded the installed plugins from $BUNDLE_MANIFEST"
+    else
+        echo "[install-updater] WARN: the installed plugins were not recorded;" \
+             "the first update check will offer them once" >&2
+    fi
 fi
 echo "[install-updater] placed the updater helper (service user: $SERVICE_USER)"

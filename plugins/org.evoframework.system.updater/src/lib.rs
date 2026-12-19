@@ -104,15 +104,29 @@ pub trait Runner: Send + Sync {
     fn run(&self, args: &[String]) -> Result<String, String>;
 }
 
+/// The environment the wrapper request is started with: nothing of the
+/// plugin's own, and a fixed search path and locale. It is never empty:
+/// sudo is not started with no environment at all.
+pub const REQUEST_ENV: [(&str, &str); 2] =
+    [("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"), ("LANG", "C")];
+
+/// The request command: `sudo -n -- /usr/local/bin/evo-apply-update <args>`
+/// with [`REQUEST_ENV`] as its whole environment.
+pub fn request_command(args: &[String]) -> Command {
+    let mut cmd = Command::new("/usr/bin/sudo");
+    cmd.env_clear()
+        .envs(REQUEST_ENV)
+        .args(["-n", "--", WRAPPER])
+        .args(args);
+    cmd
+}
+
 /// The real runner: `sudo -n -- /usr/local/bin/evo-apply-update <args>`.
 pub struct SudoRunner;
 
 impl Runner for SudoRunner {
     fn run(&self, args: &[String]) -> Result<String, String> {
-        let out = Command::new("/usr/bin/sudo")
-            .env_clear()
-            .args(["-n", "--", WRAPPER])
-            .args(args)
+        let out = request_command(args)
             .output()
             .map_err(|e| format!("sudo could not be run: {e}"))?;
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();

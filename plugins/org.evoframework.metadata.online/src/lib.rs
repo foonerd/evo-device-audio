@@ -102,9 +102,12 @@ use tokio::task::JoinHandle;
 
 use evo_online_providers::{
     build_http_client,
-    theaudiodb::{TheAudioDbClient, THEAUDIODB_KEYLESS_API_KEY},
+    theaudiodb::{
+        TheAudioDbClient, THEAUDIODB_KEYLESS_API_KEY,
+        THEAUDIODB_KEYLESS_MIN_INTERVAL,
+    },
     DiscogsClient, GeniusClient, LastfmClient, LrclibClient, MusicBrainzClient,
-    RateLimiter, WikidataClient, WikipediaClient,
+    RateLimiter, SingleFlight, WikidataClient, WikipediaClient,
 };
 use evo_plugin_sdk::contract::{
     BuildInfo, HealthReport, LoadContext, Plugin, PluginDescription,
@@ -346,7 +349,7 @@ pub struct MetadataOnlinePlugin {
     wikipedia_client: Option<WikipediaClient>,
     wikidata_client: Option<WikidataClient>,
     /// TheAudioDB keyless client (bio + album review text). No
-    /// vault key today; the client wraps the community test key
+    /// vault key today; the client wraps the community free key
     /// documented on TheAudioDB's site. If the operator later
     /// obtains a paid key, this slot upgrades to the same
     /// `Arc<RwLock<Option<..>>>` pattern as Last.fm / Discogs /
@@ -405,6 +408,24 @@ pub struct MetadataOnlinePlugin {
     /// old subscriptions.
     reactor_tasks: Vec<JoinHandle<()>>,
     requests_handled: std::sync::atomic::AtomicU64,
+    /// Query requests in progress, keyed by request type and payload.
+    /// Every surface showing a track asks for the same biography,
+    /// notes and lyrics at the same moment; a request that arrives
+    /// while an identical one is being answered receives that answer
+    /// instead of queueing its own provider calls behind the same
+    /// rate limiters. The outcome is the response body, or the
+    /// message of the permanent error the request ended with.
+    inflight: SingleFlight<Result<Vec<u8>, String>>,
+}
+
+/// Longest a request waits for an identical request that is already
+/// being answered before it runs its own lookup.
+const INFLIGHT_WAIT_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Key under which identical concurrent query requests share one
+/// answer: the request type and the payload bytes.
+fn inflight_key(request_type: &str, payload: &[u8]) -> String {
+    format!("{request_type}\n{}", String::from_utf8_lossy(payload))
 }
 
 impl MetadataOnlinePlugin {
@@ -438,6 +459,7 @@ impl MetadataOnlinePlugin {
             credential_vault: None,
             reactor_tasks: Vec::new(),
             requests_handled: std::sync::atomic::AtomicU64::new(0),
+            inflight: SingleFlight::new(INFLIGHT_WAIT_DEADLINE),
         }
     }
 
@@ -681,13 +703,15 @@ impl Plugin for MetadataOnlinePlugin {
                 wikimedia_rate,
                 self.config.musicbrainz_user_agent.clone(),
             ));
-            // TheAudioDB anonymous baseline (keyless test key).
-            // Shares the MusicBrainz rate limiter's 1-req/sec
-            // cadence — TheAudioDB is a small-team database on a
-            // best-effort SLA; hammering it is antisocial and
-            // the test key is a shared community resource.
+            // TheAudioDB anonymous baseline (keyless free key).
+            // Paced no faster than the free key's allowance, and
+            // no faster than the configured MusicBrainz cadence —
+            // TheAudioDB is a small-team database on a best-effort
+            // SLA and the free key is a shared community resource.
             let theaudiodb_rate = Arc::new(RateLimiter::new(
-                self.config.musicbrainz_min_interval,
+                self.config
+                    .musicbrainz_min_interval
+                    .max(THEAUDIODB_KEYLESS_MIN_INTERVAL),
             ));
             self.theaudiodb_client = Some(TheAudioDbClient::new(
                 http.clone(),
@@ -1004,213 +1028,239 @@ impl Respondent for MetadataOnlinePlugin {
             let annotation_cache = self.annotation_cache.clone();
             let work_notes_cache = self.work_notes_cache.clone();
             let payload = req.payload.clone();
-            let body = match req.request_type.as_str() {
-                REQUEST_METADATA_RECONCILE_RELEASE => {
-                    let response = reconcile::reconcile(
-                        &payload,
-                        &mb,
-                        reconcile_cache.as_ref(),
-                    )
-                    .await
-                    .map_err(PluginError::Permanent)?;
-                    response.json_bytes().map_err(|e| {
-                        PluginError::Permanent(format!(
-                            "metadata.reconcile_release response JSON: {e}"
-                        ))
-                    })?
-                }
-                REQUEST_LIBRARY_BROWSE_BY_RECORDING_TYPE => {
-                    let cache_ref =
-                        reconcile_cache.as_ref().ok_or_else(|| {
-                            PluginError::Permanent(
+            let request_type = req.request_type.as_str();
+            let lookup = async move {
+                Ok::<Vec<u8>, PluginError>(match request_type {
+                    REQUEST_METADATA_RECONCILE_RELEASE => {
+                        let response = reconcile::reconcile(
+                            &payload,
+                            &mb,
+                            reconcile_cache.as_ref(),
+                        )
+                        .await
+                        .map_err(PluginError::Permanent)?;
+                        response.json_bytes().map_err(|e| {
+                            PluginError::Permanent(format!(
+                                "metadata.reconcile_release response JSON: {e}"
+                            ))
+                        })?
+                    }
+                    REQUEST_LIBRARY_BROWSE_BY_RECORDING_TYPE => {
+                        let cache_ref =
+                            reconcile_cache.as_ref().ok_or_else(|| {
+                                PluginError::Permanent(
                             "reconcile cache not wired at load — cannot serve \
                              library.browse_by_recording_type"
                                 .to_string(),
                         )
-                        })?;
-                    let response =
-                        browse_recording_type::browse_by_recording_type(
-                            &payload, &mb, cache_ref,
-                        )
-                        .await
-                        .map_err(PluginError::Permanent)?;
-                    response.json_bytes().map_err(|e| {
+                            })?;
+                        let response =
+                            browse_recording_type::browse_by_recording_type(
+                                &payload, &mb, cache_ref,
+                            )
+                            .await
+                            .map_err(PluginError::Permanent)?;
+                        response.json_bytes().map_err(|e| {
                         PluginError::Permanent(format!(
                             "library.browse_by_recording_type response JSON: {e}"
                         ))
                     })?
-                }
-                REQUEST_METADATA_QUERY_LYRICS => {
-                    let cache_ref = lyrics_cache.as_ref().ok_or_else(|| {
-                        PluginError::Permanent(
-                            "lyrics cache not wired at load".to_string(),
+                    }
+                    REQUEST_METADATA_QUERY_LYRICS => {
+                        let cache_ref =
+                            lyrics_cache.as_ref().ok_or_else(|| {
+                                PluginError::Permanent(
+                                    "lyrics cache not wired at load"
+                                        .to_string(),
+                                )
+                            })?;
+                        let response = enrichment::query_lyrics(
+                            &payload,
+                            &lrclib,
+                            cache_ref,
+                            &provider_config,
                         )
-                    })?;
-                    let response = enrichment::query_lyrics(
-                        &payload,
-                        &lrclib,
-                        cache_ref,
-                        &provider_config,
-                    )
-                    .await
-                    .map_err(PluginError::Permanent)?;
-                    response.json_bytes().map_err(|e| {
-                        PluginError::Permanent(format!(
-                            "metadata.query_lyrics response JSON: {e}"
-                        ))
-                    })?
-                }
-                REQUEST_METADATA_QUERY_ARTIST_BIO => {
-                    let cache_ref = bio_cache.as_ref().ok_or_else(|| {
-                        PluginError::Permanent(
-                            "bio cache not wired at load".to_string(),
+                        .await
+                        .map_err(PluginError::Permanent)?;
+                        response.json_bytes().map_err(|e| {
+                            PluginError::Permanent(format!(
+                                "metadata.query_lyrics response JSON: {e}"
+                            ))
+                        })?
+                    }
+                    REQUEST_METADATA_QUERY_ARTIST_BIO => {
+                        let cache_ref =
+                            bio_cache.as_ref().ok_or_else(|| {
+                                PluginError::Permanent(
+                                    "bio cache not wired at load".to_string(),
+                                )
+                            })?;
+                        let catalogue = cascade::ProviderCatalogue {
+                            musicbrainz: Some(Arc::new(mb.clone())),
+                            wikipedia: wikipedia.clone().map(Arc::new),
+                            wikidata: wikidata.clone().map(Arc::new),
+                            lrclib: Some(Arc::new(lrclib.clone())),
+                            theaudiodb: theaudiodb.clone().map(Arc::new),
+                            lastfm: lastfm.clone().map(Arc::new),
+                            discogs: discogs.clone().map(Arc::new),
+                            genius: genius.clone().map(Arc::new),
+                            config: provider_config.clone(),
+                        };
+                        let response = enrichment::query_entity_bio(
+                            &payload, &catalogue, cache_ref,
                         )
-                    })?;
-                    let catalogue = cascade::ProviderCatalogue {
-                        musicbrainz: Some(Arc::new(mb.clone())),
-                        wikipedia: wikipedia.clone().map(Arc::new),
-                        wikidata: wikidata.clone().map(Arc::new),
-                        lrclib: Some(Arc::new(lrclib.clone())),
-                        theaudiodb: theaudiodb.clone().map(Arc::new),
-                        lastfm: lastfm.clone().map(Arc::new),
-                        discogs: discogs.clone().map(Arc::new),
-                        genius: genius.clone().map(Arc::new),
-                        config: provider_config.clone(),
-                    };
-                    let response = enrichment::query_entity_bio(
-                        &payload, &catalogue, cache_ref,
-                    )
-                    .await
-                    .map_err(PluginError::Permanent)?;
-                    response.json_bytes().map_err(|e| {
-                        PluginError::Permanent(format!(
-                            "metadata.query_artist_bio response JSON: {e}"
-                        ))
-                    })?
-                }
-                REQUEST_METADATA_QUERY_ALBUM_NOTES => {
-                    let cache_ref = notes_cache.as_ref().ok_or_else(|| {
-                        PluginError::Permanent(
-                            "notes cache not wired at load".to_string(),
+                        .await
+                        .map_err(PluginError::Permanent)?;
+                        response.json_bytes().map_err(|e| {
+                            PluginError::Permanent(format!(
+                                "metadata.query_artist_bio response JSON: {e}"
+                            ))
+                        })?
+                    }
+                    REQUEST_METADATA_QUERY_ALBUM_NOTES => {
+                        let cache_ref =
+                            notes_cache.as_ref().ok_or_else(|| {
+                                PluginError::Permanent(
+                                    "notes cache not wired at load".to_string(),
+                                )
+                            })?;
+                        let catalogue = cascade::ProviderCatalogue {
+                            musicbrainz: Some(Arc::new(mb.clone())),
+                            wikipedia: wikipedia.clone().map(Arc::new),
+                            wikidata: wikidata.clone().map(Arc::new),
+                            lrclib: Some(Arc::new(lrclib.clone())),
+                            theaudiodb: theaudiodb.clone().map(Arc::new),
+                            lastfm: lastfm.clone().map(Arc::new),
+                            discogs: discogs.clone().map(Arc::new),
+                            genius: genius.clone().map(Arc::new),
+                            config: provider_config.clone(),
+                        };
+                        let response = enrichment::query_album_notes_cascade(
+                            &payload, &catalogue, cache_ref,
                         )
-                    })?;
-                    let catalogue = cascade::ProviderCatalogue {
-                        musicbrainz: Some(Arc::new(mb.clone())),
-                        wikipedia: wikipedia.clone().map(Arc::new),
-                        wikidata: wikidata.clone().map(Arc::new),
-                        lrclib: Some(Arc::new(lrclib.clone())),
-                        theaudiodb: theaudiodb.clone().map(Arc::new),
-                        lastfm: lastfm.clone().map(Arc::new),
-                        discogs: discogs.clone().map(Arc::new),
-                        genius: genius.clone().map(Arc::new),
-                        config: provider_config.clone(),
-                    };
-                    let response = enrichment::query_album_notes_cascade(
-                        &payload, &catalogue, cache_ref,
-                    )
-                    .await
-                    .map_err(PluginError::Permanent)?;
-                    response.json_bytes().map_err(|e| {
-                        PluginError::Permanent(format!(
-                            "metadata.query_album_notes response JSON: {e}"
-                        ))
-                    })?
-                }
-                REQUEST_METADATA_QUERY_RELEASE_CREDITS => {
-                    let cache_ref =
-                        credits_cache.as_ref().ok_or_else(|| {
-                            PluginError::Permanent(
-                                "credits cache not wired at load".to_string(),
+                        .await
+                        .map_err(PluginError::Permanent)?;
+                        response.json_bytes().map_err(|e| {
+                            PluginError::Permanent(format!(
+                                "metadata.query_album_notes response JSON: {e}"
+                            ))
+                        })?
+                    }
+                    REQUEST_METADATA_QUERY_RELEASE_CREDITS => {
+                        let cache_ref =
+                            credits_cache.as_ref().ok_or_else(|| {
+                                PluginError::Permanent(
+                                    "credits cache not wired at load"
+                                        .to_string(),
+                                )
+                            })?;
+                        let catalogue = cascade::ProviderCatalogue {
+                            musicbrainz: Some(Arc::new(mb.clone())),
+                            wikipedia: wikipedia.clone().map(Arc::new),
+                            wikidata: wikidata.clone().map(Arc::new),
+                            lrclib: Some(Arc::new(lrclib.clone())),
+                            theaudiodb: theaudiodb.clone().map(Arc::new),
+                            lastfm: lastfm.clone().map(Arc::new),
+                            discogs: discogs.clone().map(Arc::new),
+                            genius: genius.clone().map(Arc::new),
+                            config: provider_config.clone(),
+                        };
+                        let response =
+                            enrichment::query_release_credits_cascade(
+                                &payload, &catalogue, cache_ref,
                             )
-                        })?;
-                    let catalogue = cascade::ProviderCatalogue {
-                        musicbrainz: Some(Arc::new(mb.clone())),
-                        wikipedia: wikipedia.clone().map(Arc::new),
-                        wikidata: wikidata.clone().map(Arc::new),
-                        lrclib: Some(Arc::new(lrclib.clone())),
-                        theaudiodb: theaudiodb.clone().map(Arc::new),
-                        lastfm: lastfm.clone().map(Arc::new),
-                        discogs: discogs.clone().map(Arc::new),
-                        genius: genius.clone().map(Arc::new),
-                        config: provider_config.clone(),
-                    };
-                    let response = enrichment::query_release_credits_cascade(
-                        &payload, &catalogue, cache_ref,
-                    )
-                    .await
-                    .map_err(PluginError::Permanent)?;
-                    response.json_bytes().map_err(|e| {
-                        PluginError::Permanent(format!(
+                            .await
+                            .map_err(PluginError::Permanent)?;
+                        response.json_bytes().map_err(|e| {
+                            PluginError::Permanent(format!(
                             "metadata.query_release_credits response JSON: {e}"
                         ))
-                    })?
-                }
-                REQUEST_METADATA_QUERY_TRACK_ANNOTATION => {
-                    let cache_ref =
-                        annotation_cache.as_ref().ok_or_else(|| {
-                            PluginError::Permanent(
-                                "annotation cache not wired at load"
-                                    .to_string(),
+                        })?
+                    }
+                    REQUEST_METADATA_QUERY_TRACK_ANNOTATION => {
+                        let cache_ref =
+                            annotation_cache.as_ref().ok_or_else(|| {
+                                PluginError::Permanent(
+                                    "annotation cache not wired at load"
+                                        .to_string(),
+                                )
+                            })?;
+                        let catalogue = cascade::ProviderCatalogue {
+                            musicbrainz: Some(Arc::new(mb.clone())),
+                            wikipedia: wikipedia.clone().map(Arc::new),
+                            wikidata: wikidata.clone().map(Arc::new),
+                            lrclib: Some(Arc::new(lrclib.clone())),
+                            theaudiodb: theaudiodb.clone().map(Arc::new),
+                            lastfm: lastfm.clone().map(Arc::new),
+                            discogs: discogs.clone().map(Arc::new),
+                            genius: genius.clone().map(Arc::new),
+                            config: provider_config.clone(),
+                        };
+                        let response =
+                            enrichment::query_track_annotation_cascade(
+                                &payload, &catalogue, cache_ref,
                             )
-                        })?;
-                    let catalogue = cascade::ProviderCatalogue {
-                        musicbrainz: Some(Arc::new(mb.clone())),
-                        wikipedia: wikipedia.clone().map(Arc::new),
-                        wikidata: wikidata.clone().map(Arc::new),
-                        lrclib: Some(Arc::new(lrclib.clone())),
-                        theaudiodb: theaudiodb.clone().map(Arc::new),
-                        lastfm: lastfm.clone().map(Arc::new),
-                        discogs: discogs.clone().map(Arc::new),
-                        genius: genius.clone().map(Arc::new),
-                        config: provider_config.clone(),
-                    };
-                    let response = enrichment::query_track_annotation_cascade(
-                        &payload, &catalogue, cache_ref,
-                    )
-                    .await
-                    .map_err(PluginError::Permanent)?;
-                    response.json_bytes().map_err(|e| {
-                        PluginError::Permanent(format!(
+                            .await
+                            .map_err(PluginError::Permanent)?;
+                        response.json_bytes().map_err(|e| {
+                            PluginError::Permanent(format!(
                             "metadata.query_track_annotation response JSON: {e}"
                         ))
-                    })?
-                }
-                REQUEST_METADATA_QUERY_WORK_NOTES => {
-                    let cache_ref =
-                        work_notes_cache.as_ref().ok_or_else(|| {
-                            PluginError::Permanent(
-                                "work-notes cache not wired at load"
-                                    .to_string(),
-                            )
-                        })?;
-                    let catalogue = cascade::ProviderCatalogue {
-                        musicbrainz: Some(Arc::new(mb.clone())),
-                        wikipedia: wikipedia.clone().map(Arc::new),
-                        wikidata: wikidata.clone().map(Arc::new),
-                        lrclib: Some(Arc::new(lrclib.clone())),
-                        theaudiodb: theaudiodb.clone().map(Arc::new),
-                        lastfm: lastfm.clone().map(Arc::new),
-                        discogs: discogs.clone().map(Arc::new),
-                        genius: genius.clone().map(Arc::new),
-                        config: provider_config.clone(),
-                    };
-                    let response = enrichment::query_work_notes_cascade(
-                        &payload, &catalogue, cache_ref,
-                    )
-                    .await
-                    .map_err(PluginError::Permanent)?;
-                    response.json_bytes().map_err(|e| {
-                        PluginError::Permanent(format!(
-                            "metadata.query_work_notes response JSON: {e}"
-                        ))
-                    })?
-                }
-                other => {
-                    return Err(PluginError::Permanent(format!(
-                        "unknown request type (defensive): {other}"
-                    )));
-                }
+                        })?
+                    }
+                    REQUEST_METADATA_QUERY_WORK_NOTES => {
+                        let cache_ref =
+                            work_notes_cache.as_ref().ok_or_else(|| {
+                                PluginError::Permanent(
+                                    "work-notes cache not wired at load"
+                                        .to_string(),
+                                )
+                            })?;
+                        let catalogue = cascade::ProviderCatalogue {
+                            musicbrainz: Some(Arc::new(mb.clone())),
+                            wikipedia: wikipedia.clone().map(Arc::new),
+                            wikidata: wikidata.clone().map(Arc::new),
+                            lrclib: Some(Arc::new(lrclib.clone())),
+                            theaudiodb: theaudiodb.clone().map(Arc::new),
+                            lastfm: lastfm.clone().map(Arc::new),
+                            discogs: discogs.clone().map(Arc::new),
+                            genius: genius.clone().map(Arc::new),
+                            config: provider_config.clone(),
+                        };
+                        let response = enrichment::query_work_notes_cascade(
+                            &payload, &catalogue, cache_ref,
+                        )
+                        .await
+                        .map_err(PluginError::Permanent)?;
+                        response.json_bytes().map_err(|e| {
+                            PluginError::Permanent(format!(
+                                "metadata.query_work_notes response JSON: {e}"
+                            ))
+                        })?
+                    }
+                    other => {
+                        return Err(PluginError::Permanent(format!(
+                            "unknown request type (defensive): {other}"
+                        )));
+                    }
+                })
             };
+            // Every failure of a lookup is a permanent error, so the
+            // message alone carries it to the requests that share
+            // the outcome.
+            let body = self
+                .inflight
+                .run(
+                    inflight_key(request_type, &req.payload),
+                    move || async move {
+                        lookup.await.map_err(|e| match e {
+                            PluginError::Permanent(message) => message,
+                            other => other.to_string(),
+                        })
+                    },
+                )
+                .await
+                .map_err(PluginError::Permanent)?;
             Ok(Response::for_request(req, body))
         }
     }
@@ -2021,5 +2071,203 @@ mod lastfm_load_tests {
         assert!(!LASTFM_LOAD_READ_FAILED.contains("absent"));
         assert!(!LASTFM_LOAD_READ_FAILED.contains("disabled"));
         assert!(!LASTFM_LOAD_READ_FAILED.contains("no key"));
+    }
+}
+
+#[cfg(test)]
+mod shared_lookup_tests {
+    use super::*;
+    use evo_plugin_sdk::contract::context::{
+        OnlineProviderConfigChangeEvent, OnlineProviderConfigError,
+        OnlineProviderConfigHandle, OnlineProviderListFuture,
+        OnlineProviderRegisterFuture, ProviderPrivacyClass,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::broadcast;
+
+    /// Provider settings of a device left at its defaults: no rows,
+    /// no changes, the default privacy posture.
+    struct DefaultSettings;
+
+    impl OnlineProviderConfigHandle for DefaultSettings {
+        fn list_all(&self) -> OnlineProviderListFuture<'_> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn register<'a>(
+            &'a self,
+            _provider_id: &'a str,
+            _privacy_class: ProviderPrivacyClass,
+        ) -> OnlineProviderRegisterFuture<'a> {
+            Box::pin(async {
+                Err(OnlineProviderConfigError::Refused("test".into()))
+            })
+        }
+        fn subscribe_changes(
+            &self,
+        ) -> broadcast::Receiver<OnlineProviderConfigChangeEvent> {
+            broadcast::channel(1).1
+        }
+    }
+
+    /// A lyrics provider on the loopback address that takes `delay`
+    /// to answer each request. Returns its base URL and a counter of
+    /// the requests it received.
+    async fn slow_lyrics_provider(
+        delay: Duration,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let mut got = Vec::new();
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(k) => got.extend_from_slice(&buf[..k]),
+                        }
+                    }
+                    tokio::time::sleep(delay).await;
+                    let body = r#"{"id":7,"plainLyrics":"My my"}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len(),
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (base, seen)
+    }
+
+    /// A plugin in its loaded state whose lyrics provider is `base`.
+    fn loaded_plugin(
+        base: &str,
+        cache_root: &std::path::Path,
+    ) -> MetadataOnlinePlugin {
+        let http = build_http_client(Duration::from_secs(5));
+        let unpaced = || Arc::new(RateLimiter::new(Duration::ZERO));
+        let mut plugin = MetadataOnlinePlugin::new();
+        plugin.loaded = true;
+        plugin.mb_client =
+            Some(MusicBrainzClient::new(http.clone(), unpaced(), "test"));
+        plugin.lrclib_client = Some(LrclibClient::new_with_base_url(
+            http,
+            unpaced(),
+            "test",
+            base,
+        ));
+        plugin.lyrics_cache = Some(enrichment_cache::EnrichmentCache::new(
+            cache_root.to_path_buf(),
+            Duration::from_secs(60),
+        ));
+        plugin.online_provider_config = Some(Arc::new(DefaultSettings));
+        plugin
+    }
+
+    fn lyrics_request(track: &str, correlation_id: u64) -> Request {
+        Request {
+            request_type: REQUEST_METADATA_QUERY_LYRICS.to_string(),
+            payload: format!(r#"{{"v":1,"artist":"Abba","track":"{track}"}}"#)
+                .into_bytes(),
+            correlation_id,
+            ..Request::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn identical_requests_made_together_ask_the_provider_once() {
+        let (base, seen) =
+            slow_lyrics_provider(Duration::from_millis(200)).await;
+        let cache = tempfile::tempdir().unwrap();
+        let plugin = Arc::new(loaded_plugin(&base, cache.path()));
+
+        let mut handles = Vec::new();
+        for cid in 1..=5 {
+            let plugin = Arc::clone(&plugin);
+            handles.push(tokio::spawn(async move {
+                let req = lyrics_request("Waterloo", cid);
+                plugin.handle_request(&req).await
+            }));
+        }
+        let mut bodies = Vec::new();
+        for (handle, cid) in handles.into_iter().zip(1..) {
+            let response = handle.await.unwrap().expect("lyrics answer");
+            assert_eq!(
+                response.correlation_id, cid,
+                "each caller's answer carries its own correlation id"
+            );
+            bodies.push(response.payload);
+        }
+        assert!(String::from_utf8_lossy(&bodies[0]).contains("My my"));
+        assert!(bodies.iter().all(|b| b == &bodies[0]));
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "five identical requests made together reach the provider once"
+        );
+    }
+
+    #[tokio::test]
+    async fn different_requests_made_together_each_ask_the_provider() {
+        let (base, seen) =
+            slow_lyrics_provider(Duration::from_millis(100)).await;
+        let cache = tempfile::tempdir().unwrap();
+        let plugin = Arc::new(loaded_plugin(&base, cache.path()));
+
+        let mut handles = Vec::new();
+        for (cid, track) in [(1, "Waterloo"), (2, "Fernando")] {
+            let plugin = Arc::clone(&plugin);
+            handles.push(tokio::spawn(async move {
+                let req = lyrics_request(track, cid);
+                plugin.handle_request(&req).await
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap().expect("lyrics answer");
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_keeps_its_error_through_the_shared_path() {
+        let (base, _seen) =
+            slow_lyrics_provider(Duration::from_millis(1)).await;
+        let cache = tempfile::tempdir().unwrap();
+        let mut plugin = loaded_plugin(&base, cache.path());
+        plugin.lyrics_cache = None;
+
+        let req = lyrics_request("Waterloo", 1);
+        match plugin.handle_request(&req).await {
+            Err(PluginError::Permanent(message)) => {
+                assert_eq!(message, "lyrics cache not wired at load")
+            }
+            other => panic!("expected the permanent error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_sharing_key_separates_request_types_and_payloads() {
+        let bio = inflight_key(REQUEST_METADATA_QUERY_ARTIST_BIO, b"{}");
+        assert_eq!(bio, inflight_key(REQUEST_METADATA_QUERY_ARTIST_BIO, b"{}"));
+        assert_ne!(
+            bio,
+            inflight_key(REQUEST_METADATA_QUERY_ALBUM_NOTES, b"{}")
+        );
+        assert_ne!(
+            bio,
+            inflight_key(REQUEST_METADATA_QUERY_ARTIST_BIO, b"{ }")
+        );
     }
 }

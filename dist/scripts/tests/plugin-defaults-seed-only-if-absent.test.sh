@@ -161,6 +161,75 @@ else
     bad "INSTALL.md does not say the three files are written only when absent"
 fi
 
+# --- the bootstrap comment does not say the file is not written -----------------
+# The comment above step 2.6 says the three files are written only when
+# absent. A sentence that no multi-room config is written when the role
+# flag is unset says the opposite: 2.6b seeds the file when it is absent.
+# Joined across the comment wrap, so a re-wrapped sentence is still found.
+if sed 's/^# *//' "$BOOTSTRAP" | tr '\n' ' ' | tr -s ' ' | grep -q 'no multi-room config is written'; then
+    bad "bootstrap.sh says no multi-room config is written when the role is unset"
+else
+    ok "bootstrap.sh does not say no multi-room config is written"
+fi
+if sed 's/^# *//' "$BOOTSTRAP" | tr '\n' ' ' | tr -s ' ' | grep -q 'written only when it is absent'; then
+    ok "bootstrap.sh states the file is written only when absent"
+else
+    bad "bootstrap.sh does not state the files are written only when absent"
+fi
+
+# The distribution-tier default is the template. It is not rendered from the
+# role flags; only step 2.6c reads them. Joined across the comment wrap.
+if sed 's/^# *//' "$BOOTSTRAP" | tr '\n' ' ' | tr -s ' ' | grep -qE "distribution-tier default (\(2\.6b\) )?is rendered from"; then
+    bad "bootstrap.sh says the multi-room distribution-tier default is rendered from the role flags"
+else
+    ok "bootstrap.sh does not say the multi-room default is rendered from the role flags"
+fi
+if sed 's/^# *//' "$BOOTSTRAP" | tr '\n' ' ' | tr -s ' ' | grep -q 'it does not read the role flags'; then
+    ok "bootstrap.sh says the absent-file seed does not read the role flags"
+else
+    bad "bootstrap.sh does not say the absent-file seed leaves the role flags alone"
+fi
+
+# --- no comment calls the multi-room default unconditional --------------------
+# The default is written only when the file is absent, and an explicit
+# --multiroom-role still writes it (2.6c). Three comments said it was
+# installed or shipped unconditionally. Joined across the comment wrap.
+MR_TOML="$DIST/plugins.d/org.evoframework.multiroom.evo-native.toml"
+joined() { sed 's/^# *//' "$1" | tr '\n' ' ' | tr -s ' '; }
+if joined "$BOOTSTRAP" | grep -q 'unconditional default'; then
+    bad "bootstrap.sh calls the multi-room default the unconditional default"
+else
+    ok "bootstrap.sh does not call the multi-room default the unconditional default"
+fi
+if joined "$BOOTSTRAP" | grep -q 'ships unconditionally'; then
+    bad "bootstrap.sh says the multi-room default ships unconditionally"
+else
+    ok "bootstrap.sh does not say the multi-room default ships unconditionally"
+fi
+if joined "$MR_TOML" | grep -q 'Shipped unconditionally'; then
+    bad "the multi-room default toml says it is shipped unconditionally"
+else
+    ok "the multi-room default toml does not say it is shipped unconditionally"
+fi
+if [[ "$(joined "$BOOTSTRAP" | grep -o 'only when the file is absent' | wc -l)" -ge 1 ]] \
+    && joined "$BOOTSTRAP" | grep -q 'is written only when the file is absent, and an explicit --multiroom-role still writes the file (2.6c)'; then
+    ok "bootstrap.sh states the 2.6b default and the verify comment as written only when absent, with 2.6c still writing"
+else
+    bad "bootstrap.sh does not say the default is written only when the file is absent and 2.6c still writes"
+fi
+if joined "$BOOTSTRAP" | grep -q 'only when the file is absent, so every freshly-installed device admits the multiroom plugin' \
+    && joined "$BOOTSTRAP" | grep -q '(2.6c) still writes the file when an explicit role is provided'; then
+    ok "the 2.6b header says the template is written only when absent and 2.6c still writes"
+else
+    bad "the 2.6b header does not say the template is written only when absent with 2.6c still writing"
+fi
+if joined "$MR_TOML" | grep -q 'Written by the installer only when the file is absent' \
+    && joined "$MR_TOML" | grep -q 'an explicit `bootstrap.sh --multiroom-role=...` still writes it'; then
+    ok "the multi-room default toml says it is written only when absent and an explicit role still writes it"
+else
+    bad "the multi-room default toml does not say it is written only when absent with an explicit role still writing"
+fi
+
 echo ""
 echo "plugin-defaults-seed-only-if-absent: ${PASS} passed, ${FAIL} failed"
 [[ "$FAIL" -eq 0 ]]

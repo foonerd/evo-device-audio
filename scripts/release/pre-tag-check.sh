@@ -73,14 +73,42 @@ else
     exit 1
 fi
 
+log_step "Gate 4d/7: scripts/release/test-promote-leak-step.sh"
+if [[ -x "${REPO_ROOT}/scripts/release/test-promote-leak-step.sh" ]]; then
+    if ! bash "${REPO_ROOT}/scripts/release/test-promote-leak-step.sh"; then
+        log_fail "the promote's leak step does not read its staging tree"
+        exit 1
+    fi
+else
+    log_fail "scripts/release/test-promote-leak-step.sh missing"
+    exit 1
+fi
+
+log_step "Gate 4e/7: scripts/release/test-check-release-commits.sh"
+if ! bash "${REPO_ROOT}/scripts/release/test-check-release-commits.sh"; then
+    log_fail "promote does not fix the release identity, or does not read its outgoing commits and tag"
+    exit 1
+fi
+
+log_step "Gate 4f/7: scripts/release/test-publish-bundle-commit-identity.sh"
+if ! bash "${REPO_ROOT}/scripts/release/test-publish-bundle-commit-identity.sh"; then
+    log_fail "the distribution pointer commit does not carry a stated identity"
+    exit 1
+fi
+
 log_step "Gate 4c/7: scripts/preflight/check-commit-message.sh --head"
-if [[ -x "${REPO_ROOT}/scripts/preflight/check-commit-message.sh" ]]; then
+if [[ -x "${REPO_ROOT}/scripts/preflight/check-commit-message.sh" \
+    && -x "${REPO_ROOT}/scripts/preflight/check-commit-message-positive.sh" ]]; then
+    if ! bash "${REPO_ROOT}/scripts/preflight/check-commit-message-positive.sh"; then
+        log_fail "commit-message positive-control did not fire"
+        exit 1
+    fi
     if ! bash "${REPO_ROOT}/scripts/preflight/check-commit-message.sh" --head; then
         log_fail "HEAD commit message leak"
         exit 1
     fi
 else
-    log_fail "scripts/preflight/check-commit-message.sh missing"
+    log_fail "scripts/preflight/check-commit-message.sh or its positive control missing"
     exit 1
 fi
 

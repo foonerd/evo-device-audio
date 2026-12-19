@@ -44,8 +44,10 @@
 #            /var/lib/evo, hash /var/lib/evo/music (the local
 #            filesystem), and move that tree aside by rename.
 #         3. remove /opt/evo, /etc/evo, the evo sudoers, units
-#            and drop-ins, the evo ALSA and MPD additions and
-#            /var/lib/evo; put the packaged configuration back.
+#            and drop-ins, the evo ALSA and MPD additions,
+#            /var/lib/evo and the updater's settings and state
+#            (/etc/evo-updater, /var/lib/evo-updater); put the
+#            packaged configuration back.
 #         4. run the install flow of --mode=install, including
 #            the boot piece.
 #         5. put the music library back and fail the run (exit
@@ -175,7 +177,7 @@ EVO_BUNDLE_TRUST_ROOT_PEM="${EVO_BUNDLE_TRUST_ROOT_PEM:-${EVO_BUNDLE_TRUST_ROOT_
 # Pin another cut with EVO_BUNDLE_URL_BASE=.../releases/download/<tag>.
 # Override to point at a developer-side HTTP server during
 # release-cut preparation.
-EVO_BUNDLE_URL_BASE="${EVO_BUNDLE_URL_BASE:-https://github.com/foonerd/evo-device-audio-artefacts/releases/download/v0.1.13.9}"
+EVO_BUNDLE_URL_BASE="${EVO_BUNDLE_URL_BASE:-https://github.com/foonerd/evo-device-audio-artefacts/releases/download/v0.1.13.10}"
 EVO_BUNDLE_VERSION="${EVO_BUNDLE_VERSION:-0.1.13}"
 EVO_INSTALL_MUSIC_LIBRARY="${EVO_INSTALL_MUSIC_LIBRARY:-1}"
 EVO_INSTALL_EVIDENCE_OUT="${EVO_INSTALL_EVIDENCE_OUT:-}"
@@ -1563,6 +1565,16 @@ wipe_full() {
     rm -rf /etc/systemd/system/evo-kiosk.service.d
     systemctl disable evo-ui.service evo-kiosk.service 2>/dev/null || true
     rm -rf /var/lib/evo
+    # The updater keeps its settings and trust under /etc/evo-updater
+    # and its state under /var/lib/evo-updater: the chosen channel,
+    # the record of what was applied, the last check and the history.
+    # Neither is under /etc/evo or /var/lib/evo, so removing those two
+    # alone leaves the updater as it was: the old history on the
+    # Update page, the old channel, the old settings. A wipe takes
+    # both; the placement step (install-updater.sh) writes the shipped
+    # settings again and records the plugins of the fresh install.
+    rm -rf /etc/evo-updater
+    rm -rf /var/lib/evo-updater
     # Music destruction must clear MPD durable curation that
     # lives OUTSIDE /var/lib/evo. Otherwise favourites /
     # playlists / tag_cache / queue state survive p2 and the
@@ -1631,6 +1643,9 @@ wipe_config() {
     if [[ -d /var/lib/evo ]]; then
         find /var/lib/evo -mindepth 1 -maxdepth 1 -not -name music -exec rm -rf -- {} +
     fi
+    # The updater's settings and state, as in wipe_full.
+    rm -rf /etc/evo-updater
+    rm -rf /var/lib/evo-updater
     systemctl daemon-reload
 }
 
@@ -1919,7 +1934,7 @@ invoke_bootstrap_placement() {
 # base URL, are for the regression test.
 place_plugin_tool() {
     local root="${1:-}"
-    local base="${2:-https://raw.githubusercontent.com/foonerd/evo-device-audio-artefacts/8c75e6e/binaries/evo-plugin-tool/0.1.13.0}"
+    local base="${2:-https://raw.githubusercontent.com/foonerd/evo-device-audio-artefacts/751d275/binaries/evo-plugin-tool/0.1.13.0}"
     local key="${root}/etc/evo/trust.d/commons-plugin-signing-public.pem"
     local bin_dir="${root}/opt/evo/bin"
     local triple tool name tmp want have staged

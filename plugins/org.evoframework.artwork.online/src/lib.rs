@@ -98,7 +98,10 @@ use evo_online_providers::{
     deezer::DeezerClient,
     musicbrainz::MusicBrainzClient,
     rate_limit::RateLimiter,
-    theaudiodb::{TheAudioDbClient, THEAUDIODB_KEYLESS_API_KEY},
+    theaudiodb::{
+        TheAudioDbClient, THEAUDIODB_KEYLESS_API_KEY,
+        THEAUDIODB_KEYLESS_MIN_INTERVAL,
+    },
 };
 use evo_plugin_sdk::contract::{
     BuildInfo, HealthReport, LoadContext, Plugin, PluginDescription,
@@ -456,10 +459,11 @@ impl Plugin for ArtworkOnlinePlugin {
             // (keyless), fanart.tv (keyed via vault). Every client
             // shares the plugin's HTTPS client for connection-pool
             // + DNS-cache reuse. Rate limiters are one-per-
-            // provider at 1 req/sec — Deezer + TheAudioDB are
-            // community-scale services and fanart.tv's SLA is
-            // best-effort, so social discipline matters even
-            // when the API doesn't enforce it.
+            // provider — Deezer at 1 req/sec, TheAudioDB at the
+            // free key's allowance. Both are community-scale
+            // services and fanart.tv's SLA is best-effort, so
+            // social discipline matters even when the API
+            // doesn't enforce it.
             let ua = self.config.musicbrainz_user_agent.clone().unwrap_or_else(
                 || "evo-device-audio (artist-artwork cascade)".to_string(),
             );
@@ -467,7 +471,7 @@ impl Plugin for ArtworkOnlinePlugin {
                 || Arc::new(RateLimiter::new(Duration::from_secs(1)));
             self.theaudiodb_client = Some(Arc::new(TheAudioDbClient::new(
                 http.clone(),
-                one_req_per_sec(),
+                Arc::new(RateLimiter::new(THEAUDIODB_KEYLESS_MIN_INTERVAL)),
                 ua.clone(),
                 THEAUDIODB_KEYLESS_API_KEY,
             )));

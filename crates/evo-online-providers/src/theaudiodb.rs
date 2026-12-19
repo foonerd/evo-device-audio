@@ -6,13 +6,17 @@
 //!
 //! ## Provider posture
 //!
-//! TheAudioDB publishes a free public test API key (`"2"`) that
+//! TheAudioDB publishes a free public API key (`"123"`) that
 //! authenticates every keyless request from a device without a
 //! registered account. Operators who register on the project's
 //! Patreon can supply a paid key for higher rate limits + full
 //! endpoints; this client accepts either shape at construction.
-//! Keyless (test-key) usage is the default posture — anonymous
+//! Keyless (free-key) usage is the default posture — anonymous
 //! provider from the operator's perspective.
+//!
+//! The free key is allowed 30 requests a minute; a breach is
+//! answered with HTTP 429 for the next minute. Callers pace a
+//! keyless client with [`THEAUDIODB_KEYLESS_MIN_INTERVAL`].
 //!
 //! ## Endpoints exercised
 //!
@@ -39,16 +43,25 @@
 //! rendered biography / review payload.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::Client;
 use serde::Deserialize;
 
 use crate::rate_limit::RateLimiter;
 
-/// TheAudioDB's public test API key. Documented on the project
-/// site as the "free API test key that anyone can use". Used as
-/// the default when the operator has not supplied a Patreon key.
-pub const THEAUDIODB_KEYLESS_API_KEY: &str = "2";
+/// TheAudioDB's public free API key, as documented on the project
+/// site ("The current free API key is: 123"). Used as the default
+/// when the operator has not supplied a Patreon key.
+pub const THEAUDIODB_KEYLESS_API_KEY: &str = "123";
+
+/// The shortest gap between two requests of one keyless client.
+///
+/// The free key is allowed 30 requests a minute. A device runs two
+/// keyless clients (the metadata and the artwork plugin each hold
+/// one), so each is paced at one request every four seconds: 15 a
+/// minute each, 30 together.
+pub const THEAUDIODB_KEYLESS_MIN_INTERVAL: Duration = Duration::from_secs(4);
 
 /// Errors from the TheAudioDB client.
 #[derive(Debug, thiserror::Error)]
@@ -536,8 +549,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keyless_test_key_is_the_documented_constant() {
-        assert_eq!(THEAUDIODB_KEYLESS_API_KEY, "2");
+    fn keyless_key_is_the_documented_constant() {
+        assert_eq!(THEAUDIODB_KEYLESS_API_KEY, "123");
+    }
+
+    #[test]
+    fn two_keyless_clients_stay_inside_the_free_allowance() {
+        // 30 requests a minute for the free key; two clients a device.
+        let per_client_per_minute =
+            60 / THEAUDIODB_KEYLESS_MIN_INTERVAL.as_secs();
+        assert!(2 * per_client_per_minute <= 30);
     }
 
     #[test]

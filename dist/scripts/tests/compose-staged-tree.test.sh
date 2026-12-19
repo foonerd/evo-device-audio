@@ -78,7 +78,9 @@ for entry in "${OOP_PLUGINS[@]}"; do
     IFS=':' read -r p_name _ _ _ <<< "$entry"
     d="$WORK/plug/$p_name"
     mkdir -p "$d/pkg" "$ART/bundles/$p_name/$TARGET"
-    printf 'm\n' > "$d/pkg/manifest.oop.toml"
+    printf '[plugin]\nname = "%s"\nversion = "0.1.0"\n' "$p_name" > "$d/pkg/manifest.toml"
+    printf 'program of %s\n' "$p_name" > "$d/pkg/plugin.bin"
+    printf 'sig\n' > "$d/pkg/manifest.sig"
     tar -C "$d" -czf "$ART/bundles/$p_name/$TARGET/$p_name-$CUT_VER-$TARGET.tar.gz" pkg
 done
 
@@ -146,6 +148,30 @@ if [[ -f "$TGZ" ]]; then
             fail "composed $p is not executable"
         fi
     done
+    # The bundle manifest parses whole and names every plugin bundle the
+    # tarball was composed from, with the hashes of what it carries.
+    mkdir -p "$WORK/unpacked0"
+    tar -xzf "$TGZ" -C "$WORK/unpacked0"
+    if python3 - "$WORK/unpacked0" "$ART" "$TARGET" "$CUT_VER" "${#OOP_PLUGINS[@]}" <<'PY'
+import hashlib, sys, tomllib
+root, art, target, cut, count = sys.argv[1:6]
+doc = tomllib.load(open(f"{root}/bundle-manifest.toml", "rb"))
+assert doc["release"] == cut, doc["release"]
+names = sorted(doc["plugins"])
+assert len(names) == int(count) and all(doc["plugins"][n] is True for n in names)
+assert sorted(doc["plugin_bundles"]) == names
+for name, e in doc["plugin_bundles"].items():
+    tgz = f"{art}/bundles/{name}/{target}/{name}-{cut}-{target}.tar.gz"
+    assert e["sha256"] == hashlib.sha256(open(tgz, "rb").read()).hexdigest(), name
+    placed = open(f"{root}/plugins/{name}/plugin.bin", "rb").read()
+    assert e["plugin_bin_sha256"] == hashlib.sha256(placed).hexdigest(), name
+    assert e["version"] == "0.1.0", name
+PY
+    then
+        pass "the bundle manifest parses and names each plugin bundle with its hashes"
+    else
+        fail "the bundle manifest does not name each plugin bundle with its hashes"
+    fi
 else
     fail "no composed tarball at $TGZ"
 fi

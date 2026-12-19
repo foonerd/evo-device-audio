@@ -1,62 +1,92 @@
 #!/usr/bin/env bash
 #
-# check-commit-message.sh — scan the next commit message only.
+# check-commit-message.sh — scan one commit message.
 #
-# Does not walk history. The 21 public messages that already
-# carry rig identity stay; rewriting them is a force-push and
-# is not this gate. Call as a commit-msg hook (first argument
-# is the message file) or from pre-tag-check against HEAD.
+# A commit message is published with the commit. It is held to the
+# same two classes as the files: journal voice, whose patterns are
+# written below, and the private identifiers, which are read from
+# the private identifier list (see private-identifiers.sh) and are
+# written nowhere in this repository.
+#
+# The whole message is read, trailers included: a sign-off line is
+# published like any other line.
+#
+# Call as a commit-msg hook (the argument is the message file) or
+# from pre-tag-check against HEAD.
 #
 # Usage:
-#   check-commit-message.sh [MESSAGE_FILE]
-#   check-commit-message.sh --head
+#   check-commit-message.sh [--public-classes-only] MESSAGE_FILE
+#   check-commit-message.sh [--public-classes-only] --head
+#
+# --public-classes-only skips the private classes and says so. It is
+# for a checkout that cannot hold the private list; no release step
+# passes it.
+#
+# Exits 0 when clean; 1 on a hit or when the private identifier list
+# cannot be read; 2 on a usage error.
 
 set -euo pipefail
 
+# The name the private identifier list knows this repository by.
+GATE_REPO="evo-device-audio"
+
+# shellcheck source=scripts/preflight/private-identifiers.sh
+source "$(dirname "${BASH_SOURCE[0]}")/private-identifiers.sh"
+
+PUBLIC_ONLY=0
+if [[ "${1:-}" == "--public-classes-only" ]]; then
+    PUBLIC_ONLY=1
+    shift
+fi
+
 if [[ "${1:-}" == "--head" ]]; then
     BODY="$(git log -1 --format=%B)"
-elif [[ -n "${1:-}" ]]; then
+elif [[ -n "${1:-}" && "${1}" != --* ]]; then
     BODY="$(cat "$1")"
 else
-    echo "check-commit-message: pass a message file or --head" >&2
+    echo "usage: check-commit-message.sh [--public-classes-only] MESSAGE_FILE|--head" >&2
     exit 2
 fi
 
 # `ADR-`, `R-` and `PD-` are the three internal identifier families
 # the file gate already refuses in source. A commit message is
-# published surface too, so it refuses them as well — a residual or
-# parked-decision number reached history through the message while
-# only `ADR-` was listed here. All three carry a leading word
-# boundary so an unrelated token ending in the letter (`SENSOR-042`)
-# cannot false-hit.
-#
-# The two literals after them are the validation fleet's own
-# wireless network names — the network the rigs join and the hotspot
-# name one unit derives from its address. Same class the file gate
-# carries, and deliberately two literals rather than a pattern
-# shaped like "any SSID" or "any MAC": a message legitimately
-# describes wireless work, and a generic pattern would refuse the
-# describing. Illustrative names built from the documented sample
-# address are not devices and are not matched.
-PATTERN='192\.0\.2\.[0-9]{1,3}|rig-one|rig-two|rig-three|evouser@|maintainer@|maintainer@example|SESSION_LOG [0-9]{4}-|\bADR-[0-9]{3,}|\bR-[0-9]{3,}|\bPD-[0-9]{3,}|Example Spot|evo-0000|first cut|swap later|deferred to later|follow-on release|later release|future release'
+# published surface too, so it refuses them as well. All three carry
+# a leading word boundary so an unrelated token ending in the letter
+# (`SENSOR-042`) cannot false-hit.
+PATTERN='SESSION_LOG [0-9]{4}-|\bADR-[0-9]{3,}|\bR-[0-9]{3,}|\bPD-[0-9]{3,}|first cut|swap later|deferred to later|follow-on release|later release|future release'
 
-# DCO / Signed-off-by trailers already carry the maintainer
-# address on every historical commit. That is identity in the
-# trailer, not a leak in the message prose. Strip them so this
-# gate can scan HEAD without failing the 21 we left in place.
-BODY="$(printf '%s\n' "${BODY}" | grep -vE '^Signed-off-by:' || true)"
+PRIVATE_PATTERNS=()
+if [[ ${PUBLIC_ONLY} -eq 0 ]]; then
+    if ! load_private_identifiers "${GATE_REPO}"; then
+        echo "commit-message check: FAILED, the private identifier list could not be read." >&2
+        echo "--public-classes-only is for a checkout that cannot hold the list." >&2
+        exit 1
+    fi
+fi
 
-HITS="$(printf '%s\n' "${BODY}" | grep -nE "${PATTERN}" || true)"
+HITS="$(printf '%s\n' "${BODY}" | grep -nE -- "${PATTERN}" || true)"
+for private in "${PRIVATE_PATTERNS[@]}"; do
+    more="$(printf '%s\n' "${BODY}" | grep -nE -- "${private}" || true)"
+    if [[ -n "${more}" ]]; then
+        HITS="${HITS:+${HITS}
+}${more}"
+    fi
+done
+
 if [[ -n "${HITS}" ]]; then
     echo "COMMIT MESSAGE LEAK."
     echo
-    echo "This message carries rig identity or journal voice."
-    echo "Rewrite the subject/body; do not name lab hosts, IPs,"
-    echo "service users, or decision-record identifiers."
+    echo "This message carries a private identifier or journal voice."
+    echo "Rewrite the subject/body; do not name hosts, addresses,"
+    echo "accounts, people, or decision-record identifiers."
     echo
-    printf '%s\n' "${HITS}"
+    printf '%s\n' "${HITS}" | sort -u
     exit 1
 fi
 
-echo "commit-message check: clean."
+if [[ ${PUBLIC_ONLY} -eq 1 ]]; then
+    echo "commit-message check: clean (private identifier list not read: journal-voice classes only)."
+else
+    echo "commit-message check: clean (${#PRIVATE_PATTERNS[@]} private identifier classes read)."
+fi
 exit 0

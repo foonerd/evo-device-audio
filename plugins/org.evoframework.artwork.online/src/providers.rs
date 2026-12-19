@@ -722,7 +722,15 @@ pub(crate) mod cover_art_archive {
             }
         };
         // Step 1: MusicBrainz release search.
-        let mbids = match mb_release_search(artist, album, client, ua).await {
+        let mbids = match mb_release_search(
+            MUSICBRAINZ_BASE,
+            artist,
+            album,
+            client,
+            ua,
+        )
+        .await
+        {
             Ok(SearchOutcome::Mbids(m)) => m,
             Ok(SearchOutcome::CleanMiss) => return Some(ProviderOutcome::Miss),
             Err(e) => {
@@ -766,7 +774,7 @@ pub(crate) mod cover_art_archive {
         })
     }
 
-    enum SearchOutcome {
+    pub(super) enum SearchOutcome {
         Mbids(Vec<String>),
         CleanMiss,
     }
@@ -776,7 +784,15 @@ pub(crate) mod cover_art_archive {
         Miss,
     }
 
-    async fn mb_release_search(
+    /// Search MusicBrainz at `base` for the release.
+    ///
+    /// An answer MusicBrainz asks to have repeated (it sheds
+    /// load with HTTP 503 and names the wait) is waited out and
+    /// the search sent again, as
+    /// [`evo_online_providers::musicbrainz_retry_wait`] rules;
+    /// the caller's per-provider timeout bounds the whole.
+    pub(super) async fn mb_release_search(
+        base: &str,
         artist: &str,
         album: &str,
         client: &Client,
@@ -789,16 +805,30 @@ pub(crate) mod cover_art_archive {
         );
         let url = format!(
             "{}/release?query={}&fmt=json&limit=5",
-            MUSICBRAINZ_BASE,
+            base,
             urlencode(&query),
         );
-        let resp = client
-            .get(&url)
-            .header(reqwest::header::USER_AGENT, ua)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .context("musicbrainz release search request failed")?;
+        let mut sent_again = 0;
+        let resp = loop {
+            let resp = client
+                .get(&url)
+                .header(reqwest::header::USER_AGENT, ua)
+                .header(reqwest::header::ACCEPT, "application/json")
+                .send()
+                .await
+                .context("musicbrainz release search request failed")?;
+            match evo_online_providers::musicbrainz_retry_wait(
+                sent_again,
+                resp.status(),
+                evo_online_providers::retry_after_of(&resp),
+            ) {
+                Some(wait) => {
+                    sent_again += 1;
+                    tokio::time::sleep(wait).await;
+                }
+                None => break resp,
+            }
+        };
         match classify_status("mb release search", resp.status()) {
             StatusClass::Success => {}
             StatusClass::Miss => return Ok(SearchOutcome::CleanMiss),
@@ -1203,6 +1233,96 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Serve `answers` in order, one per connection, from a
+    /// listener on the loopback address; every later request
+    /// gets the last answer again. Each answer is a status and
+    /// a JSON body, sent with `Retry-After: 0`. Returns the
+    /// base URL and a counter of the requests received.
+    async fn serve(
+        answers: Vec<(u16, &'static str)>,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = answers[n.min(answers.len() - 1)];
+                let mut buf = [0u8; 4096];
+                let mut got = Vec::new();
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => got.extend_from_slice(&buf[..k]),
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\
+                     Retry-After: 0\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (base, seen)
+    }
+
+    #[tokio::test]
+    async fn release_search_waits_out_a_busy_musicbrainz_answer() {
+        let (base, seen) = serve(vec![
+            (503, r#"{"error":"busy"}"#),
+            (200, r#"{"releases":[{"id":"mbid-1"},{"id":"mbid-2"}]}"#),
+        ])
+        .await;
+        let out = cover_art_archive::mb_release_search(
+            &base,
+            "Abba",
+            "Arrival",
+            &Client::new(),
+            "evo-device-audio/test",
+        )
+        .await
+        .expect("the second answer is the result");
+        match out {
+            cover_art_archive::SearchOutcome::Mbids(m) => {
+                assert_eq!(m, vec!["mbid-1".to_string(), "mbid-2".to_string()])
+            }
+            cover_art_archive::SearchOutcome::CleanMiss => {
+                panic!("expected the release ids")
+            }
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn release_search_reports_musicbrainz_refusing_every_time() {
+        let (base, seen) = serve(vec![(503, r#"{"error":"busy"}"#)]).await;
+        let err = cover_art_archive::mb_release_search(
+            &base,
+            "Abba",
+            "Arrival",
+            &Client::new(),
+            "evo-device-audio/test",
+        )
+        .await
+        .err()
+        .expect("a search refused every time is an error");
+        assert!(err.to_string().contains("HTTP 503"), "{err}");
+        // The first request and the two repeats.
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
 
     #[test]
     fn cover_art_archive_lucene_escape() {

@@ -144,11 +144,18 @@ done
 CUT_VER="$(tr -d ' \t\r\n' < "${REPO_ROOT}/CUT_VERSION" 2>/dev/null || true)"
 [[ -n "${CUT_VER}" ]] || die "CUT_VERSION is missing or empty; plugin slots are keyed on the cut number"
 [[ "${CUT_VER}" != v* ]] || die "CUT_VERSION must not carry a leading v (read: ${CUT_VER})"
+# Each plugin bundle's own version and hashes are kept for the bundle
+# manifest: the installer hands them to the updater's worker, which
+# records the plugins it finds on the box unchanged.
+PLUGIN_BUNDLE_RECORDS="$(mktemp -t evo-plug-records-XXXXXX)"
 for entry in "${OOP_PLUGINS[@]}"; do
     IFS=':' read -r p_name _ _ _ <<< "${entry}"
     p_ver="${CUT_VER}"
     tgz="${ARTEFACTS}/bundles/${p_name}/${TARGET}/${p_name}-${p_ver}-${TARGET}.tar.gz"
     require_file "${tgz}"
+    { echo ""; python3 "${SCRIPT_DIR}/plugin-bundle-record.py" "${p_name}" "${tgz}"; } \
+        >> "${PLUGIN_BUNDLE_RECORDS}" \
+        || die "cannot read the plugin bundle ${tgz}"
     tmp="$(mktemp -d -t evo-plug-XXXXXX)"
     tar -xzf "${tgz}" -C "${tmp}"
     top="$(find "${tmp}" -mindepth 1 -maxdepth 1 -type d | head -1)"
@@ -245,9 +252,19 @@ log "install surface overlaid (bootstrap, chown lib, rtc-wake, set-timezone, NM 
     echo "[plugins]"
     for entry in "${OOP_PLUGINS[@]}"; do
         IFS=':' read -r p_name _ _ _ <<< "${entry}"
-        echo "${p_name} = true"
+        # Quoted: a plugin name has dots, and as a bare key one name
+        # that begins another ("…network", "…network.shares") would
+        # make the document invalid TOML.
+        echo "\"${p_name}\" = true"
     done
+    # One [plugin_bundles."<name>"] table per plugin bundle composed in.
+    cat "${PLUGIN_BUNDLE_RECORDS}"
 } > "${STAGE}/bundle-manifest.toml"
+rm -f "${PLUGIN_BUNDLE_RECORDS}"
+# The updater's worker parses this document whole.
+python3 -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' \
+    "${STAGE}/bundle-manifest.toml" \
+    || die "the composed bundle-manifest.toml is not valid TOML"
 
 # Not skippable: no environment flag reaches this check. A tree that
 # lacks a path the installer exits on is not packaged.

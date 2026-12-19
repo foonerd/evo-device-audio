@@ -4,6 +4,69 @@ All notable changes to evo-device-audio are recorded here.
 
 ## Unreleased
 
+- Software update: the request the updater plugin hands to its root
+  wrapper is started with a small fixed environment, a search path and a
+  locale, and never with none. Current Debian builds of `sudo` end with a
+  crash when they are started with no environment at all, so on a device
+  with such a `sudo` a check, an apply or a channel change asked for on the
+  glass did nothing and the page said the device refused. Each of them
+  reaches the wrapper again.
+- Online metadata and artwork: requests to TheAudioDB carry the service's
+  current free key. The service retired the earlier free key and answers
+  every request made with it "not found", so artist biographies, album notes
+  and artist pictures from TheAudioDB did not arrive. Requests are paced
+  inside the free key's allowance of 30 a minute: each of the two plugins
+  that ask sends at most one request every four seconds.
+- Software update: a freshly installed device is no longer offered its
+  own install. A check offers a plugin whose installed copy the updater has
+  no record of, and an install placed every plugin without a record, so the
+  first check on a new device listed each of its plugins as an update. A
+  distribution bundle now names the plugin bundles it was composed from in
+  `bundle-manifest.toml`, and the installer has the updater record the
+  plugins it placed (`evo-apply-update-worker --record-installed`). Plugin
+  names in `bundle-manifest.toml` are written as quoted keys; as bare keys
+  the document was not valid TOML.
+- Online metadata and artwork: a request MusicBrainz could not serve is
+  waited out and sent again. MusicBrainz sheds load by answering "busy" and
+  naming the seconds to wait; the plugins took that answer as a failure, so
+  an artist's details or an album cover did not arrive for that view, and
+  three such answers within a minute switched the Cover Art Archive source
+  off for five minutes. The wait MusicBrainz names is now kept, up to five
+  seconds, and the request is sent again, at most twice, before the answer
+  is treated as a failure.
+- Software update: the lists a check reads are written whenever a channel
+  moves. `scripts/release/write-update-lists.sh` writes and signs, for the
+  channel and every triple, the plugin registry and the host-files document
+  with its carrier, from the channel pointer file and the source tree at
+  the cut's tag. No step of a cut wrote the registry, so it went on listing
+  the plugin builds of an earlier cut and a check offered a current device
+  older builds; the host-files document was never published, so every check
+  reported that the host files could not be checked.
+- Online metadata: identical requests made at the same moment share one
+  answer. Every screen showing a track asks for its biography, album notes
+  and lyrics at once, and each copy of a request made its own calls to the
+  outside services, one behind another in the same pacing, so a track's
+  information took several times longer to appear than one request needs.
+  A request that arrives while the same request is being answered now
+  receives that answer.
+- DLNA search: a media server that cannot be read while the player is
+  still starting is asked again at the next look, twenty seconds later, and
+  nothing is reported. The steward answers no request from a plugin until it
+  has admitted every plugin, and the first look at the known media servers
+  falls inside that time when no fresh copy of a server's content is kept.
+  The refusal was written to the journal as a failure and the server was
+  left alone for five minutes; the installer's last check reads the journal
+  of the fresh start, so an upgrade in place on such a device ended with
+  "post-condition verification failed" although everything it installed was
+  running. Two minutes after the start a server that cannot be read is
+  reported as before.
+- Installer: `--mode=reinstall` and `--mode=wipe-config` also remove the
+  updater's settings and state (`/etc/evo-updater`, `/var/lib/evo-updater`).
+  They were outside the two trees a wipe removed, so a freshly wiped device
+  kept the update channel chosen before the wipe and showed the earlier
+  install's update history. The placement writes the shipped settings again
+  and records the plugins of the fresh install. `--mode=upgrade` and
+  `--mode=wipe-user-data` keep both.
 - Bluetooth sink: `receiver.bluetooth.seek` (`{ v: 1, position_ms }`) takes
   a phone's player to a position in its track while the phone's own stream
   is the one being played. The sink presses the phone's fast forward when the

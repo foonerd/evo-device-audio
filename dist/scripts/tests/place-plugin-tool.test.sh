@@ -48,11 +48,11 @@ if [[ "$(head -n1 <<<"$FN")" == "place_plugin_tool() {" && "$(tail -n1 <<<"$FN")
 else
     bad "place_plugin_tool not found in the installer"
 fi
-if grep -qF 'https://raw.githubusercontent.com/foonerd/evo-device-audio-artefacts/8c75e6e/binaries/evo-plugin-tool/0.1.13.0}' <<<"$FN" \
+if grep -qF 'https://raw.githubusercontent.com/foonerd/evo-device-audio-artefacts/751d275/binaries/evo-plugin-tool/0.1.13.0}' <<<"$FN" \
     && ! grep -q '/main/' <<<"$FN"; then
-    ok "the slot is pinned to the plane commit 8c75e6e, not main"
+    ok "the slot is pinned to the plane commit 751d275, not main"
 else
-    bad "the slot URL is not the 8c75e6e pin"
+    bad "the slot URL is not the 751d275 pin"
 fi
 if grep -qF '/etc/evo/trust.d/commons-plugin-signing-public.pem' <<<"$FN"; then
     ok "the signature is checked against the commons plugin key"

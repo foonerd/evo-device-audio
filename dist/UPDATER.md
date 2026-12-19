@@ -24,8 +24,11 @@ A verb that starts work answers at once with `accepted`. Poll
 
 A check offers a plugin that is installed and listed when the listed
 version is newer, or the same version with different bytes than the
-last bundle this updater applied (`reason` `newer`, `rebuild`; a plugin it
-never applied is offered once as `unknown_bytes`). Host files are offered
+last bundle this updater recorded (`reason` `newer`, `rebuild`; a plugin it
+has no record for is offered once as `unknown_bytes`). The updater records
+a plugin when it applies it, and an install records the plugins it placed
+(see "Installing the helper"), so a freshly installed box is offered
+nothing until the channel lists a later bundle. Host files are offered
 with no installed record, a newer release, a changed carrier, or a missing
 or different wrapper. Downgrades are never offered. A plugin that is not
 installed is not offered.
@@ -90,6 +93,12 @@ from that signed document. Replaced files are kept in
   may sign for). The worker takes nothing from `/etc/evo` or `/var/lib/evo`,
   and refuses to run unless every directory it relies on, and every parent
   of it, is owned by root and not writable by group or other.
+- **Across an install.** `--mode=reinstall` (with or without `--keep-music`)
+  and `--mode=wipe-config` remove `/etc/evo-updater` and
+  `/var/lib/evo-updater` with the rest: the shipped `updater.toml` is
+  written again, the channel is `production` until set, the history is
+  empty, and the plugins of the fresh install are recorded.
+  `--mode=upgrade` and `--mode=wipe-user-data` keep both directories.
 
 A registry or host-files document is accepted only if its detached Ed25519
 signature verifies under a key in `trust.d`, that key may sign for the
@@ -111,10 +120,53 @@ update itself: its trust, allow list and unit are placed only by the
 installer. A new shelf (a plugin that stocks a shelf the box's catalogue
 does not have) also comes from the installer, which places the catalogue.
 
+A distribution bundle composed from published pieces names, in its
+`bundle-manifest.toml`, each plugin bundle it was composed from:
+
+    [plugin_bundles."<plugin name>"]
+    version = "<the plugin's own version>"
+    sha256 = "<SHA-256 of the plugin bundle tarball, as a registry lists it>"
+    plugin_bin_sha256 = "<SHA-256 of its plugin.bin>"
+
+Once the helper is placed, `install-updater.sh` runs the worker once as
+`evo-apply-update-worker --record-installed <bundle-manifest.toml>`. The
+worker records in `applied.toml` each named plugin that is on the box with
+that version and that `plugin.bin`, as if it had applied it. A plugin that
+is absent or differs is not recorded and keeps the record it had. A bundle
+built from a source tree names no plugin bundles and records nothing; a
+recording that fails is reported and does not fail the install.
+
 ## Publishing
 
+`scripts/release/write-update-lists.sh` writes and signs everything a check
+reads for one channel, for every triple the plane ships:
+
+```
+registries/evo-audio-<channel>/<triple>/registry.toml    registry.sig
+registries/evo-audio-<channel>/<triple>/host-files.toml  host-files.sig
+host-files/<cut>/<triple>/evo-host-files-<cut>-<triple>.tar.gz
+```
+
+It runs whenever a channel pointer moves, on the artefacts checkout that
+holds the moved pointer file (`channels/<channel>.toml`), so the lists and
+the pointer are published in one commit. The registry lists the plugin
+bundles the pointer file names. The host-files document and its carrier are
+those of the cut the pointer file names for `evo-device-audio`, read from
+the source tree at that cut's tag: its wrappers and sudoers files, its
+allow list and its plugin ship list. A pointer file that names no cut for
+`evo-device-audio` gets a registry and no host-files document.
+
+Both documents carry an expiry (90 days unless `--valid-days` says
+otherwise) and a device refuses a document that has expired, so a channel's
+lists are also written again on a schedule: a scheduled run passes
+`--only-if-expiring-within <days>` and writes only when a list is missing
+or has no more than that left. Each
+document pins the key that signed it, the plugin signing key. Every document
+is written, signed and verified before any of them reaches the checkout, and
+a refusal leaves the checkout as it was.
+
+The two generators the script runs can be run alone:
+`scripts/release/generate-registry.py` writes one registry, and
 `scripts/release/generate-host-files.py` writes the host-files carrier and
 `host-files.toml` for one release and triple from the files
-`dist/etc-updater/allow.toml` names, byte-reproducibly. The registry is
-`scripts/release/generate-registry.py`. Both documents are signed with the
-plugin signing key and published beside the bundles.
+`dist/etc-updater/allow.toml` names, byte-reproducibly. Neither signs.

@@ -1,2 +1,4 @@
 # Required. No product paths.
 # The 31 eng-only files land.
+# Editor rule files are working material of the engineering side.
+.cursor/
