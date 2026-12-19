@@ -48,12 +48,14 @@ use tokio::sync::broadcast;
 
 use evo_plugin_sdk::multiroom_substrate::{
     GroupChange as SdkGroupChange, GroupChangeReceiver,
-    GroupRecord as SdkGroupRecord, MultiroomSubstrateError as SdkError,
+    GroupRecord as SdkGroupRecord, MemberDelayRecord as SdkMemberDelay,
+    MemberKind as SdkMemberKind, MultiroomSubstrateError as SdkError,
     MultiroomSubstrateHandle, Role as SdkRole, RoleChange as SdkRoleChange,
     RoleChangeReceiver,
 };
 
-use evo::groups::{Group, GroupChange, GroupStore};
+use evo::groups::{Group, GroupChange, GroupStore, MemberDelay};
+use evo_witness::GroupMemberKind;
 
 use crate::role_store::{Role, RoleChange, RoleStore};
 
@@ -190,6 +192,24 @@ fn translate_group(g: Group) -> SdkGroupRecord {
         pinned_source_host: g.pinned_source_host,
         leader_ms: g.leader_ms,
         modified_at_ms: g.modified_at_ms,
+        member_delays: g
+            .member_delays
+            .into_iter()
+            .map(translate_delay)
+            .collect(),
+    }
+}
+
+/// One stored member delay, entry for entry. The kind is carried
+/// so a device and a group that share an id string stay apart.
+fn translate_delay(d: MemberDelay) -> SdkMemberDelay {
+    SdkMemberDelay {
+        kind: match d.kind {
+            GroupMemberKind::Device => SdkMemberKind::Device,
+            GroupMemberKind::Group => SdkMemberKind::Group,
+        },
+        member_id: d.member_id,
+        delay_ms: d.delay_ms,
     }
 }
 
@@ -416,6 +436,107 @@ mod tests {
         assert_eq!(read.display_name, "Living");
         assert_eq!(read.members, vec!["dev-a".to_string()]);
         assert_eq!(read.leader_ms, 200);
+    }
+
+    #[tokio::test]
+    async fn adapter_record_carries_every_member_delay_with_its_kind() {
+        let (gs, rs) = fixture();
+        let living = gs
+            .create("Living", &["dev-a".into(), "dev-b".into()])
+            .await
+            .unwrap();
+        let den = gs.create("Den", &["dev-c".into()]).await.unwrap();
+        gs.add_member_group(living.group_id.as_str(), den.group_id.as_str())
+            .await
+            .unwrap();
+        // A device whose id is the same string as the member
+        // group's id: two entries, told apart by kind.
+        gs.add_member(living.group_id.as_str(), den.group_id.as_str())
+            .await
+            .unwrap();
+        gs.set_member_delay(
+            living.group_id.as_str(),
+            GroupMemberKind::Device,
+            "dev-a",
+            40,
+        )
+        .await
+        .unwrap();
+        gs.set_member_delay(
+            living.group_id.as_str(),
+            GroupMemberKind::Device,
+            den.group_id.as_str(),
+            15,
+        )
+        .await
+        .unwrap();
+        gs.set_member_delay(
+            living.group_id.as_str(),
+            GroupMemberKind::Group,
+            den.group_id.as_str(),
+            90,
+        )
+        .await
+        .unwrap();
+        let adapter = MultiroomSubstrateAdapter::new(gs, rs);
+        let read = adapter
+            .get_group(living.group_id.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let by_key: std::collections::BTreeMap<(String, String), u32> = read
+            .member_delays
+            .iter()
+            .map(|d| {
+                (
+                    (
+                        match d.kind {
+                            SdkMemberKind::Device => "device".to_string(),
+                            SdkMemberKind::Group => "group".to_string(),
+                        },
+                        d.member_id.clone(),
+                    ),
+                    d.delay_ms,
+                )
+            })
+            .collect();
+        let den_id = den.group_id.0.clone();
+        assert_eq!(by_key.get(&("device".into(), "dev-a".into())), Some(&40));
+        assert_eq!(by_key.get(&("device".into(), "dev-b".into())), Some(&0));
+        assert_eq!(by_key.get(&("device".into(), den_id.clone())), Some(&15));
+        assert_eq!(by_key.get(&("group".into(), den_id)), Some(&90));
+        assert_eq!(read.member_delays.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn adapter_group_change_event_carries_member_delays() {
+        let (gs, rs) = fixture();
+        let g = gs.create("Living", &["dev-a".into()]).await.unwrap();
+        let adapter = MultiroomSubstrateAdapter::new(gs.clone(), rs);
+        let mut rx = adapter.subscribe_group_changes();
+        tokio::task::yield_now().await;
+        gs.set_member_delay(
+            g.group_id.as_str(),
+            GroupMemberKind::Device,
+            "dev-a",
+            40,
+        )
+        .await
+        .unwrap();
+        let event = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            rx.recv(),
+        )
+        .await
+        .expect("receiver got the event in time")
+        .expect("channel did not close");
+        match event {
+            SdkGroupChange::Updated(rec) => {
+                assert_eq!(rec.member_delays.len(), 1);
+                assert_eq!(rec.member_delays[0].delay_ms, 40);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[tokio::test]

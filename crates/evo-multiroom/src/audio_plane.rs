@@ -32,8 +32,10 @@
 //! source-host election runtime re-evaluates against the
 //! new view.
 //!
-//! Receivers run a periodic NTP-lite sync against their
-//! source-host. Each sync exchange is one
+//! Receivers run a periodic NTP-lite sync against the peer
+//! the clock-sync runtime names for each group: the
+//! source-host, or a subgroup leader for a member of a
+//! two-hop group. Each sync exchange is one
 //! [`AudioPlaneMessage::SyncProbe`] / `SyncResponse` round-
 //! trip. The receiver computes the half-round-trip offset
 //! and writes it through to the clock-sync runtime via
@@ -2015,29 +2017,41 @@ impl AudioPlaneRuntime {
                 if member == local_id {
                     continue;
                 }
-                let mut addresses =
-                    peer_addr_map.get(&member).cloned().unwrap_or_default();
-                if let Some(cached) = cached_addr_map.get(&member) {
-                    for addr in cached {
-                        if !addresses.iter().any(|a| a == addr) {
-                            addresses.push(addr.clone());
-                        }
-                    }
-                }
+                let addresses =
+                    dial_addresses(&peer_addr_map, &cached_addr_map, &member);
                 if addresses.is_empty() {
                     continue;
                 }
-                targets
-                    .entry(member)
-                    .and_modify(|existing| {
-                        for addr in &addresses {
-                            if !existing.iter().any(|a| a == addr) {
-                                existing.push(addr.clone());
-                            }
-                        }
-                    })
-                    .or_insert(addresses);
+                add_dial_target(&mut targets, member, addresses);
             }
+        }
+
+        // A receiver whose sync peer is not its source-host (a
+        // member of a subgroup under a two-hop group probes the
+        // subgroup leader) also dials that peer: a probe needs a
+        // connection to the device it names. The source-host's own
+        // dial above is unchanged, and a receiver whose peer is the
+        // source-host dials nothing here.
+        for (group_id, host_opt) in &elections {
+            let Some(host) = host_opt else {
+                continue;
+            };
+            if *host == local_id {
+                continue;
+            }
+            let Some(peer) = self.clock_sync.sync_peer_for(group_id).await
+            else {
+                continue;
+            };
+            if peer == *host || peer == local_id {
+                continue;
+            }
+            let addresses =
+                dial_addresses(&peer_addr_map, &cached_addr_map, &peer);
+            if addresses.is_empty() {
+                continue;
+            }
+            add_dial_target(&mut targets, peer, addresses);
         }
 
         for (peer_id, target_addrs) in targets {
@@ -2144,11 +2158,14 @@ impl AudioPlaneRuntime {
 
     async fn send_sync_probes(&self, now: u64) {
         // Identify groups the local node is a receiver for
-        // (source-host is a remote peer). Send a probe per
-        // such group on the connection to that peer.
+        // (source-host is a remote peer). Send one probe per
+        // such group, to the peer the clock-sync runtime names
+        // for it, which is the peer `record_sync_sample` keeps
+        // the answer for. With no state for the group the peer
+        // stays the source-host.
         let elections = self.election.current().list_source_hosts().await;
         let local_id = self.local_device_id.0.clone();
-        let g = self.inner.lock().await;
+        let mut probes: Vec<(String, String)> = Vec::new();
         for (group_id, host_opt) in &elections {
             let Some(host) = host_opt.clone() else {
                 continue;
@@ -2156,7 +2173,16 @@ impl AudioPlaneRuntime {
             if host == local_id {
                 continue;
             }
-            let Some(entry) = g.connections.get(&host) else {
+            let peer = self
+                .clock_sync
+                .sync_peer_for(group_id)
+                .await
+                .unwrap_or(host);
+            probes.push((peer, group_id.clone()));
+        }
+        let mut g = self.inner.lock().await;
+        for (peer, group_id) in probes {
+            let Some(entry) = g.connections.get(&peer) else {
                 continue;
             };
             let probe = AudioPlaneMessage::SyncProbe {
@@ -2164,24 +2190,8 @@ impl AudioPlaneRuntime {
                 t1_ms: now,
             };
             let _ = entry.write_tx.send(Outbound::message(probe));
-        }
-        drop(g);
-        // Record pending probes after releasing the read
-        // lock so we don't reacquire while iterating.
-        let elections = self.election.current().list_source_hosts().await;
-        let mut g = self.inner.lock().await;
-        for (group_id, host_opt) in &elections {
-            let Some(host) = host_opt.clone() else {
-                continue;
-            };
-            if host == local_id {
-                continue;
-            }
-            if !g.connections.contains_key(&host) {
-                continue;
-            }
             g.pending_probes.insert(
-                (host, group_id.clone()),
+                (peer, group_id),
                 PendingProbe {
                     t1_ms: now,
                     sent_at_ms: now,
@@ -2216,6 +2226,42 @@ pub struct AudioFrameSeed {
     pub channels: u16,
     /// Base64-encoded codec payload bytes.
     pub payload_b64: String,
+}
+
+/// The addresses a peer can be dialed on: what discovery knows,
+/// then any cached address it does not repeat.
+fn dial_addresses(
+    peer_addr_map: &HashMap<String, Vec<String>>,
+    cached_addr_map: &HashMap<String, Vec<String>>,
+    peer_id: &str,
+) -> Vec<String> {
+    let mut addresses = peer_addr_map.get(peer_id).cloned().unwrap_or_default();
+    if let Some(cached) = cached_addr_map.get(peer_id) {
+        for addr in cached {
+            if !addresses.iter().any(|a| a == addr) {
+                addresses.push(addr.clone());
+            }
+        }
+    }
+    addresses
+}
+
+/// Add a dial target, merging addresses when the peer is already one.
+fn add_dial_target(
+    targets: &mut std::collections::BTreeMap<String, Vec<String>>,
+    peer_id: String,
+    addresses: Vec<String>,
+) {
+    targets
+        .entry(peer_id)
+        .and_modify(|existing| {
+            for addr in &addresses {
+                if !existing.iter().any(|a| a == addr) {
+                    existing.push(addr.clone());
+                }
+            }
+        })
+        .or_insert(addresses);
 }
 
 fn connection_direction_str(d: ConnectionDirection) -> &'static str {
@@ -2425,6 +2471,19 @@ mod tests {
         local_id: &str,
         control_port: u16,
     ) -> Arc<AudioPlaneRuntime> {
+        build_runtime_with(
+            local_id,
+            control_port,
+            evo_primitives::SharedElectionState::no_op(),
+        )
+        .await
+    }
+
+    async fn build_runtime_with(
+        local_id: &str,
+        control_port: u16,
+        shared_election: evo_primitives::SharedElectionState,
+    ) -> Arc<AudioPlaneRuntime> {
         use evo::clock_sync::{ClockSyncConfig, ClockSyncRuntime};
         use evo::discovery::{DiscoveryConfig, DiscoveryRuntime};
         use evo::groups::GroupStore;
@@ -2459,7 +2518,6 @@ mod tests {
             // dependency without pulling the multi-room crate
             // (which would create a dev-dep cycle that compiles
             // `evo` twice).
-            let shared_election = evo_primitives::SharedElectionState::no_op();
             Arc::new(AudioPlaneRuntime::new(
                 AudioPlaneConfig {
                     enabled: true,
@@ -2684,5 +2742,269 @@ mod tests {
         a.write_all(&len_bytes).await.unwrap();
         let err = read_message(&mut b).await.unwrap_err();
         assert!(matches!(err, AudioPlaneError::FrameTooLarge(_)));
+    }
+
+    // ---- the peer a sync probe is sent to ----
+
+    /// An election with the answers the test gives it.
+    #[derive(Debug)]
+    struct FixedElection(Vec<(String, Option<String>)>);
+
+    #[async_trait::async_trait]
+    impl evo_primitives::ElectionState for FixedElection {
+        async fn source_host_for(&self, group_id: &str) -> Option<String> {
+            self.0
+                .iter()
+                .find(|(g, _)| g == group_id)
+                .and_then(|(_, h)| h.clone())
+        }
+        async fn list_source_hosts(&self) -> Vec<(String, Option<String>)> {
+            self.0.clone()
+        }
+        async fn election_for(
+            &self,
+            _group_id: &str,
+        ) -> Option<evo_primitives::SourceHostElection> {
+            None
+        }
+        async fn list_elections(
+            &self,
+        ) -> Vec<evo_primitives::SourceHostElection> {
+            Vec::new()
+        }
+    }
+
+    fn elected(group: &str, host: &str) -> evo_primitives::SharedElectionState {
+        evo_primitives::SharedElectionState::new(Arc::new(FixedElection(vec![
+            (group.to_string(), Some(host.to_string())),
+        ])))
+    }
+
+    /// Three runtimes on loopback: `me` is a receiver of group `sub`,
+    /// whose elected source-host is `host`, and whose members are
+    /// `a-lead` and `me`. `sub` sits under `top`, which holds
+    /// `top_devices` devices of its own, so thirty or fewer is a flat
+    /// parent and more is a two-hop one.
+    struct HopRig {
+        me: Arc<AudioPlaneRuntime>,
+        lead_addr: String,
+        host_addr: String,
+    }
+
+    async fn hop_rig(
+        base_port: u16,
+        top_devices: usize,
+        with_state: bool,
+    ) -> HopRig {
+        let me =
+            build_runtime_with("me", base_port, elected("sub", "host")).await;
+        let host = build_runtime("host", base_port + 1).await;
+        let lead = build_runtime("a-lead", base_port + 2).await;
+        for r in [&me, &host, &lead] {
+            r.start().await.expect("start");
+        }
+        let tops: Vec<String> =
+            (0..top_devices).map(|i| format!("t{i:02}")).collect();
+        me.group_store
+            .upsert_with_id("top", "Top", &tops)
+            .await
+            .expect("top");
+        me.group_store
+            .upsert_with_id("sub", "Sub", &["a-lead".into(), "me".into()])
+            .await
+            .expect("sub");
+        me.group_store
+            .add_member_group("top", "sub")
+            .await
+            .expect("member group");
+        if with_state {
+            me.clock_sync
+                .apply_source_host_election("sub", "Sub", Some("host"))
+                .await;
+        }
+        // The other two run on their own listener tasks.
+        HopRig {
+            me,
+            lead_addr: format!("127.0.0.1:{}", base_port + 2),
+            host_addr: format!("127.0.0.1:{}", base_port + 1),
+        }
+    }
+
+    impl HopRig {
+        /// `me` dials both peers, as the source-host's own dial and a
+        /// leader dial would have.
+        async fn connect_both(&self) {
+            for addr in [&self.host_addr, &self.lead_addr] {
+                let me = Arc::clone(&self.me);
+                let addr: std::net::SocketAddr = addr.parse().unwrap();
+                tokio::spawn(async move {
+                    let _ = me.dial_for_test(addr).await;
+                });
+            }
+            wait_connected(&self.me, "host").await;
+            wait_connected(&self.me, "a-lead").await;
+        }
+
+        /// The last sync time `me` holds for each peer, by device id.
+        async fn last_sync(&self, peer: &str) -> u64 {
+            self.me
+                .list_connections()
+                .await
+                .into_iter()
+                .find(|p| p.remote_device_id == peer)
+                .map_or(0, |p| p.last_sync_at_ms)
+        }
+
+        /// Wait up to three seconds for a sync answer from `peer`.
+        async fn wait_synced(&self, peer: &str) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while self.last_sync(peer).await == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "no sync answer from {peer}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_two_hop_member_probes_its_leader_and_not_the_source_host() {
+        let rig = hop_rig(27351, 30, true).await;
+        rig.connect_both().await;
+        rig.me.send_sync_probes(now_ms()).await;
+        rig.wait_synced("a-lead").await;
+        // Give a wrong probe time to be answered before looking.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(rig.last_sync("host").await, 0);
+        // The answer was kept: the state is locked on the leader's sample.
+        let state = rig.me.clock_sync.get("sub").await.unwrap();
+        assert_eq!(state.quality, evo::clock_sync::SyncQuality::Locked);
+        assert_eq!(state.source_host_device_id.as_deref(), Some("host"));
+    }
+
+    #[tokio::test]
+    async fn flat_fanout_probes_the_source_host_and_not_the_leader() {
+        let rig = hop_rig(27361, 3, true).await;
+        rig.connect_both().await;
+        rig.me.send_sync_probes(now_ms()).await;
+        rig.wait_synced("host").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(rig.last_sync("a-lead").await, 0);
+        let state = rig.me.clock_sync.get("sub").await.unwrap();
+        assert_eq!(state.quality, evo::clock_sync::SyncQuality::Locked);
+    }
+
+    #[tokio::test]
+    async fn with_no_clock_state_the_probe_still_goes_to_the_source_host() {
+        let rig = hop_rig(27371, 30, false).await;
+        rig.connect_both().await;
+        rig.me.send_sync_probes(now_ms()).await;
+        rig.wait_synced("host").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(rig.last_sync("a-lead").await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_two_hop_member_dials_its_leader_and_never_the_source_host() {
+        let rig = hop_rig(27381, 30, true).await;
+        {
+            let mut g = rig.me.inner.lock().await;
+            g.cached_peer_addresses
+                .insert("a-lead".into(), vec![rig.lead_addr.clone()]);
+            g.cached_peer_addresses
+                .insert("host".into(), vec![rig.host_addr.clone()]);
+        }
+        rig.me.ensure_outbound_connections().await;
+        wait_connected(&rig.me, "a-lead").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let peers: Vec<String> = rig
+            .me
+            .list_connections()
+            .await
+            .into_iter()
+            .map(|p| p.remote_device_id)
+            .collect();
+        assert_eq!(peers, vec!["a-lead".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_flat_receiver_dials_nobody() {
+        let rig = hop_rig(27391, 3, true).await;
+        {
+            let mut g = rig.me.inner.lock().await;
+            g.cached_peer_addresses
+                .insert("a-lead".into(), vec![rig.lead_addr.clone()]);
+            g.cached_peer_addresses
+                .insert("host".into(), vec![rig.host_addr.clone()]);
+        }
+        rig.me.ensure_outbound_connections().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(rig.me.list_connections().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_source_host_still_dials_its_members() {
+        let alice =
+            build_runtime_with("alice", 27401, elected("g", "alice")).await;
+        let bob = build_runtime("bob", 27402).await;
+        alice.start().await.expect("alice.start");
+        bob.start().await.expect("bob.start");
+        alice
+            .group_store
+            .upsert_with_id("g", "Loopback", &["alice".into(), "bob".into()])
+            .await
+            .expect("group");
+        {
+            let mut g = alice.inner.lock().await;
+            g.cached_peer_addresses
+                .insert("bob".into(), vec!["127.0.0.1:27402".into()]);
+        }
+        alice.ensure_outbound_connections().await;
+        wait_connected(&alice, "bob").await;
+        wait_connected(&bob, "alice").await;
+    }
+
+    /// The audio plane asks the clock-sync runtime for the peer, at the
+    /// probe and at the dial, and holds no copy of the rule that picks
+    /// it; its module doc says who is probed. Needles are built from
+    /// parts so this test's own source cannot satisfy or trip the check.
+    #[test]
+    fn the_audio_plane_asks_for_the_peer_and_holds_no_copy_of_the_rule() {
+        let text = include_str!("audio_plane.rs");
+        let cut = text.find(["mod", "tests {"].join(" ").as_str()).unwrap();
+        let live = &text[..cut];
+        let asks = ["sync_peer", "_for("].concat();
+        assert_eq!(live.matches(&asks).count(), 2);
+        for word in [
+            ["fn ", "sync_peer", "("].concat(),
+            ["subgroup", "_leader", "_for"].concat(),
+            ["effective", "_leader"].concat(),
+            ["clock", "_topology"].concat(),
+            ["member", "_groups"].concat(),
+        ] {
+            assert!(!live.contains(&word), "audio_plane.rs holds {word}");
+        }
+        let doc = live
+            .lines()
+            .filter_map(|l| l.strip_prefix("//!"))
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let named = [
+            "the",
+            "peer",
+            "the",
+            "clock-sync",
+            "runtime",
+            "names",
+            "for",
+            "each",
+            "group",
+        ]
+        .join(" ");
+        let stale = ["sync", "against", "their", "source-host"].join(" ");
+        assert!(doc.contains(&named));
+        assert!(!doc.contains(&stale));
     }
 }

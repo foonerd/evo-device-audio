@@ -177,7 +177,7 @@ EVO_BUNDLE_TRUST_ROOT_PEM="${EVO_BUNDLE_TRUST_ROOT_PEM:-${EVO_BUNDLE_TRUST_ROOT_
 # Pin another cut with EVO_BUNDLE_URL_BASE=.../releases/download/<tag>.
 # Override to point at a developer-side HTTP server during
 # release-cut preparation.
-EVO_BUNDLE_URL_BASE="${EVO_BUNDLE_URL_BASE:-https://github.com/foonerd/evo-device-audio-artefacts/releases/download/v0.1.13.10}"
+EVO_BUNDLE_URL_BASE="${EVO_BUNDLE_URL_BASE:-https://github.com/foonerd/evo-device-audio-artefacts/releases/download/v0.1.14.0}"
 EVO_BUNDLE_VERSION="${EVO_BUNDLE_VERSION:-0.1.13}"
 EVO_INSTALL_MUSIC_LIBRARY="${EVO_INSTALL_MUSIC_LIBRARY:-1}"
 EVO_INSTALL_EVIDENCE_OUT="${EVO_INSTALL_EVIDENCE_OUT:-}"

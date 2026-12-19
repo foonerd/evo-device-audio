@@ -401,6 +401,14 @@ struct RoleEngagementContext {
     frames_sent: Arc<std::sync::atomic::AtomicU64>,
     #[cfg_attr(not(feature = "alsa-substrate"), allow(dead_code))]
     leader_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// The stored delay of this device in its group, in ms.
+    /// Written whenever the substrate is read for the local
+    /// group; the receiver adds it to each frame's render time.
+    member_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// The delay a parent group stores for this device's group,
+    /// in ms. Written on the same substrate reads; the receiver
+    /// adds it to each frame's render time.
+    parent_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     #[cfg_attr(not(feature = "alsa-substrate"), allow(dead_code))]
     receiver_underruns: Arc<std::sync::atomic::AtomicU64>,
     #[cfg_attr(not(feature = "alsa-substrate"), allow(dead_code))]
@@ -698,6 +706,8 @@ async fn engage_role(
                 let recv_handle = Arc::clone(&ctx.audio_plane);
                 let alsa_pcm = ctx.alsa_pcm.clone();
                 let leader_ms = Arc::clone(&ctx.leader_ms);
+                let member_delay_ms = Arc::clone(&ctx.member_delay_ms);
+                let parent_delay_ms = Arc::clone(&ctx.parent_delay_ms);
                 let underruns = Arc::clone(&ctx.receiver_underruns);
                 let queue_depth = Arc::clone(&ctx.receiver_queue_depth);
                 let frame_drops = Arc::clone(&ctx.receiver_frame_drops);
@@ -710,6 +720,8 @@ async fn engage_role(
                         Role::Receiver,
                         group_id.clone(),
                         leader_ms,
+                        member_delay_ms,
+                        parent_delay_ms,
                         underruns,
                         queue_depth,
                         frame_drops,
@@ -973,8 +985,13 @@ async fn handle_role_event(
     };
     // Look up the local device's current group (if any) +
     // member metadata.
-    let (group_id, members, member_addresses) =
-        resolve_local_group_state(handle, local_device_id).await;
+    let (group_id, members, member_addresses) = resolve_local_group_state(
+        handle,
+        local_device_id,
+        &ctx.member_delay_ms,
+        &ctx.parent_delay_ms,
+    )
+    .await;
     engage_role(
         state,
         ctx,
@@ -1011,6 +1028,14 @@ async fn handle_group_event(
         }
     };
     if !affects_local {
+        // A group the device is not in can still be the parent
+        // that stores a delay for this device's group.
+        refresh_parent_delay_for_device(
+            handle,
+            local_device_id,
+            &ctx.parent_delay_ms,
+        )
+        .await;
         return;
     }
     let current_role = handle
@@ -1018,8 +1043,13 @@ async fn handle_group_event(
         .await
         .map(role_from_substrate)
         .unwrap_or(Role::Auto);
-    let (group_id, members, member_addresses) =
-        resolve_local_group_state(handle, local_device_id).await;
+    let (group_id, members, member_addresses) = resolve_local_group_state(
+        handle,
+        local_device_id,
+        &ctx.member_delay_ms,
+        &ctx.parent_delay_ms,
+    )
+    .await;
     engage_role(
         state,
         ctx,
@@ -1047,8 +1077,13 @@ async fn recover_from_substrate(
         .await
         .map(role_from_substrate)
         .unwrap_or(Role::Auto);
-    let (group_id, members, member_addresses) =
-        resolve_local_group_state(handle, local_device_id).await;
+    let (group_id, members, member_addresses) = resolve_local_group_state(
+        handle,
+        local_device_id,
+        &ctx.member_delay_ms,
+        &ctx.parent_delay_ms,
+    )
+    .await;
     engage_role(
         state,
         ctx,
@@ -1079,6 +1114,8 @@ async fn resolve_initial_engagement(
     >,
     local_device_id: &str,
     config: &PluginConfig,
+    member_delay_ms: &std::sync::atomic::AtomicU64,
+    parent_delay_ms: &std::sync::atomic::AtomicU64,
 ) -> (Role, Option<String>, Vec<String>, Vec<String>) {
     if let Some(handle) = handle {
         // Check substrate first. get_role() returns Auto on
@@ -1093,13 +1130,32 @@ async fn resolve_initial_engagement(
         let (substrate_group_id, substrate_members) =
             match handle.list_groups_for_device(local_device_id).await {
                 Ok(groups) => {
+                    publish_local_member_delay(
+                        &groups,
+                        local_device_id,
+                        member_delay_ms,
+                    );
+                    refresh_parent_delay(
+                        handle,
+                        groups.first().map(|g| g.group_id.as_str()),
+                        parent_delay_ms,
+                    )
+                    .await;
                     if let Some(g) = groups.into_iter().next() {
                         (Some(g.group_id), g.members)
                     } else {
                         (None, Vec::new())
                     }
                 }
-                Err(_) => (None, Vec::new()),
+                Err(_) => {
+                    publish_local_member_delay(
+                        &[],
+                        local_device_id,
+                        member_delay_ms,
+                    );
+                    refresh_parent_delay(handle, None, parent_delay_ms).await;
+                    (None, Vec::new())
+                }
             };
         // If substrate has an explicit role for this device,
         // use it. Else fall back to TOML role.
@@ -1140,9 +1196,22 @@ async fn resolve_local_group_state(
         dyn evo_plugin_sdk::multiroom_substrate::MultiroomSubstrateHandle,
     >,
     local_device_id: &str,
+    member_delay_ms: &std::sync::atomic::AtomicU64,
+    parent_delay_ms: &std::sync::atomic::AtomicU64,
 ) -> (Option<String>, Vec<String>, Vec<String>) {
     match handle.list_groups_for_device(local_device_id).await {
         Ok(groups) => {
+            publish_local_member_delay(
+                &groups,
+                local_device_id,
+                member_delay_ms,
+            );
+            refresh_parent_delay(
+                handle,
+                groups.first().map(|g| g.group_id.as_str()),
+                parent_delay_ms,
+            )
+            .await;
             // A device belongs to at most one group
             // operationally (multi-group membership is
             // a substrate-permitted-but-operationally-rare
@@ -1153,8 +1222,103 @@ async fn resolve_local_group_state(
                 (None, Vec::new(), Vec::new())
             }
         }
-        Err(_) => (None, Vec::new(), Vec::new()),
+        Err(_) => {
+            publish_local_member_delay(&[], local_device_id, member_delay_ms);
+            refresh_parent_delay(handle, None, parent_delay_ms).await;
+            (None, Vec::new(), Vec::new())
+        }
     }
+}
+
+/// This device's stored delay in a group record, in ms: the
+/// `device` entry whose id is this device. A `group` entry that
+/// shares the id adds nothing, and a device with no entry
+/// reads 0.
+fn local_member_delay_ms(
+    record: &evo_plugin_sdk::multiroom_substrate::GroupRecord,
+    local_device_id: &str,
+) -> u64 {
+    use evo_plugin_sdk::multiroom_substrate::MemberKind;
+    record
+        .member_delays
+        .iter()
+        .find(|d| {
+            d.kind == MemberKind::Device && d.member_id == local_device_id
+        })
+        .map_or(0, |d| u64::from(d.delay_ms))
+}
+
+/// Publish the delay of the group the local device is engaged
+/// in, which is the first group the substrate lists for it, or
+/// 0 when the list is empty (the group is gone or the read
+/// failed). The receiver reads the slot on every scheduler tick.
+fn publish_local_member_delay(
+    groups: &[evo_plugin_sdk::multiroom_substrate::GroupRecord],
+    local_device_id: &str,
+    slot: &std::sync::atomic::AtomicU64,
+) {
+    let delay = groups
+        .first()
+        .map_or(0, |g| local_member_delay_ms(g, local_device_id));
+    slot.store(delay, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The delay a parent group stores for this device's group, in
+/// ms: the one `group` entry, held by a group other than this
+/// device's own, whose id is this device's group. No such entry
+/// reads 0, and so do two or more, since there is then no one
+/// parent to take it from.
+fn parent_group_delay_ms(
+    groups: &[evo_plugin_sdk::multiroom_substrate::GroupRecord],
+    own_group_id: &str,
+) -> u64 {
+    use evo_plugin_sdk::multiroom_substrate::MemberKind;
+    let mut entries = groups
+        .iter()
+        .filter(|g| g.group_id != own_group_id)
+        .flat_map(|g| g.member_delays.iter())
+        .filter(|d| d.kind == MemberKind::Group && d.member_id == own_group_id);
+    match (entries.next(), entries.next()) {
+        (Some(d), None) => u64::from(d.delay_ms),
+        _ => 0,
+    }
+}
+
+/// Publish the parent delay for the group the local device is
+/// engaged in, read from the groups the substrate lists. 0 when
+/// the device has no group or the read fails.
+async fn refresh_parent_delay(
+    handle: &Arc<
+        dyn evo_plugin_sdk::multiroom_substrate::MultiroomSubstrateHandle,
+    >,
+    own_group_id: Option<&str>,
+    slot: &std::sync::atomic::AtomicU64,
+) {
+    let delay = match own_group_id {
+        None => 0,
+        Some(own) => match handle.list_groups().await {
+            Ok(groups) => parent_group_delay_ms(&groups, own),
+            Err(_) => 0,
+        },
+    };
+    slot.store(delay, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Re-read which group the local device is in, then publish the
+/// parent delay for it. An event for a group the device is not
+/// in can only move this slot, so it takes this path alone.
+async fn refresh_parent_delay_for_device(
+    handle: &Arc<
+        dyn evo_plugin_sdk::multiroom_substrate::MultiroomSubstrateHandle,
+    >,
+    local_device_id: &str,
+    slot: &std::sync::atomic::AtomicU64,
+) {
+    let own = match handle.list_groups_for_device(local_device_id).await {
+        Ok(groups) => groups.first().map(|g| g.group_id.clone()),
+        Err(_) => None,
+    };
+    refresh_parent_delay(handle, own.as_deref(), slot).await;
 }
 
 /// Parse the embedded plugin manifest.
@@ -1201,6 +1365,13 @@ pub struct MultiroomEvoNativePlugin {
     /// updates via `multiroom.set_leader_ms` take effect
     /// without a plugin reload.
     leader_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// This device's stored delay in its group, in ms. Shared
+    /// with the receiver task; the substrate reads set it.
+    member_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// The delay a parent group stores for this device's group,
+    /// in ms. Shared with the receiver task; the substrate reads
+    /// set it.
+    parent_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Receiver-side underrun counter: incremented every
     /// time the scheduler reaches a render tick with no
     /// frame in the queue at or before the due time. Each
@@ -1258,6 +1429,8 @@ impl MultiroomEvoNativePlugin {
             leader_ms: Arc::new(std::sync::atomic::AtomicU64::new(
                 DEFAULT_LEADER_MS,
             )),
+            member_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            parent_delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             receiver_underruns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             receiver_queue_depth: Arc::new(std::sync::atomic::AtomicU64::new(
                 0,
@@ -1508,6 +1681,8 @@ impl Plugin for MultiroomEvoNativePlugin {
                 frames_received: Arc::clone(&self.frames_received),
                 frames_sent: Arc::clone(&self.frames_sent),
                 leader_ms: Arc::clone(&self.leader_ms),
+                member_delay_ms: Arc::clone(&self.member_delay_ms),
+                parent_delay_ms: Arc::clone(&self.parent_delay_ms),
                 receiver_underruns: Arc::clone(&self.receiver_underruns),
                 receiver_queue_depth: Arc::clone(&self.receiver_queue_depth),
                 source_capture_drops: Arc::clone(&self.source_capture_drops),
@@ -1525,6 +1700,8 @@ impl Plugin for MultiroomEvoNativePlugin {
                     ctx.multiroom_substrate.as_ref(),
                     &local_device_id,
                     &self.config,
+                    &self.member_delay_ms,
+                    &self.parent_delay_ms,
                 )
                 .await;
 
@@ -3005,6 +3182,54 @@ fn run_capture_thread(
     tracing::info!(plugin = PLUGIN_NAME, "ALSA capture thread exiting");
 }
 
+/// The local time a frame renders: the anchor, plus the frame's
+/// offset from the anchor's presentation time, plus the group's
+/// `leader_ms`, plus this device's stored member delay, plus the
+/// delay a parent group stores for this device's group.
+#[cfg(any(test, feature = "alsa-substrate"))]
+fn receiver_render_at(
+    anchor_local: std::time::Instant,
+    offset_ms: u64,
+    leader_ms: u64,
+    member_delay_ms: u64,
+    parent_delay_ms: u64,
+) -> std::time::Instant {
+    anchor_local
+        + std::time::Duration::from_millis(
+            offset_ms + leader_ms + member_delay_ms + parent_delay_ms,
+        )
+}
+
+/// Pop the head of the queue when its render time has come, and
+/// return it untouched: the frame, payload included, leaves as
+/// it was queued.
+#[cfg(any(test, feature = "alsa-substrate"))]
+fn take_due_frame(
+    queue: &mut std::collections::VecDeque<
+        evo_plugin_sdk::contract::AudioFrameReceived,
+    >,
+    anchor_local: std::time::Instant,
+    anchor_pts_ms: u64,
+    leader_ms: u64,
+    member_delay_ms: u64,
+    parent_delay_ms: u64,
+    now: std::time::Instant,
+) -> Option<evo_plugin_sdk::contract::AudioFrameReceived> {
+    let head = queue.front()?;
+    let offset_ms = head.presentation_time_ms.saturating_sub(anchor_pts_ms);
+    if receiver_render_at(
+        anchor_local,
+        offset_ms,
+        leader_ms,
+        member_delay_ms,
+        parent_delay_ms,
+    ) > now
+    {
+        return None;
+    }
+    queue.pop_front()
+}
+
 /// Receiver-side task: presentation-time-scheduled bit-perfect
 /// renderer. Subscribes to incoming `AudioFrameReceived` events,
 /// anchors a local playback timeline to the first frame's
@@ -3013,6 +3238,13 @@ fn run_capture_thread(
 /// The operator-tunable `leader_ms` adds a fixed offset to the
 /// anchor: more leader = more tolerance for network jitter, at
 /// the cost of slightly higher end-to-end latency.
+///
+/// Each frame renders at the anchor plus its offset, the
+/// `leader_ms`, this device's stored member delay (the
+/// `device` entry of the group record; 0 when there is none),
+/// and the delay a parent group stores for this device's group
+/// (the one `group` entry on another group; 0 when there is
+/// none or more than one).
 ///
 /// Bit-perfect contract: this scheduler never drops a frame to
 /// bound drift, and never inserts samples to compensate. Each
@@ -3038,6 +3270,8 @@ async fn run_receiver_task(
     role: Role,
     expected_group_id: Option<String>,
     leader_ms: Arc<std::sync::atomic::AtomicU64>,
+    member_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    parent_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     underruns: Arc<std::sync::atomic::AtomicU64>,
     queue_depth: Arc<std::sync::atomic::AtomicU64>,
     frame_drops: Arc<std::sync::atomic::AtomicU64>,
@@ -3242,22 +3476,27 @@ async fn run_receiver_task(
                 let leader = leader_ms.load(
                     std::sync::atomic::Ordering::Relaxed,
                 );
+                let member_delay = member_delay_ms.load(
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let parent_delay = parent_delay_ms.load(
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let mut rendered_this_tick = 0usize;
                 while let (Some(anchor_l), Some(anchor_p)) =
                     (anchor_local, anchor_pts_ms)
                 {
-                    let Some(head) = queue.front() else { break };
-                    let offset_ms = head
-                        .presentation_time_ms
-                        .saturating_sub(anchor_p);
-                    let render_at = anchor_l
-                        + std::time::Duration::from_millis(
-                            offset_ms + leader,
-                        );
-                    if render_at > now {
+                    let Some(frame) = take_due_frame(
+                        &mut queue,
+                        anchor_l,
+                        anchor_p,
+                        leader,
+                        member_delay,
+                        parent_delay,
+                        now,
+                    ) else {
                         break;
-                    }
-                    let frame = queue.pop_front().unwrap();
+                    };
                     queue_depth.store(
                         queue.len() as u64,
                         std::sync::atomic::Ordering::Relaxed,
@@ -3776,5 +4015,766 @@ alsa_pcm = "evo"
         );
         assert_eq!(on_attempt_calls, vec![1, 2, 3, 4]);
         assert_eq!(op_calls, 4);
+    }
+
+    // ---- member delay in the render time ----
+
+    use evo_plugin_sdk::multiroom_substrate::{
+        GroupChangeReceiver, GroupRecord, MemberDelayRecord, MemberKind,
+        MultiroomSubstrateError, MultiroomSubstrateHandle,
+        Role as SubstrateRole, RoleChangeReceiver,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn delay(kind: MemberKind, id: &str, ms: u32) -> MemberDelayRecord {
+        MemberDelayRecord {
+            kind,
+            member_id: id.to_string(),
+            delay_ms: ms,
+        }
+    }
+
+    fn record(group_id: &str, delays: Vec<MemberDelayRecord>) -> GroupRecord {
+        GroupRecord {
+            group_id: group_id.to_string(),
+            display_name: "Den".to_string(),
+            members: vec!["me".to_string(), "other".to_string()],
+            pinned_source_host: None,
+            leader_ms: 200,
+            modified_at_ms: 0,
+            member_delays: delays,
+        }
+    }
+
+    #[test]
+    fn local_delay_is_the_device_entry_for_this_device() {
+        let r = record(
+            "g",
+            vec![
+                delay(MemberKind::Device, "other", 70),
+                delay(MemberKind::Device, "me", 40),
+            ],
+        );
+        assert_eq!(local_member_delay_ms(&r, "me"), 40);
+        assert_eq!(local_member_delay_ms(&r, "other"), 70);
+    }
+
+    #[test]
+    fn local_delay_ignores_a_group_entry_with_the_same_id() {
+        let r = record(
+            "g",
+            vec![
+                delay(MemberKind::Group, "me", 90),
+                delay(MemberKind::Device, "me", 0),
+            ],
+        );
+        assert_eq!(local_member_delay_ms(&r, "me"), 0);
+        let only_group = record("g", vec![delay(MemberKind::Group, "me", 90)]);
+        assert_eq!(local_member_delay_ms(&only_group, "me"), 0);
+    }
+
+    #[test]
+    fn local_delay_is_zero_without_an_entry() {
+        let none = record("g", Vec::new());
+        assert_eq!(local_member_delay_ms(&none, "me"), 0);
+        let others = record("g", vec![delay(MemberKind::Device, "other", 55)]);
+        assert_eq!(local_member_delay_ms(&others, "me"), 0);
+    }
+
+    #[test]
+    fn render_at_adds_the_member_delay_to_offset_and_leader() {
+        let anchor = std::time::Instant::now();
+        let base = receiver_render_at(anchor, 30, 200, 0, 0);
+        assert_eq!(base, anchor + std::time::Duration::from_millis(230));
+        let delayed = receiver_render_at(anchor, 30, 200, 40, 0);
+        assert_eq!(delayed, anchor + std::time::Duration::from_millis(270));
+        assert_eq!(delayed - base, std::time::Duration::from_millis(40));
+    }
+
+    fn frame(
+        pts: u64,
+        seq: u64,
+        payload: Vec<u8>,
+    ) -> evo_plugin_sdk::contract::AudioFrameReceived {
+        evo_plugin_sdk::contract::AudioFrameReceived {
+            from_device_id: "src".to_string(),
+            group_id: "g".to_string(),
+            sequence: seq,
+            presentation_time_ms: pts,
+            codec: "pcm_s16_le".to_string(),
+            rate_hz: 48_000,
+            channels: 2,
+            payload,
+            wire_recv_ns: 0,
+        }
+    }
+
+    #[test]
+    fn a_stored_delay_holds_the_frame_back_by_that_much() {
+        let anchor = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mk = || {
+            std::collections::VecDeque::from([frame(
+                1_000,
+                1,
+                vec![1, 2, 3, 4],
+            )])
+        };
+        // offset 0 + leader 200: due at +200 with no delay.
+        let mut q = mk();
+        assert!(take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            0,
+            0,
+            anchor + ms(199)
+        )
+        .is_none());
+        assert!(take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            0,
+            0,
+            anchor + ms(200)
+        )
+        .is_some());
+        // With a stored 40 ms the same frame is not due until +240.
+        let mut q = mk();
+        assert!(take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            40,
+            0,
+            anchor + ms(200)
+        )
+        .is_none());
+        assert!(take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            40,
+            0,
+            anchor + ms(239)
+        )
+        .is_none());
+        assert_eq!(q.len(), 1, "a frame not yet due stays queued");
+        assert!(take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            40,
+            0,
+            anchor + ms(240)
+        )
+        .is_some());
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn the_due_frame_leaves_with_its_pcm_bytes_as_queued() {
+        let anchor = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let pcm: Vec<u8> = (0..=255u8).cycle().take(1920 * 4).collect();
+        let mut q = std::collections::VecDeque::from([
+            frame(1_000, 1, pcm.clone()),
+            frame(1_020, 2, vec![9; 8]),
+        ]);
+        let out =
+            take_due_frame(&mut q, anchor, 1_000, 200, 40, 0, anchor + ms(240))
+                .expect("due");
+        assert_eq!(out.payload, pcm);
+        assert_eq!(out.sequence, 1);
+        assert_eq!(out.presentation_time_ms, 1_000);
+        // Frame 2 follows 20 ms later and is held by the same delay.
+        assert!(take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            40,
+            0,
+            anchor + ms(259)
+        )
+        .is_none());
+        let next =
+            take_due_frame(&mut q, anchor, 1_000, 200, 40, 0, anchor + ms(260))
+                .expect("due");
+        assert_eq!(next.payload, vec![9; 8]);
+    }
+
+    /// The renderer hands the frame's own bytes to ALSA: the write
+    /// argument is the frame payload as dequeued, with no copy
+    /// that could pad, trim or rewrite it.
+    #[test]
+    fn the_receiver_writes_the_dequeued_payload_verbatim() {
+        let src = include_str!("lib.rs");
+        let task = &src[src.find("async fn run_receiver_task(").unwrap()..];
+        let task = &task[..task.find("/// ALSA playback handle.").unwrap()];
+        assert_eq!(task.matches("render.write(&frame.payload)").count(), 1);
+        assert!(!task.contains("frame.payload ="));
+        assert!(!task.contains("frame.payload.push"));
+        assert!(!task.contains("frame.payload.truncate"));
+        assert!(!task.contains("frame.payload.extend"));
+        let flat = task.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "take_due_frame( &mut queue, anchor_l, anchor_p, leader, \
+             member_delay, parent_delay, now, )"
+        ));
+        assert!(flat.contains("let member_delay = member_delay_ms.load("));
+    }
+
+    struct FakeSubstrate {
+        groups: std::sync::Mutex<Result<Vec<GroupRecord>, ()>>,
+        list_all_fails: std::sync::atomic::AtomicBool,
+        role_tx: tokio::sync::broadcast::Sender<
+            evo_plugin_sdk::multiroom_substrate::RoleChange,
+        >,
+        group_tx: tokio::sync::broadcast::Sender<
+            evo_plugin_sdk::multiroom_substrate::GroupChange,
+        >,
+    }
+
+    impl FakeSubstrate {
+        fn new(groups: Vec<GroupRecord>) -> Self {
+            Self {
+                groups: std::sync::Mutex::new(Ok(groups)),
+                list_all_fails: std::sync::atomic::AtomicBool::new(false),
+                role_tx: tokio::sync::broadcast::channel(4).0,
+                group_tx: tokio::sync::broadcast::channel(4).0,
+            }
+        }
+        fn set(&self, groups: Vec<GroupRecord>) {
+            *self.groups.lock().unwrap() = Ok(groups);
+        }
+        fn fail(&self) {
+            *self.groups.lock().unwrap() = Err(());
+        }
+        fn read(&self) -> Result<Vec<GroupRecord>, MultiroomSubstrateError> {
+            self.groups
+                .lock()
+                .unwrap()
+                .clone()
+                .map_err(|()| MultiroomSubstrateError::NotConfigured)
+        }
+    }
+
+    type Fut<'a, T> = std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<T, MultiroomSubstrateError>> + Send + 'a,
+        >,
+    >;
+
+    impl MultiroomSubstrateHandle for FakeSubstrate {
+        fn get_role<'a>(&'a self, _d: &'a str) -> Fut<'a, SubstrateRole> {
+            Box::pin(async { Ok(SubstrateRole::Receiver) })
+        }
+        fn list_explicit_roles(&self) -> Fut<'_, Vec<(String, SubstrateRole)>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn subscribe_role_changes(&self) -> RoleChangeReceiver {
+            RoleChangeReceiver(self.role_tx.subscribe())
+        }
+        fn get_group<'a>(
+            &'a self,
+            _g: &'a str,
+        ) -> Fut<'a, Option<GroupRecord>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn list_groups(&self) -> Fut<'_, Vec<GroupRecord>> {
+            Box::pin(async move {
+                if self.list_all_fails.load(Ordering::Relaxed) {
+                    return Err(MultiroomSubstrateError::NotConfigured);
+                }
+                self.read()
+            })
+        }
+        fn list_groups_for_device<'a>(
+            &'a self,
+            d: &'a str,
+        ) -> Fut<'a, Vec<GroupRecord>> {
+            Box::pin(async move {
+                self.read().map(|all| {
+                    all.into_iter()
+                        .filter(|g| g.members.iter().any(|m| m == d))
+                        .collect()
+                })
+            })
+        }
+        fn subscribe_group_changes(&self) -> GroupChangeReceiver {
+            GroupChangeReceiver(self.group_tx.subscribe())
+        }
+    }
+
+    fn handle_of(f: &Arc<FakeSubstrate>) -> Arc<dyn MultiroomSubstrateHandle> {
+        Arc::clone(f) as Arc<dyn MultiroomSubstrateHandle>
+    }
+
+    #[tokio::test]
+    async fn the_slot_takes_the_stored_delay_when_the_group_is_read() {
+        let fake = Arc::new(FakeSubstrate::new(vec![record(
+            "g",
+            vec![delay(MemberKind::Device, "me", 40)],
+        )]));
+        let slot = AtomicU64::new(0);
+        let parent = AtomicU64::new(0);
+        let (gid, members, _) =
+            resolve_local_group_state(&handle_of(&fake), "me", &slot, &parent)
+                .await;
+        assert_eq!(gid.as_deref(), Some("g"));
+        assert_eq!(members.len(), 2);
+        assert_eq!(slot.load(Ordering::Relaxed), 40);
+    }
+
+    #[tokio::test]
+    async fn an_updated_group_moves_the_slot_to_the_new_delay() {
+        let fake = Arc::new(FakeSubstrate::new(vec![record(
+            "g",
+            vec![delay(MemberKind::Device, "me", 40)],
+        )]));
+        let slot = AtomicU64::new(0);
+        let parent = AtomicU64::new(0);
+        let h = handle_of(&fake);
+        resolve_local_group_state(&h, "me", &slot, &parent).await;
+        assert_eq!(slot.load(Ordering::Relaxed), 40);
+        fake.set(vec![record(
+            "g",
+            vec![delay(MemberKind::Device, "me", 125)],
+        )]);
+        resolve_local_group_state(&h, "me", &slot, &parent).await;
+        assert_eq!(slot.load(Ordering::Relaxed), 125);
+        // The delay goes back to 0 when the entry reads 0 or is gone.
+        fake.set(vec![record("g", vec![delay(MemberKind::Device, "me", 0)])]);
+        resolve_local_group_state(&h, "me", &slot, &parent).await;
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_group_entry_with_this_device_id_does_not_reach_the_slot() {
+        let fake = Arc::new(FakeSubstrate::new(vec![record(
+            "g",
+            vec![delay(MemberKind::Group, "me", 90)],
+        )]));
+        let slot = AtomicU64::new(7);
+        let parent = AtomicU64::new(0);
+        resolve_local_group_state(&handle_of(&fake), "me", &slot, &parent)
+            .await;
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_group_sets_the_slot_to_zero() {
+        let fake = Arc::new(FakeSubstrate::new(vec![record(
+            "g",
+            vec![delay(MemberKind::Device, "me", 40)],
+        )]));
+        let slot = AtomicU64::new(0);
+        let parent = AtomicU64::new(0);
+        let h = handle_of(&fake);
+        resolve_local_group_state(&h, "me", &slot, &parent).await;
+        assert_eq!(slot.load(Ordering::Relaxed), 40);
+        fake.set(Vec::new());
+        let (gid, _, _) =
+            resolve_local_group_state(&h, "me", &slot, &parent).await;
+        assert!(gid.is_none());
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+        // A failed read clears it too: no group is engaged.
+        fake.set(vec![record("g", vec![delay(MemberKind::Device, "me", 40)])]);
+        resolve_local_group_state(&h, "me", &slot, &parent).await;
+        assert_eq!(slot.load(Ordering::Relaxed), 40);
+        fake.fail();
+        resolve_local_group_state(&h, "me", &slot, &parent).await;
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn the_initial_engagement_reads_the_delay_into_the_slot() {
+        let fake = Arc::new(FakeSubstrate::new(vec![record(
+            "g",
+            vec![delay(MemberKind::Device, "me", 40)],
+        )]));
+        let slot = AtomicU64::new(0);
+        let parent = AtomicU64::new(0);
+        let cfg = PluginConfig::default();
+        let (_, gid, _, _) = resolve_initial_engagement(
+            Some(&handle_of(&fake)),
+            "me",
+            &cfg,
+            &slot,
+            &parent,
+        )
+        .await;
+        assert_eq!(gid.as_deref(), Some("g"));
+        assert_eq!(slot.load(Ordering::Relaxed), 40);
+    }
+
+    /// Every path that reads the local group for an engagement
+    /// hands the slot to the reader; the slot is also what the
+    /// receiver spawn receives.
+    #[test]
+    fn every_group_read_publishes_the_delay_slot() {
+        let src = include_str!("lib.rs");
+        let body = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert_eq!(
+            body.matches("&ctx.member_delay_ms,\n").count(),
+            3,
+            "role event, group event and recovery pass the slot"
+        );
+        assert!(body.contains("&self.member_delay_ms,"));
+        assert!(body.contains(
+            "let member_delay_ms = Arc::clone(&ctx.member_delay_ms);"
+        ));
+    }
+
+    // ---- parent group delay in the render time ----
+
+    /// A group the local device is not in, holding delays for the
+    /// groups that are its members.
+    fn parent_record(
+        group_id: &str,
+        delays: Vec<MemberDelayRecord>,
+    ) -> GroupRecord {
+        GroupRecord {
+            group_id: group_id.to_string(),
+            display_name: "House".to_string(),
+            members: vec!["far".to_string()],
+            pinned_source_host: None,
+            leader_ms: 200,
+            modified_at_ms: 0,
+            member_delays: delays,
+        }
+    }
+
+    #[test]
+    fn a_parent_delay_of_40_moves_render_at_by_40() {
+        let anchor = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let base = receiver_render_at(anchor, 30, 200, 0, 0);
+        let with_parent = receiver_render_at(anchor, 30, 200, 0, 40);
+        assert_eq!(with_parent, anchor + ms(270));
+        assert_eq!(with_parent - base, ms(40));
+    }
+
+    #[test]
+    fn the_device_delay_and_the_parent_delay_both_stay_in_the_sum() {
+        let anchor = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let base = receiver_render_at(anchor, 30, 200, 0, 0);
+        let both = receiver_render_at(anchor, 30, 200, 10, 40);
+        assert_eq!(both - base, ms(50));
+        assert_eq!(both, anchor + ms(280));
+        // Neither term replaces the other.
+        assert_eq!(receiver_render_at(anchor, 30, 200, 10, 0) - base, ms(10));
+        assert_eq!(receiver_render_at(anchor, 30, 200, 0, 40) - base, ms(40));
+    }
+
+    #[test]
+    fn a_parent_delay_holds_the_frame_back_by_that_much() {
+        let anchor = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mk = || {
+            std::collections::VecDeque::from([frame(
+                1_000,
+                1,
+                vec![1, 2, 3, 4],
+            )])
+        };
+        // Device 10 + parent 40 on leader 200: due at +250.
+        let mut q = mk();
+        assert!(take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            10,
+            40,
+            anchor + ms(249)
+        )
+        .is_none());
+        assert_eq!(q.len(), 1, "a frame not yet due stays queued");
+        assert!(take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            10,
+            40,
+            anchor + ms(250)
+        )
+        .is_some());
+        // The parent delay alone holds it past the device-only time.
+        let mut q = mk();
+        assert!(take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            0,
+            40,
+            anchor + ms(200)
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_due_frame_keeps_its_pcm_bytes_under_both_delays() {
+        let anchor = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let pcm: Vec<u8> = (0..=255u8).cycle().take(1920 * 4).collect();
+        let mut q = std::collections::VecDeque::from([
+            frame(1_000, 1, pcm.clone()),
+            frame(1_020, 2, vec![9; 8]),
+        ]);
+        let out = take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            10,
+            40,
+            anchor + ms(250),
+        )
+        .expect("due");
+        assert_eq!(out.payload, pcm);
+        assert_eq!(out.sequence, 1);
+        assert_eq!(out.presentation_time_ms, 1_000);
+        let next = take_due_frame(
+            &mut q,
+            anchor,
+            1_000,
+            200,
+            10,
+            40,
+            anchor + ms(270),
+        )
+        .expect("due");
+        assert_eq!(next.payload, vec![9; 8]);
+    }
+
+    #[test]
+    fn the_parent_delay_is_the_group_entry_for_this_devices_group() {
+        let own = record("g", vec![delay(MemberKind::Device, "me", 10)]);
+        let parent =
+            parent_record("p", vec![delay(MemberKind::Group, "g", 40)]);
+        assert_eq!(parent_group_delay_ms(&[own, parent], "g"), 40);
+    }
+
+    #[test]
+    fn a_missing_parent_adds_nothing() {
+        let own = record("g", vec![delay(MemberKind::Device, "me", 10)]);
+        assert_eq!(parent_group_delay_ms(&[own.clone()], "g"), 0);
+        assert_eq!(parent_group_delay_ms(&[], "g"), 0);
+        // A parent that stores a delay only for some other group.
+        let other = parent_record("p", vec![delay(MemberKind::Group, "h", 40)]);
+        assert_eq!(parent_group_delay_ms(&[own, other], "g"), 0);
+    }
+
+    #[test]
+    fn a_group_entry_with_this_devices_id_is_not_a_parent_delay() {
+        let own = record("g", vec![delay(MemberKind::Device, "me", 10)]);
+        let parent =
+            parent_record("p", vec![delay(MemberKind::Group, "me", 90)]);
+        assert_eq!(parent_group_delay_ms(&[own, parent], "g"), 0);
+    }
+
+    #[test]
+    fn a_device_entry_with_the_group_id_is_not_a_parent_delay() {
+        let own = record("g", vec![delay(MemberKind::Device, "me", 10)]);
+        let parent =
+            parent_record("p", vec![delay(MemberKind::Device, "g", 90)]);
+        assert_eq!(parent_group_delay_ms(&[own, parent], "g"), 0);
+    }
+
+    #[test]
+    fn the_group_own_record_is_not_its_own_parent() {
+        let own = record("g", vec![delay(MemberKind::Group, "g", 90)]);
+        assert_eq!(parent_group_delay_ms(&[own], "g"), 0);
+    }
+
+    #[test]
+    fn two_parent_entries_add_nothing_and_are_not_summed() {
+        let own = record("g", vec![delay(MemberKind::Device, "me", 10)]);
+        let p1 = parent_record("p1", vec![delay(MemberKind::Group, "g", 40)]);
+        let p2 = parent_record("p2", vec![delay(MemberKind::Group, "g", 25)]);
+        assert_eq!(
+            parent_group_delay_ms(&[own.clone(), p1.clone(), p2], "g"),
+            0
+        );
+        // Two entries on one record read the same way.
+        let twice = parent_record(
+            "p",
+            vec![
+                delay(MemberKind::Group, "g", 40),
+                delay(MemberKind::Group, "g", 25),
+            ],
+        );
+        assert_eq!(parent_group_delay_ms(&[own.clone(), twice], "g"), 0);
+        // One of them alone is taken.
+        assert_eq!(parent_group_delay_ms(&[own, p1], "g"), 40);
+    }
+
+    fn own_and_parent(parent_ms: u32) -> Vec<GroupRecord> {
+        vec![
+            record("g", vec![delay(MemberKind::Device, "me", 10)]),
+            parent_record("p", vec![delay(MemberKind::Group, "g", parent_ms)]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn the_parent_slot_takes_the_stored_parent_delay_on_the_group_read() {
+        let fake = Arc::new(FakeSubstrate::new(own_and_parent(40)));
+        let member = AtomicU64::new(0);
+        let parent = AtomicU64::new(0);
+        let (gid, _, _) = resolve_local_group_state(
+            &handle_of(&fake),
+            "me",
+            &member,
+            &parent,
+        )
+        .await;
+        assert_eq!(gid.as_deref(), Some("g"), "the device's own group stays");
+        assert_eq!(member.load(Ordering::Relaxed), 10);
+        assert_eq!(parent.load(Ordering::Relaxed), 40);
+    }
+
+    #[tokio::test]
+    async fn the_parent_slot_follows_an_updated_and_a_deleted_parent() {
+        let fake = Arc::new(FakeSubstrate::new(own_and_parent(40)));
+        let member = AtomicU64::new(0);
+        let parent = AtomicU64::new(0);
+        let h = handle_of(&fake);
+        resolve_local_group_state(&h, "me", &member, &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 40);
+        fake.set(own_and_parent(125));
+        resolve_local_group_state(&h, "me", &member, &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 125);
+        fake.set(vec![record("g", vec![delay(MemberKind::Device, "me", 10)])]);
+        resolve_local_group_state(&h, "me", &member, &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 0);
+        assert_eq!(member.load(Ordering::Relaxed), 10);
+    }
+
+    #[tokio::test]
+    async fn the_parent_slot_is_zero_with_no_group_or_a_failed_read() {
+        let fake = Arc::new(FakeSubstrate::new(own_and_parent(40)));
+        let member = AtomicU64::new(0);
+        let parent = AtomicU64::new(0);
+        let h = handle_of(&fake);
+        resolve_local_group_state(&h, "me", &member, &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 40);
+        // The device's own group is gone; the parent stays listed.
+        fake.set(vec![parent_record(
+            "p",
+            vec![delay(MemberKind::Group, "g", 40)],
+        )]);
+        let (gid, _, _) =
+            resolve_local_group_state(&h, "me", &member, &parent).await;
+        assert!(gid.is_none());
+        assert_eq!(parent.load(Ordering::Relaxed), 0);
+        fake.set(own_and_parent(40));
+        resolve_local_group_state(&h, "me", &member, &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 40);
+        fake.fail();
+        resolve_local_group_state(&h, "me", &member, &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn the_initial_engagement_reads_the_parent_delay_into_the_slot() {
+        let fake = Arc::new(FakeSubstrate::new(own_and_parent(40)));
+        let member = AtomicU64::new(0);
+        let parent = AtomicU64::new(0);
+        let cfg = PluginConfig::default();
+        let (_, gid, _, _) = resolve_initial_engagement(
+            Some(&handle_of(&fake)),
+            "me",
+            &cfg,
+            &member,
+            &parent,
+        )
+        .await;
+        assert_eq!(gid.as_deref(), Some("g"));
+        assert_eq!(parent.load(Ordering::Relaxed), 40);
+    }
+
+    #[tokio::test]
+    async fn a_failed_initial_read_clears_the_parent_slot() {
+        let fake = Arc::new(FakeSubstrate::new(own_and_parent(40)));
+        let member = AtomicU64::new(0);
+        let parent = AtomicU64::new(0);
+        let cfg = PluginConfig::default();
+        let h = handle_of(&fake);
+        resolve_initial_engagement(Some(&h), "me", &cfg, &member, &parent)
+            .await;
+        assert_eq!(parent.load(Ordering::Relaxed), 40);
+        fake.fail();
+        resolve_initial_engagement(Some(&h), "me", &cfg, &member, &parent)
+            .await;
+        assert_eq!(parent.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_all_groups_clears_the_parent_slot() {
+        let fake = Arc::new(FakeSubstrate::new(own_and_parent(40)));
+        let parent = AtomicU64::new(0);
+        let h = handle_of(&fake);
+        refresh_parent_delay_for_device(&h, "me", &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 40);
+        // The device's own group still reads; only the full list fails.
+        fake.list_all_fails.store(true, Ordering::Relaxed);
+        refresh_parent_delay_for_device(&h, "me", &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn an_event_for_the_parent_group_alone_refreshes_the_parent_slot() {
+        let fake = Arc::new(FakeSubstrate::new(own_and_parent(40)));
+        let parent = AtomicU64::new(0);
+        let h = handle_of(&fake);
+        refresh_parent_delay_for_device(&h, "me", &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 40);
+        fake.set(own_and_parent(55));
+        refresh_parent_delay_for_device(&h, "me", &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 55);
+        fake.fail();
+        refresh_parent_delay_for_device(&h, "me", &parent).await;
+        assert_eq!(parent.load(Ordering::Relaxed), 0);
+    }
+
+    /// The parent slot rides every read the device slot rides, the
+    /// receiver spawn receives it, and a group event the local
+    /// device is not in refreshes it before the event is dropped.
+    #[test]
+    fn the_parent_slot_is_wired_to_every_read_and_the_receiver() {
+        let src = include_str!("lib.rs");
+        let body = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        assert_eq!(
+            body.matches("&ctx.parent_delay_ms,\n").count(),
+            4,
+            "role event, group event, recovery and the dropped group event"
+        );
+        assert!(body.contains("&self.parent_delay_ms,"));
+        assert!(body
+            .contains("parent_delay_ms: Arc::clone(&self.parent_delay_ms),"));
+        assert!(body.contains(
+            "let parent_delay_ms = Arc::clone(&ctx.parent_delay_ms);"
+        ));
+        let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(
+            "take_due_frame( &mut queue, anchor_l, anchor_p, leader, \
+             member_delay, parent_delay, now, )"
+        ));
+        assert!(flat.contains("let parent_delay = parent_delay_ms.load("));
+        let evt = &flat[flat.find("async fn handle_group_event(").unwrap()..];
+        let evt = &evt[evt.find("if !affects_local {").unwrap()..];
+        let evt = &evt[..evt.find("return;").unwrap()];
+        assert!(evt.contains("refresh_parent_delay_for_device("));
     }
 }

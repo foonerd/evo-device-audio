@@ -68,10 +68,10 @@ Both paths must print. Do not proceed to [Install](#install) until they do.
 From your ordinary user account, run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foonerd/evo-device-audio/v0.1.13.10/dist/scripts/evo-install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/foonerd/evo-device-audio/v0.1.14.0/dist/scripts/evo-install.sh | sudo bash
 ```
 
-The installer downloads the signed bundle from the artefacts repo's **GitHub Release** (not from a git path). Default is `https://github.com/foonerd/evo-device-audio-artefacts/releases/download/v0.1.13.10`, the release of the cut this installer belongs to; the Latest pointer is not used. The tarball is larger than GitHub's 100 MB git limit, so it is not stored as a blob on `main`. Pin a cut with `EVO_BUNDLE_URL_BASE=https://github.com/foonerd/evo-device-audio-artefacts/releases/download/<tag>` and `EVO_BUNDLE_VERSION=0.1.13`.
+The installer downloads the signed bundle from the artefacts repo's **GitHub Release** (not from a git path). Default is `https://github.com/foonerd/evo-device-audio-artefacts/releases/download/v0.1.14.0`, the release of the cut this installer belongs to; the Latest pointer is not used. The tarball is larger than GitHub's 100 MB git limit, so it is not stored as a blob on `main`. Pin a cut with `EVO_BUNDLE_URL_BASE=https://github.com/foonerd/evo-device-audio-artefacts/releases/download/<tag>` and `EVO_BUNDLE_VERSION=0.1.13`.
 
 The installer:
 
@@ -144,7 +144,7 @@ A bundle that cannot be fetched, verified or shown complete is refused before an
 Replace `<URL>` with:
 
 ```
-https://raw.githubusercontent.com/foonerd/evo-device-audio/v0.1.13.10/dist/scripts/evo-install.sh
+https://raw.githubusercontent.com/foonerd/evo-device-audio/v0.1.14.0/dist/scripts/evo-install.sh
 ```
 
 ## Troubleshooting
@@ -170,7 +170,7 @@ sudo journalctl -u evo --no-pager | tail -100 > /tmp/evo-install-fail.log
 **Anything else** — capture the full install output and the journal:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/foonerd/evo-device-audio/v0.1.13.10/dist/scripts/evo-install.sh | sudo bash 2>&1 | tee /tmp/evo-install.log
+curl -fsSL https://raw.githubusercontent.com/foonerd/evo-device-audio/v0.1.14.0/dist/scripts/evo-install.sh | sudo bash 2>&1 | tee /tmp/evo-install.log
 sudo journalctl -u evo --no-pager > /tmp/evo-journal.log
 ```
 

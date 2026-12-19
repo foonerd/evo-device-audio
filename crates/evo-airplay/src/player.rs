@@ -502,6 +502,18 @@ mod tests {
         assert_eq!(sender.pending_samples(), 0);
     }
 
+    /// Wait (bounded) until the sink has been handed `expected` samples.
+    fn wait_for_samples(writes: &Mutex<Vec<Vec<i16>>>, expected: usize) {
+        for _ in 0..400 {
+            let written: usize =
+                writes.lock().unwrap().iter().map(Vec::len).sum();
+            if written >= expected {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Wait (bounded) until `pending` reaches `expected` and assert it stays
     /// there — for asserting audio is *held*, not dropped.
     fn assert_pending_holds_at(sender: &PlayerSender, expected: usize) {
@@ -555,6 +567,10 @@ mod tests {
             (0..WRITE_CHUNK as i32 * 2 + 5).map(|i| i as i16).collect();
         sender.play(1, 0, packet.clone());
         settle(&sender);
+        // The queue counts a packet as taken before its chunks are written,
+        // and stopping the player ends a packet between two chunks. Wait
+        // for the sink to hold the whole packet before the player stops.
+        wait_for_samples(&writes, packet.len());
         drop(player);
         let delivered: Vec<i16> = writes.lock().unwrap().concat();
         assert_eq!(delivered, packet, "a split packet must reassemble exactly");
